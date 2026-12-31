@@ -65,21 +65,21 @@ theorem avoidEmpty_dvd (placed mine : List (Nat × Lookup.ClassId)) (a : Nat) :
 
 /-- A member that is not a bit-field starts at or after the end of the fields before it, so
 members do not overlap and later members have higher addresses ([class.mem.general]/24,
-note). -/
+note). (S77: aligned to the larger of its type's alignment and its alignment-specifiers', `Field.align`.) -/
 theorem fieldStep_offset (t : Target) (L : Layouts) (cur al : Nat) (offs : List Nat) (emp : List (Nat × Lookup.ClassId))
     (f : Field) (hw : f.width = none) :
-    let a := (L.sizeAlign t f.ty).2
+    let a := max (L.sizeAlign t f.ty).2 f.align
     let o := avoidEmpty emp (L.emptiesOf t f.ty) a (emp.length + 1) (alignUp ((cur + 7) / 8) a)
     let r := fieldStep t L (cur, al, offs, emp) f
     r.2.2.1 = offs ++ [o] ∧ (cur + 7) / 8 ≤ o ∧ r.1 = (o + (L.sizeAlign t f.ty).1) * 8 := by
   simp only [fieldStep, hw, true_and, and_true]
   exact Nat.le_trans (alignUp_ge _ _) (avoidEmpty_ge _ _ _ _ _)
 
-/-- Its offset satisfies its alignment. -/
+/-- Its offset satisfies its alignment (S77: the larger of its type's and its alignment-specifiers', `fieldStep_offset`'s `a`). -/
 theorem fieldStep_aligned (t : Target) (L : Layouts) (cur : Nat) (emp : List (Nat × Lookup.ClassId)) (f : Field)
-    (h : 0 < (L.sizeAlign t f.ty).2) :
-    (L.sizeAlign t f.ty).2 ∣ avoidEmpty emp (L.emptiesOf t f.ty) (L.sizeAlign t f.ty).2 (emp.length + 1)
-      (alignUp ((cur + 7) / 8) (L.sizeAlign t f.ty).2) :=
+    (h : 0 < max (L.sizeAlign t f.ty).2 f.align) :
+    max (L.sizeAlign t f.ty).2 f.align ∣ avoidEmpty emp (L.emptiesOf t f.ty) (max (L.sizeAlign t f.ty).2 f.align) (emp.length + 1)
+      (alignUp ((cur + 7) / 8) (max (L.sizeAlign t f.ty).2 f.align)) :=
   avoidEmpty_dvd _ _ _ _ _ (alignUp_dvd _ _ h)
 
 /-- The bit where a bit-field of width `w`, `0 < w ≤ u`, starts after bit `cur`, in storage units
@@ -88,10 +88,10 @@ def bitStart (cur w u : Nat) : Nat := if cur / u == (cur + w - 1) / u then cur e
 
 /-- `fieldStep` places a bit-field at `bitStart`, with units of the alignment of its type. -/
 theorem fieldStep_bit (t : Target) (L : Layouts) (cur al : Nat) (offs : List Nat) (emp : List (Nat × Lookup.ClassId))
-    (f : Field) (w : Nat) (hw : f.width = some w) (h0 : 0 < w) :
+    (f : Field) (w : Nat) (hw : f.width = some w) (h0 : 0 < w) (ha : f.align = 0) :
     (fieldStep t L (cur, al, offs, emp) f).1 = bitStart cur w (8 * (L.sizeAlign t f.ty).2) + w := by
   obtain ⟨w', rfl⟩ : ∃ w', w = w' + 1 := ⟨w - 1, by omega⟩
-  simp only [fieldStep, hw, bitStart]
+  simp only [fieldStep, hw, bitStart, ha, Nat.max_zero]
 
 /-- [class.bit]/1 under the target's policy: a bit-field starts at or after the fields before
 it and lies within one storage unit, an aligned unit of the size of its type (here its

@@ -793,6 +793,8 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
   up to CWG3265), no issue on partial reuse; the compilers unchanged (21.1.8, 16.2.0), so no probe was rerun; kijun keeps the stop.
   Rechecked in S76 (2026-12-31): still revision 121c (issues up to CWG3265), no issue on partial reuse; the compilers unchanged, so no
   probe was rerun. S76 reaches the question from implicit object creation too: a float a non-allocating call creates over `p.b` ends `p`
+  Rechecked in S77 (2026-12-31): still revision 121c (issues up to CWG3265), no issue on partial reuse; `clang++ --version` and
+  `g++ --version` unchanged (21.1.8, 16.2.0), so the probes were not rerun.
   partly (`tests/run/ub-operator-new-non-allocating-subobject-other-type-block-exit.cpp`), and `p.a` then stops as after the placement;
   kijun keeps the stop.
 
@@ -989,7 +991,8 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
   implicitly created objects; related, CWG2469 (drafting, "Implicit object creation vs constant expressions"), CWG3039 (open,
   "Undefined behavior from implicit object creation ignores observable checkpoints"), CWG3042 (open, "Implicit object creation is
   insufficient to model effective type rule of C"), CWG2675 (open, "start_lifetime_as, placement-new, and active union members").
-  Probes: `tests/unclear/intro-object-13-created-values.{1,2,3,4}.cpp`; `tests/run/later-operator-new-non-allocating-other-type.cpp`,
+  Rechecked in S77 (2026-12-31): still revision 121c (issues up to CWG3265); CWG2469 still drafting, CWG3039, CWG3042 and CWG2675 still
+  open, no new issue: kijun keeps its stop. Probes: `tests/unclear/intro-object-13-created-values.{1,2,3,4}.cpp`; `tests/run/later-operator-new-non-allocating-other-type.cpp`,
   `-zero-bytes.cpp`, `-array-new-value-init.cpp`, `-after-pseudo-destructor-read.cpp`.
 
 ### [new.delete.placement]/2: what does the non-allocating form do with the null pointer value?
@@ -1287,3 +1290,56 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
   storage; no issue on the delete-expression in the CWG list, revision 121c, checked 2026-12-31). Probes:
   `tests/unclear/basic-life-7-delete-after-reuse.{1,2,3}.cpp`; `tests/run/new-array-unsigned-char-placement.cpp`,
   `ub-new-array-char-placement-delete.cpp`, `new-array-char-placement.cpp` test kijun's reading.
+
+### [dcl.align]/1, /5, [basic.align]/1: what alignment does an alignment-specifier give a variable or a data member of reference type?
+
+- **Wording**: [dcl.align]/1: "An alignment-specifier may be applied to a variable or to a class data member", and a variable is
+  "introduced by the declaration of a reference other than a non-static data member or of an object" ([basic.pre]/5); /5: the
+  alignment specified shall not be "less strict than the alignment that would be required for the entity being declared if all
+  alignment-specifiers appertaining to that entity were omitted"; but alignment requirements are of object types ([basic.align]/1),
+  a reference is no object and whether it requires storage is unspecified ([dcl.ref]/4). Readings: (a) allowed and without effect
+  (a reference has no alignment requirement, so nothing is less strict); (b) it aligns the storage the implementation gives the
+  reference, /5 against that storage's alignment (a pointer's); (c) ill-formed (CWG3024's suggested resolution).
+- **kijun**: not decided: a variable or data member of reference type with an alignment-specifier stops (`Env.alignVar`, the
+  data member path of `elabItems`; MODEL.md 9.1's S77 [D]; `tests/run/later-alignas-reference.cpp`).
+- **Clang** (21.1.8, `-std=c++2c -pedantic-errors`): probe 1 (`alignas(16) int& r = g;`, a member `alignas(16) int& m;` of `struct
+  S { char c; ... }`) accepted, prints `32 16 3` (the member aligned to 16, so `sizeof(S)` 32), exit 0; probe 2 (`alignas(1) int& r =
+  g;`) rejected: "requested alignment is less than minimum alignment of 8 for type 'int &'" (reading (b)).
+- **GCC** (16.2.0, same flags): probe 1 accepted, prints `32 16 3`, exit 0; probe 2 accepted, exit 0 (reading (a) or (b) without /5).
+- Clang and GCC agree on probe 1 and differ on probe 2; kijun stops on both.
+- **Status**: CWG3024 (open, "Alignment of references", read 2026-12-31, revision 121c), whose suggested resolution forbids it.
+  Probes: `tests/unclear/dcl-align-1-reference.{1,2}.cpp`.
+
+### [dcl.align]/4, /6: does a declaration whose only alignment-specifier is `alignas(0)` "have an alignment-specifier" for /6?
+
+- **Wording**: /4: "The alignment requirement of an entity is the strictest nonzero alignment specified by its alignment-specifiers,
+  if any; otherwise, the alignment-specifiers have no effect"; /6: "any non-defining declaration of that entity shall either specify
+  equivalent alignment or have no alignment-specifier. Conversely, if any declaration of an entity has an alignment-specifier, every
+  defining declaration of that entity shall specify an equivalent alignment". Readings: (a) `alignas(0)` is an alignment-specifier,
+  so `struct alignas(0) T; struct T { int v; };` (probe 1) is ill-formed if the definition does not "specify an equivalent alignment"
+  (what alignment does `alignas(0)` specify?), and `struct alignas(8) T { int v; }; struct alignas(0) T;` (probe 2) too; (b) one
+  with no effect counts as absent: both well-formed.
+- **kijun**: reading (b) (MODEL.md 9.1's S77 [I]; `Env.alignFwd`, `StaticInfo.aligned`, `Env.alignStaticRedecl` compare the
+  alignments /4 gives, none for `alignas(0)`): probes 1 and 2 exit 0.
+- **Clang** (21.1.8, `-std=c++2c -pedantic-errors`): probe 1 rejected: "'alignas' must be specified on definition if it is
+  specified on any declaration"; probe 2 accepted, exit 0.
+- **GCC** (16.2.0, same flags): probe 1 accepted with a warning ("requested alignment '0' is not a positive power of 2"), exit 0;
+  probe 2 accepted with a warning ("type attributes ignored after type is already defined"), exit 0.
+- GCC agrees with kijun; Clang reads probe 1 as (a) and probe 2 as (b).
+- **Status**: candidate Core issue; related: CWG2223 (drafting, "Multiple alignas specifiers") and CWG1617 (open, "alignas and
+  non-defining declarations"), read 2026-12-31 (revision 121c), neither about `alignas(0)`. Probes: `tests/unclear/dcl-align-6-zero.{1,2}.cpp`.
+
+### [dcl.align]/6: may two declarations of a class that are not definitions specify different alignments when the class is not defined?
+
+- **Wording**: /6 relates non-defining declarations only to "the defining declaration of an entity" and defining declarations to
+  "any declaration"; `struct alignas(8) S; struct alignas(16) S;` with no definition of `S` (probe 1) meets neither condition.
+  Readings: (a) well-formed by the letter; (b) the declarations of one entity must agree (CWG2223's February 2017 notes: "the
+  requirement for compatibility should apply to all declarations").
+- **kijun**: reading (a), the letter (`Env.alignFwd` records each and compares at the definition, which then makes one of them
+  ill-formed; MODEL.md 9.1's S77 [D]): probe 1 exits 0.
+- **Clang** (21.1.8, `-std=c++2c -pedantic-errors`): rejected: "redeclaration has different alignment requirement (16 vs 8)".
+- **GCC** (16.2.0, same flags): accepted, exit 0.
+- GCC agrees with kijun, Clang follows reading (b).
+- **Status**: CWG2223 (drafting, "Multiple alignas specifiers", read 2026-12-31, revision 121c) asks exactly this; CWG1617 (open)
+  the same for `extern` variables. Probe: `tests/unclear/dcl-align-6-two-declarations.1.cpp`.
+

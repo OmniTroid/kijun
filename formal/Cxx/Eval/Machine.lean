@@ -200,6 +200,10 @@ structure Alloc where
   past the end ([expr.add]/4), `i + 1` for an indirection through a pointer to element `i` ([expr.unary.op]/1) (`markNeed`); for
   `kEmpty`'s answer on a later operation through another type (MODEL.md 9.4's S73 [I]). -/
   need : Nat := 0
+  /-- S77: the alignment the alignment-specifiers of the variable whose storage this is give it (`Program.objAligns`), 0 for none:
+  the policy aligns its start to the larger of it and its type's (`storageBaseAlign`, DESIGN.md component 1), as [dcl.align]/4
+  requires and nothing more. Set with its other properties at the end of its initialization (`markConst`). -/
+  declAlign : Nat := 0
 
 /-- S67: the alignment the storage an allocation function without an alignment parameter returns has
 ([basic.stc.dynamic.allocation]/3: at least that of every object without new-extended alignment of the requested size, or no
@@ -609,8 +613,12 @@ def setConst (a : Nat) : M Unit := do
   let al ← getAlloc a
   modify fun s => { s with allocs := s.allocs.set! a { al with const := true } }
 
-/-- `setConst` for the object `o` if semantic analysis recorded it as a const object (`Program.constObjs`). -/
-def markConst (prog : Program) (o : Obj) (a : Nat) : M Unit :=
+/-- `setConst` for the object `o` if semantic analysis recorded it as a const object (`Program.constObjs`); S77: and the alignment
+its alignment-specifiers give it (`Program.objAligns`, `Alloc.declAlign`). -/
+def markConst (prog : Program) (o : Obj) (a : Nat) : M Unit := do
+  if let some n := prog.objAligns.lookup o then
+    let al ← getAlloc a
+    modify fun s => { s with allocs := s.allocs.set! a { al with declAlign := n } }
   if prog.constObjs.contains o then setConst a else pure ()
 
 /-- S64: the machine's capacity for an array new-expression's array object, in scalars (cells): a larger one is a limit of
@@ -1081,7 +1089,8 @@ def storageBaseAlign (t : Target) (L : Layouts) (al : Alloc) : Nat :=
   -- of two dividing both; for arrays of char and unsigned char at least the draft's guarantee ([expr.new]'s amount-of-space
   -- paragraph, `draftCharArrayAlign`, `Formal/CastLife.lean`: `draftCharArrayAlign_dvd`, `alignCase_draft`)
   else if al.dynamic && al.arrayNew then (if al.cookie == 0 then al.storageAlign else Nat.gcd al.storageAlign al.cookie)
-  else (L.sizeAlign t al.ty).2
+  -- S77: a variable with alignment-specifiers, aligned to the alignment they give (`Alloc.declAlign`) if stricter
+  else max (L.sizeAlign t al.ty).2 al.declAlign
 
 /-- S75: the largest power of two no greater than `n` (1 for `n` < 2). -/
 def pow2Floor : Nat → Nat

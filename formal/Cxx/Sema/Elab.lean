@@ -1049,6 +1049,9 @@ structure Program where
   makes each a const object at the end of its initialization (`Alloc.const`, [dcl.type.cv]/4); the temporaries
   of full-expressions are `TExpr.constObj`, string literal objects const by their type ([lex.string]/1). -/
   constObjs : List Obj := []
+  /-- S77: the variables whose alignment-specifiers give them an alignment ([dcl.align]/4), with it: the machine aligns their
+  storage to the larger of it and their type's (`Alloc.declAlign`, `storageBaseAlign`; DESIGN.md component 1). -/
+  objAligns : List (Obj × Nat) := []
   /-- The objects with static storage duration that have constant destruction and whose destruction invokes a
   user-provided constexpr destructor (`Env.constDestruction`, S55): destroyed at termination after every other object with
   static storage duration, in the reverse order of their deemed construction ([basic.start.term]/3). -/
@@ -1383,6 +1386,10 @@ structure StaticInfo where
   /-- Declared `constexpr` in its class ([dcl.constexpr]/1: implicitly inline), so it may be redeclared outside
   the class without an initializer ([basic.def]/2, [class.static.data]/4, [depr.static.constexpr]). -/
   constexpr : Bool := false
+  /-- S77: its declaration in the class has alignment-specifiers, and the alignment they give (/4: none for `alignas(0)`
+  alone), which its definition outside the class shall specify equivalently ([dcl.align]/6). -/
+  aligned : Bool := false
+  align : Option Nat := none
 
 /-- How a class inherits a constructor of a base class ([namespace.udecl]/2, /13): the class `B` of the
 constructor ([class.inhctor.init]/1), the ways it was inherited (each the base-specifiers from the class:
@@ -1532,6 +1539,10 @@ structure ClassInfo where
   [dcl.typedef]/5 restricts it as: its own, or that of a class it is a member class of, recursively
   (`Env.linkRoot`). -/
   linkRoot : Option (String × Nat) := none
+  /-- S77: the alignment the alignment-specifiers of its class-head give it ([dcl.align]/4; none without them or for `alignas(0)`
+  alone), which its layout's alignment covers and later declarations `class-key attribute-specifier-seq identifier ;` shall
+  specify equivalently (/6). -/
+  alignSpec : Option Nat := none
   /-- The scope of its innermost enclosing namespace ([basic.lookup.argdep]/4, `Env.classNs`). -/
   nsScope : Lookup.ScopeId := ⟨0⟩
   /-- A union ([class.union.general]/1). -/
@@ -1804,6 +1815,13 @@ structure Env where
   methods : List TFun := []
   /-- The complete objects declared so far that are const objects (`Program.constObjs`). -/
   constObjs : List Obj := []
+  /-- S77: the variables declared so far with an alignment their alignment-specifiers give (`Program.objAligns`). -/
+  objAligns : List (Obj × Nat) := []
+  /-- S77: the declarations `class-key attribute-specifier-seq identifier ;` met so far of classes not defined then, each with
+  the alignment its alignment-specifiers give (never none: a declaration whose specifiers all have the value 0 counts as one without
+  them, [I]) and its line, for [dcl.align]/6 at the
+  definition. -/
+  fwdAligns : List (ClassId × Option Nat × Nat) := []
   /-- The table of functions (`Entities.lean`): the functions declared so far, by their keys. -/
   fns : Lookup.Funs := #[]
   /-- The static data members a class definition defines in its member-specification, with their
@@ -2705,6 +2723,7 @@ def Env.after (outer inner : Env) : Env :=
                fns := inner.fns, decls := inner.decls, point := inner.point, staticGlobals := inner.staticGlobals,
                nothrowFns := inner.nothrowFns, implClasses := inner.implClasses, funs := inner.funs,
                locals := inner.locals, constObjs := inner.constObjs, constDestruction := inner.constDestruction,
+               objAligns := inner.objAligns, fwdAligns := inner.fwdAligns,
                -- the classes whose destruction is not constexpr, kept with the complete classes (S48)
                consts := { outer.consts with userDtors := inner.consts.userDtors, cxDtors := inner.consts.cxDtors, dyn := inner.consts.dyn,
                                              typeInfoEq := inner.consts.typeInfoEq, typeInfoCls := inner.consts.typeInfoCls,
@@ -9125,6 +9144,93 @@ def Env.foldStep (env : Env) (ty : Ty) (pe : List Nat × TExpr) (obj : Option (O
 def Env.foldCalls (env : Env) (ty : Ty) (inits : Inits) (obj : Option (Obj × Bool) := none) : Except NotConstant Inits :=
   inits.mapM (env.foldStep ty · obj)
 
+/-- S77: the alignment the alignment-specifiers `specs` of a declaration require ([dcl.align]/2 to /4): each constant-expression an
+integral constant expression ([expr.const.core]; `Env.constInt`, the constant mode included, as a bit-field's width), its value 0 or
+an alignment value of the implementation (`alignmentValue`: a power of two up to the policy's `maxAlignment`, [basic.align]/4, /9),
+the type-id form `alignof`'s ([dcl.align]/3, `Expr.alignofType`, with [expr.alignof]'s rules); the strictest nonzero one, none if
+there is none (/4: then they have no effect). -/
+def Env.alignOfSpecs (env : Env) (specs : List AlignSpec) : Except Err (Option Nat) := do
+  let mut best : Nat := 0
+  for sp in specs do
+    let senv := { env with line := sp.line }
+    let r := rvalue (← elabExpr 100000 senv sp.e)
+    let v ← match intValue senv r with
+      | none => do senv.constStop r.e; err senv "the constant-expression of an alignment-specifier shall be an integral constant expression ([dcl.align]/2)"
+      | some (ev, _) => match senv.constInt ev with
+        | none => do senv.constStop ev; err senv "the constant-expression of an alignment-specifier shall be an integral constant expression ([dcl.align]/2)"
+        | some v => pure v
+    if v != 0 then
+      if !alignmentValue v then
+        if v > 0 && (v.toNat &&& (v.toNat - 1)) == 0 then
+          return ← err senv s!"the alignment-specifier requests the extended alignment {v}, which the implementation does not support ([dcl.align]/2, [basic.align]/9; the policy's strictest alignment is {maxAlignment})"
+        return ← err senv s!"the constant expression of an alignment-specifier evaluates to {v}, which is not an alignment value ([dcl.align]/2, [basic.align]/4: a power of two)"
+      best := max best v.toNat
+  pure (if best == 0 then none else some best)
+
+/-- S77: [dcl.align]/5: the alignment `a` the alignment-specifiers of a declaration of an entity of type `ty` specify is not less
+strict than the type's ([expr.alignof]/3: a reference's is its referenced type's). -/
+def Env.alignNotWeaker (env : Env) (what : String) (ty : Ty) (a : Option Nat) : Except Err Unit :=
+  match a with
+  | some a =>
+    if a < env.alignOfTy ty then
+      err env s!"the alignment-specifiers of {what} specify the alignment {a}, less strict than the alignment {env.alignOfTy ty} it would have without them ([dcl.align]/5)"
+    else pure ()
+  | none => pure ()
+
+/-- S77: the alignment-specifiers of the declaration `d` of the variable `id` of type `ty` ([dcl.align]/1 to /6): their alignment,
+not less strict than the type's (/5), recorded for the machine (`Program.objAligns`); a static data member's definition outside
+its class specifies the alignment its declaration in the class specifies, if that has alignment-specifiers (/6: "if any
+declaration of an entity has an alignment-specifier, every defining declaration of that entity shall specify an equivalent
+alignment"; a definition with them and a declaration without them is allowed, /6's first sentence). [I] On a reference, which is
+a variable ([basic.pre]/5) whose alignment requirement [basic.align] does not give: not in the reference yet (docs/UNCLEAR.md). -/
+def Env.alignVar (env : Env) (d : VarDecl) (ty : Ty) (id : VarId) : Except Err Env := do
+  let decl : Option StaticInfo := d.member.bind fun c => (env.cls? c).bind (·.statics.find? (·.id == id))
+  if d.aligns.isEmpty && !(decl.any (·.aligned)) then return env
+  if (match ty with | .ref .. => true | _ => false) && !d.aligns.isEmpty then
+    return ← err env "an alignment-specifier applied to a variable of reference type is not in the reference yet"
+  let a ← env.alignOfSpecs d.aligns
+  env.alignNotWeaker s!"'{d.name}'" ty a
+  if let some si := decl then
+    if si.aligned && si.align != a then
+      return ← err env s!"the definition of the static data member '{d.name}' does not specify the alignment its declaration in the class specifies ([dcl.align]/6)"
+  match a with
+  | some n => pure { env with objAligns := (.var id, n) :: env.objAligns }
+  | none => pure env
+
+/-- S77: [dcl.align]/6 for a declaration of the static data member `si` outside its class that `elabVar` does not elaborate: the
+definition of one initialized in its class (`defining`: if the declaration in the class has alignment-specifiers, it specifies the
+same alignment, and its own alignment is the variable's), and a redeclaration of a constexpr one, whose declaration in the class is
+the definition (with alignment-specifiers, it specifies the alignment the definition specifies). /5 for its own. -/
+def Env.alignStaticRedecl (env : Env) (d : VarDecl) (si : StaticInfo) (defining : Bool) : Except Err Env := do
+  if d.aligns.isEmpty && !si.aligned then return env
+  if (match d.ty with | .ref .. => true | _ => false) && !d.aligns.isEmpty then
+    return ← err env "an alignment-specifier applied to a variable of reference type is not in the reference yet"
+  let a ← env.alignOfSpecs d.aligns
+  env.alignNotWeaker s!"'{d.name}'" d.ty a
+  if defining && si.aligned && si.align != a then
+    return ← err env s!"the definition of the static data member '{d.name}' does not specify the alignment its declaration in the class specifies ([dcl.align]/6)"
+  if !defining && a.isSome && si.align != a then
+    return ← err env s!"the redeclaration of the static data member '{d.name}' does not specify the alignment its definition in the class specifies ([dcl.align]/6)"
+  match a with
+  | some n => if defining then pure { env with objAligns := (.var si.id, n) :: env.objAligns } else pure env
+  | none => pure env
+
+/-- S77: [dcl.align]/6 for a declaration `class-key attribute-specifier-seq identifier ;` of the class `c` with the
+alignment-specifiers `specs` (none: no constraint): it specifies an alignment equivalent to that of the definition, if the class is
+defined (/6's first sentence, and its second for the definition), else recorded for the definition to specify (`fwdAligns`). [I]
+The alignment specified is /4's: none for `alignas(0)` alone, and such a declaration counts as one without alignment-specifiers for /6. -/
+def Env.alignFwd (env : Env) (c : ClassId) (specs : List AlignSpec) : Except Err Env := do
+  if specs.isEmpty then return env
+  let a ← env.alignOfSpecs specs
+  -- [I] alignment-specifiers that all have the value 0 have no effect (/4): the declaration counts as one without them
+  if a.isNone then return env
+  match env.cls? c with
+  | some ci =>
+    if ci.alignSpec != a then
+      err env "the declaration of the class specifies an alignment that is not equivalent to the one its definition specifies ([dcl.align]/6)"
+    else pure env
+  | none => pure { env with fwdAligns := (c, a, env.line) :: env.fwdAligns }
+
 /-- A declared variable, of key `key`: its variable, completed type, whether it is zeroed first, and the
 values written to it. A reference bound to a temporary comes with that temporary, an object with an
 ID of its own declared first, which persists for the lifetime of the reference ([class.temporary]/6). -/
@@ -9167,6 +9273,8 @@ def elabVar (env : Env) (d : VarDecl) (global : Bool) (key : VarKey) :
   let (env', id) ← declare (match d.id with | some i => env.past i | none => env) d.id d.prior d.name d.const ty global key
   -- [basic.type.qualifier]/1: a const object, from the end of its initialization ([dcl.type.cv]/4)
   let env' := env'.markConst (.var id) (constObject d.const ty)
+  -- S77: the alignment its alignment-specifiers require ([dcl.align]), for the machine
+  let env' ← env'.alignVar d ty id
   match ty with
   | .ref c t =>
     -- [class.temporary]/6: the glvalue the reference binds, each temporary whose lifetime it extends replaced by
@@ -9898,6 +10006,13 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
   -- [class.derived.general]/2: each base class is a complete class
   for (b, _) in d.bases do
     if (env.cls? b).isNone then return ← err env "the base class is incomplete here"
+  -- S77: the alignment the alignment-specifiers of its class-head require ([class.pre]/2, [dcl.align]/2 to /4), evaluated where
+  -- the class-head is; every earlier declaration `class-key attribute-specifier-seq identifier ;` of it with alignment-specifiers
+  -- specifies the same ([dcl.align]/6: "every defining declaration of that entity shall specify an equivalent alignment")
+  let calign ← env.alignOfSpecs d.aligns
+  for (c, a, _) in env.fwdAligns do
+    if c == d.id && a != calign then
+      return ← err env s!"the definition of '{d.name}' does not specify the alignment a declaration of it specifies ([dcl.align]/6)"
   -- its member using-declarators ([namespace.udecl]/3): what only semantic analysis tells of the
   -- declarations each names
   -- /8 for the member functions they name, after /11's hiding
@@ -10400,14 +10515,21 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
   -- a dynamic class is not POD (Itanium C++ ABI 1.1)
   let pod := !poly && d.bases.isEmpty && !userInfos.any (·.user) && !userAssigns.any (fun a => a.copy && a.user) && !userDtor &&
     !ms.any (·.hasInit) && sameAccess && ms.all fun m => !isRef m.ty && ((elemCls m.ty).map (·.layout.pod)).getD true
-  let layout := if d.isUnion then { unionLayout env.target env.layouts d.id fields standard with pod := pod }
-    else classLayout env.target env.layouts d.id fields standard (d.bases.map (·.1)) pod poly d.virtualBases
+  let layoutWith (ca : Nat) : ClassLayout :=
+    if d.isUnion then { unionLayout env.target env.layouts d.id fields standard ca with pod := pod }
+    else classLayout env.target env.layouts d.id fields standard (d.bases.map (·.1)) pod poly d.virtualBases ca
+  -- S77: [dcl.align]/5: not less strict than the alignment the class would have without its alignment-specifiers
+  if let some ca := calign then
+    if ca < (layoutWith 0).align then
+      return ← err env s!"the alignment-specifiers of '{d.name}' specify the alignment {ca}, less strict than the alignment {(layoutWith 0).align} it would have without them ([dcl.align]/5)"
+  let layout := layoutWith (calign.getD 0)
   -- [basic.type.qualifier]/1: the members of a const-qualified type, or of an array type of const elements, are
   -- const objects in every object of the class (`ClassLayout.constMembers`, [dcl.type.cv]/4)
   let layout := { layout with constMembers := (ms.zipIdx.filter fun (m, _) => m.const && !m.base && !isRef m.ty).map (·.2) }
   let info : ClassInfo :=
     { id := d.id, name := d.name, members := ms, methods := methods, ctors := ctors, statics := staticInfos
       outer := d.outer, nsScope := env.classNs 1000 d.id, linkName := d.linkName.map (·.1), linkRoot := env.linkRoot d
+      alignSpec := calign
       userCtors := userCtors, userDefault := userDefault, trivialCopy := trivialCopy
       userDtor := userDtor, trivialDtor := trivialDtor, dtorDeleted := dtorDeleted, dtorAccess := dtorAccess, dtor := dtorFn
       dtorConstexpr := dtorDefs.any (·.constexpr)
@@ -10711,13 +10833,20 @@ def elabItems (fuel : Nat) (env : Env) (d : ClassDef)
         -- [class.union.anon]/1: the names of the members of an anonymous union member are bound in
         -- the class scope, at the anonymous union member's declaration; the union is complete at
         -- its closing brace ([class.mem.general]/11)
+        -- S77: the alignment its alignment-specifiers require ([dcl.align]/2 to /5), in its field (`Field.align`)
+        let fa ← (if m.aligns.isEmpty then pure none else do
+          if (match m.ty with | .ref .. => true | _ => false) then
+            return ← err env "an alignment-specifier applied to a data member of reference type is not in the reference yet"
+          let fa ← { env with access := d.id :: env.access }.alignOfSpecs m.aligns
+          env.alignNotWeaker s!"the member '{m.name}'" m.ty fa
+          pure fa : Except Err (Option Nat))
         let env := if !m.anon then declared env none else match m.ty with
           | .classT u =>
             let ums := ((env.cls? u).map (·.members)).getD []
             (m.anonIds.zip ums.zipIdx).foldl (fun env (i, (um, j)) =>
               (env.bind (some i) (anonEntity d.id m k u um j)).past i) env
           | _ => env
-        elabItems fuel env d pend fns place others acc ({ ty := m.ty } :: fields) rest
+        elabItems fuel env d pend fns place others acc ({ ty := m.ty, align := fa.getD 0 } :: fields) rest
       | some we => do
         -- [class.bit]/1: of integral or enumeration type, its width an integral constant
         -- expression, evaluated in the class scope as declared so far
@@ -10753,7 +10882,9 @@ def elabItems (fuel : Nat) (env : Env) (d : ClassDef)
         | .enumT _ => true
         | _ => false
       let vd : VarDecl := { name := m.name, const := m.const, ty := m.ty, init := m.init, direct := m.direct, id := m.id,
-                            constexpr := m.constexpr }
+                            constexpr := m.constexpr, aligns := m.aligns }
+      -- S77: the alignment its declaration in the class specifies ([dcl.align]/4, /5), for /6 at its definition
+      let sal ← senv.alignOfSpecs m.aligns
       if m.inline || m.init.isSome then
         if !m.inline && !(m.const && integral) then
           return ← err senv s!"the static data member '{m.name}' is initialized in its class but is neither inline nor a const integral"
@@ -10766,7 +10897,8 @@ def elabItems (fuel : Nat) (env : Env) (d : ClassDef)
         let g : TGlobal := { id := .var id, ty := ty, line := m.line, inits := inits }
         let gs := [g]
         let si : StaticInfo := { name := m.name, ty := ty, const := m.const || arrayConst ty, access := m.access, id := id,
-                                 inline := m.inline, hasInit := !m.inline, constexpr := m.constexpr }
+                                 inline := m.inline, hasInit := !m.inline, constexpr := m.constexpr,
+                                 aligned := sal.isSome, align := sal }
         let env := { (env.after senv').withConstsOf senv' with staticGlobals := gs ++ env.staticGlobals }
         elabItems fuel (env.bind m.id (staticEntity si d.id)) d pend fns place others (si :: acc) fields rest
       else
@@ -10774,7 +10906,11 @@ def elabItems (fuel : Nat) (env : Env) (d : ClassDef)
         -- ([class.static.data]/3, [basic.link]/8)
         let (env, id) := env.declareVar (.member d.id m.name)
         let env := { env with consts := { env.consts with types := (.var id, m.ty) :: env.consts.types } }
-        let si : StaticInfo := { name := m.name, ty := m.ty, const := m.const || arrayConst m.ty, access := m.access, id := id }
+        if (match m.ty with | .ref .. => true | _ => false) && !m.aligns.isEmpty then
+          return ← err senv "an alignment-specifier applied to a variable of reference type is not in the reference yet"
+        senv.alignNotWeaker s!"'{m.name}'" m.ty sal
+        let si : StaticInfo := { name := m.name, ty := m.ty, const := m.const || arrayConst m.ty, access := m.access, id := id,
+                                 aligned := sal.isSome, align := sal }
         elabItems fuel (env.bind m.id (staticEntity si d.id)) d pend fns place others (si :: acc) fields rest
 
 end
@@ -11150,7 +11286,9 @@ def elabStmt (fuel : Nat) (env : Env) : Stmt → Except Err (Env × TStmt)
       let env ← elabClass 100000 (env.addLocal ((d.linkName.map (·.1)).getD d.name) (.cls d.id) d.linkName.isSome) d
       let env ← elabDmis 100000 env d
       pure (← elabClassMethods fuel env d, .nop)
-    | .classFwd _ n c => pure (env.addLocal n (.cls c), .nop)
+    | .classFwd l n c al => do
+      let env ← { env with line := l }.alignFwd c al
+      pure (env.addLocal n (.cls c), .nop)
     | .alias _ => pure (env, .nop)
     | .staticAssert a => do env.staticAssert a; pure (env, .nop)
     | .usingD line u => do pure (← { env with line := line }.usingDecl u, .nop)
@@ -11526,7 +11664,7 @@ def staticDef (env : Env) (d : VarDecl) (cls : ClassId) (line : Nat) : Except Er
   if si.constexpr && d.init.isNone then
     if d.ty != si.ty || (d.const || arrayConst d.ty) != si.const then
       return ← err env s!"the redeclaration of '{d.name}' does not have the type of its declaration"   -- [basic.link]/11
-    return (env, [])
+    return (← env.alignStaticRedecl d si false, [])
   -- [basic.def.odr]/2: one definition; an inline one is defined in its class
   if si.inline || env.staticsDefined.contains si.id then return ← err env s!"redefinition of '{d.name}'"
   if d.ty != si.ty || (d.const || arrayConst d.ty) != si.const then
@@ -11535,7 +11673,7 @@ def staticDef (env : Env) (d : VarDecl) (cls : ClassId) (line : Nat) : Except Er
   if si.hasInit then
     -- /4: initialized in its class, it is defined without an initializer
     if d.init.isSome then err env s!"'{d.name}' is initialized in its class and in its definition"
-    else pure (env, [])
+    else pure (← env.alignStaticRedecl d si true, [])
   else do
     -- the variable of its key, the one declared in the class: the declaration adds no entry
     let cenv := env.inClass cls
@@ -11550,6 +11688,7 @@ functions and globals of `prog` are in reverse order until `finish`. -/
 def elabDecl1 (env : Env) (prog : Program) : TopDecl → Except Err (Env × Program)
   | .usingD line u => do pure (← { env with line := line }.usingDecl u, prog)
   | .staticAssert a => do env.staticAssert a; pure (env, prog)
+  | .classFwd line c al => do pure (← { env with line := line }.alignFwd c al, prog)
   | .enumD _ d => do
     let env ← elabEnum env d
     pure (env, prog)
@@ -12465,7 +12604,7 @@ def finish (env : Env) (prog : Program) : Except Err Program := do
                          vars := env.vars, vtables := vtables, dynClasses := dynClasses, globals := globals,
                          nontrivialCtors := nontrivialCtors, excClasses := excClasses, nothrowFns := env.nothrowFns,
                          badCast := badCast, badTypeid := badTypeid, badArrayNewLength := badLength, typeInfos := typeInfos,
-                         constDestruction := env.constDestruction,
+                         constDestruction := env.constDestruction, objAligns := env.objAligns,
                          -- [expr.typeid]/1: a `type_info` object is an lvalue of type `const std::type_info`
                          constObjs := env.constObjs ++ typeInfos.zipIdx.map fun (_, i) => Obj.typeInfo i }
         pure (env.termTables done)

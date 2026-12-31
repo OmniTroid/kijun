@@ -1129,6 +1129,51 @@ def catalogue : List Entry := [
     behavior := "Clang 21 and GCC 16 accept the static_assert-declarations (they evaluate such a cast as its operand)."
     switch := none
     clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "alignas-type-appertainment", kind := .extension, rules := ["[dcl.spec.general]/1", "[dcl.ptr]/1", "[dcl.array]/3", "[dcl.align]/1"]
+    standard := "An attribute-specifier-seq after a decl-specifier-seq appertains to the type it determines ([dcl.spec.general]/1), one after a ptr-operator to the pointer type ([dcl.ptr]/1), one after an array declarator's `]` to the array type ([dcl.array]/3), and an alignment-specifier may be applied only to a variable, a class data member that is not a bit-field, or a class ([dcl.align]/1): `int alignas(8) x;` (probe 1), `struct S { int v; } alignas(8) s;` (probe 2), `int* alignas(8) p;` (probe 3) and `int a[2] alignas(8);` (probe 4) are ill-formed (S77)."
+    behavior := "GCC 16 accepts them with a warning (-Wattributes, or none for probes 1 and 2), applying the alignment to the variable; Clang 21 rejects them."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "alignas-entity-not-allowed", kind := .extension, rules := ["[dcl.align]/1", "[dcl.fct.def.general]/1", "[dcl.typedef]/2", "[dcl.enum]/1", "[class.bit]/1"]
+    standard := "An alignment-specifier shall not be applied to a function (probe 1, a definition; probe 8, a member function), a typedef-name (probe 2, `alignas(8) typedef int T;`; probe 3, the alias-declaration `using T alignas(8) = int;`), an enumeration (probe 4, `enum alignas(8) E { a };`), a bit-field (probe 5, at the start of the member-declaration; probe 6, after its identifier) or the variable of an exception-declaration (probe 7) ([dcl.align]/1, which lists what it may be applied to) (S77)."
+    behavior := "GCC 16 accepts them with a warning (-Wattributes, -Wpedantic for the exception-declaration); Clang 21 rejects them."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "alignas-redeclaration", kind := .extension, rules := ["[dcl.align]/6"]
+    standard := "If the defining declaration of an entity has an alignment-specifier, a non-defining declaration specifies an equivalent alignment or has none, and if any declaration has one, every defining declaration specifies an equivalent alignment ([dcl.align]/6): `struct alignas(16) S;` after `struct alignas(8) S { ... };` (probe 1), `struct S { ... };` after `struct alignas(8) S;` (probe 2), the definition of a static data member declared `alignas(16)` in its class without an alignment-specifier (probe 3) or with `alignas(32)` (probe 4), the definition of a const one initialized in its class without the alignment-specifier its declaration there has (probe 5), and a redeclaration with `alignas(16)` of a constexpr one declared `alignas(8)` in its class, its definition (probe 6, [depr.static.constexpr]) are ill-formed, within one translation unit diagnosable (S77)."
+    behavior := "GCC 16 accepts them without a diagnostic (the alignment of probes 1 and 2 is the definition's); Clang 21 rejects them."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "alignas-elaborated-type-specifier", kind := .extension, rules := ["[dcl.type.elab]/3"]
+    standard := "An elaborated-type-specifier other than the sole constituent `class-key attribute-specifier-seq identifier ;` shall not have an attribute-specifier-seq ([dcl.type.elab]/3): `struct alignas(8) S* p;` is ill-formed (S77)."
+    behavior := "GCC 16 accepts it without a diagnostic; Clang 21 rejects it (\"an attribute list cannot appear here\")."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "alignas-without-declarator", kind := .extension, rules := ["[dcl.pre]/1", "[dcl.pre]/4"]
+    standard := "A simple-declaration begins with an attribute-specifier-seq only with an init-declarator-list ([dcl.pre]/1: `attribute-specifier-seq decl-specifier-seq init-declarator-list ;`), whose entities it appertains to (/4): `alignas(8) struct S { int v; };` is ill-formed (S77)."
+    behavior := "GCC 16 accepts it without a diagnostic (applying the alignment to nothing); Clang 21 rejects it (\"misplaced attributes; expected attributes here\")."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "alignas-less-strict", kind := .extension, rules := ["[dcl.align]/5"]
+    standard := "The combined effect of the alignment-specifiers of a declaration shall not specify an alignment less strict than the entity would have without them ([dcl.align]/5): `alignas(1) int x;` (probe 1), the member `alignas(1) int v;` (probe 2) and /5's example `struct alignas(1) U { S s; };` with `struct alignas(8) S {};` (probe 3) are ill-formed (S77)."
+    behavior := "GCC 16 accepts them without a diagnostic (keeping the stricter alignment); Clang 21 rejects them."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "alignas-member-without-declarator", kind := .extension, rules := ["[class.mem.general]/18"]
+    standard := "The attribute-specifier-seq of a member-declaration shall not appear if its member-declarator-list is omitted ([class.mem.general]/18): `alignas(8) struct S { int v; };` in a class (probe 1) and the anonymous union member `alignas(8) union { char c; };` (probe 2) are ill-formed (S77)."
+    behavior := "Clang 21 and GCC 16 accept them without a diagnostic (Clang aligns the anonymous union member)."
+    switch := none
+    clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "alignas-class-head-strictest", kind := .nonconforming, rules := ["[dcl.align]/4"]
+    standard := "The alignment requirement of an entity is the strictest nonzero alignment its alignment-specifiers specify ([dcl.align]/4): `struct alignas(16) alignas(4) S { char c; };` has alignment 16 (S77)."
+    behavior := "GCC 16 takes the last alignment-specifier of a class-head (alignof(S) is 4, and 8 for `alignas(4) alignas(16) alignas(8)`), the strictest for variables and members; Clang 21 gives 16."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "alignas-function-type-expression", kind := .missing, rules := ["[dcl.attr.grammar]/1", "[dcl.name]/1", "[dcl.ambig.res]/2", "[dcl.align]/4"]
+    standard := "In `alignas ( nofun-type-id )` and `alignas ( constant-expression )` ([dcl.attr.grammar]/1), `int()` is no nofun-type-id ([dcl.name]/1: a noptr-nofun-declarator's parameters-and-qualifiers follow a noptr-nofun-declarator), so `alignas(int())` is the constant-expression `int()`, a value-initialized int of value 0, which has no effect ([dcl.align]/4): `struct alignas(int()) S { char c; };` has alignment 1 (S77, as S47's `sizeof-function-type`)."
+    behavior := "Clang 21 takes `int()` for the type-id of a function type and rejects the program (\"invalid application of 'alignas' to a function type\"); GCC 16 takes it for that type-id too, with a warning (-Wpedantic), giving alignment 1, as the draft's value does."
+    switch := none
+    clang := .has probed, gcc := .lacks probed, msvc := .unknown },
   { id := "constexpr-delete-base-non-virtual", kind := .extension, rules := ["[expr.const.core]/2", "[expr.delete]/3"]
     standard := "A single-object delete expression whose operand points to a base class subobject of the object a new-expression created, whose class has no virtual destructor, has undefined behavior ([expr.delete]/3), so it is not part of a core constant expression (S63)."
     behavior := "GCC 16 accepts the static_assert-declaration; Clang 21 rejects it (its note: \"delete of object with dynamic type 'D' through pointer to base class type 'B' with non-virtual destructor\")."

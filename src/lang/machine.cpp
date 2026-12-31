@@ -104,6 +104,9 @@ struct Alloc {
   // S75 (Alloc.cookie): for an array new-expression's storage, the array allocation overhead the policy puts before its array
   // object (arrayCookie of its element type when it was allocated); 0 otherwise.
   u64 cookie = 0;
+  // S77: the alignment the alignment-specifiers of the variable whose storage this is give it (Program::alignObjs), 0 for
+  // none: storageBaseAlign aligns its start to the larger of it and its type's (Alloc.declAlign in Machine.lean).
+  u64 declAlign = 0;
   // S65 (Alloc.align): the storage an allocation function with an alignment parameter returned, with the alignment value.
   bool aligned = false;
   u64 align = 0;
@@ -856,6 +859,12 @@ struct Machine {
   // ([dcl.type.cv]/4; setConst); markConst for the object `o` if semantic analysis recorded it as one.
   void setConst(u32 a) { allocs[a].isConst = true; }
   void markConst(Obj o, u32 a) {
+    // S77: and the alignment its alignment-specifiers give it (Program::alignObjs, Alloc::declAlign; markConst in Machine.lean)
+    for (u32 i = prog.alignObjs.n; i > 0; i--)
+      if (prog.alignObjs[i - 1] == o) {
+        allocs[a].declAlign = prog.alignVals[i - 1];   // the latest, as Lean's lookup on its list
+        break;
+      }
     for (u32 i = 0; i < prog.constObjs.n; i++)
       if (prog.constObjs[i] == o) {
         setConst(a);
@@ -1333,7 +1342,9 @@ struct Machine {
       while (y != 0) { u64 t = x % y; x = y; y = t; }
       return x;
     }
-    return alignOf(a.ty);
+    // S77: a variable with alignment-specifiers, aligned to the alignment they give (Alloc::declAlign) if stricter
+    u64 al = alignOf(a.ty);
+    return a.declAlign > al ? a.declAlign : al;
   }
   // S75 (callUCharArray in Machine.lean): storage an allocation function call returned whose object is the array of unsigned
   // char a placement new-expression created at its start, with no implicit object creation's choice and no S68 reuse.

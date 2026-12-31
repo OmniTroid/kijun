@@ -948,6 +948,10 @@ def withSpecs (stat cx inl : Bool) (d : VarDecl) : VarDecl :=
   let d := { d with static := stat, inline := inl }
   if cx then constexprObj d else d
 
+/-- S77: [dcl.align]/1: the message for an alignment-specifier appertaining to `what` (`alignNotHere`'s text, for `declSpecs`). -/
+def alignNotHereEarly (what : String) : String :=
+  s!"an alignment-specifier appertains to {what}, but it may be applied only to a variable, a class data member that is not a bit-field, or a class ([dcl.align]/1)"
+
 /-- decl-specifier-seq restricted to type specifiers and `const`: (const, type). The type
 is a combination of keywords, or one type name ([dcl.type.simple]), or `enum` and the
 name of an enumeration ([dcl.type.elab]). A type alias of a const-qualified type gives its const
@@ -998,6 +1002,10 @@ def declSpecs (st : State) (ts : List Token) (ks : List String) (c : Bool) (name
           else .error s!"line {l}: invalid combination of type specifiers"
         | .ok (some _) => .error s!"line {l}: '{n}' does not name a class"
         | .ok none => .error s!"line {l}: an elaborated type specifier that declares a class is not in the reference yet"
+      -- S77: an elaborated-type-specifier with an attribute-specifier-seq other than `class-key attribute-specifier-seq
+      -- identifier ;` ([dcl.type.elab]/3); a class-specifier's class-head is taken at the start of a declaration
+      | { tok := .keyword "alignas", .. } :: _ =>
+        .error s!"line {l}: an elaborated-type-specifier other than 'class-key attribute-specifier-seq identifier ;' shall not have an attribute-specifier-seq ([dcl.type.elab]/3)"
       | _ => .error s!"line {l}: a class defined other than at the start of a declaration is not in the reference yet"
     else if k == "const" then
       if c then .error s!"line {l}: duplicate 'const'" else declSpecs st rest ks true named nc
@@ -1005,7 +1013,11 @@ def declSpecs (st : State) (ts : List Token) (ks : List String) (c : Bool) (name
       if named.isSome then .error s!"line {l}: invalid combination of type specifiers"
       else declSpecs st rest (ks ++ [k]) c named nc
     else if k == "enum" then
-      .error s!"line {l}: an enumeration defined other than at the start of a declaration is not in the reference yet"
+      -- S77: an enum-head's attribute-specifier-seq appertains to the enumeration ([dcl.enum]/1), which [dcl.align]/1 does not
+      -- allow
+      if isKw "alignas" rest || ((isKw "class" rest || isKw "struct" rest) && isKw "alignas" (rest.drop 1)) then
+        .error s!"line {l}: {alignNotHereEarly "an enumeration ([dcl.enum]/1)"}"
+      else .error s!"line {l}: an enumeration defined other than at the start of a declaration is not in the reference yet"
     else if k == "virtual" then
       -- [dcl.fct.spec]/2: `virtual` only in the first declaration of a non-static member function,
       -- which is in its class's member-specification; there, after other decl-specifiers, it is not
@@ -1013,6 +1025,11 @@ def declSpecs (st : State) (ts : List Token) (ks : List String) (c : Bool) (name
       match st.scopes.head? with
       | some { region := .cls _, .. } => .error s!"line {l}: 'virtual' after a type specifier is not in the reference yet"
       | _ => .error s!"line {l}: 'virtual' outside a member-specification"
+    -- S77: an attribute-specifier-seq after decl-specifiers appertains to the type they determine ([dcl.spec.general]/1); at the
+    -- start of a declaration the parser takes alignment-specifiers before `declSpecs` where they may appertain to an entity
+    else if k == "alignas" then
+      if ks.isEmpty && named.isNone && !c then .error s!"line {l}: {alignNotHereEarly "no variable, class data member or class declared here (after a decl-specifier, to the type, [dcl.spec.general]/1)"}"
+      else .error s!"line {l}: {alignNotHereEarly "the type determined by the preceding decl-specifiers ([dcl.spec.general]/1)"}"
     else if laterSpecifiers.contains k || k == "typedef" then
       .error s!"line {l}: '{k}' is not in the reference yet"
     else finish
@@ -2004,6 +2021,74 @@ def bracedInit (st : State) (fuel : Nat) (acc : List Init) : P Init := fun ts =>
         pure (.list (c :: acc).reverse, ts)
 end
 
+/-! S77: alignment-specifiers ([dcl.attr.grammar]/1, [dcl.align]). -/
+
+/-- S77: the alignment-specifiers of an attribute-specifier-seq at the start of `ts` ([dcl.attr.grammar]/1): `alignas (
+nofun-type-id )`, whose effect is `alignas ( alignof ( nofun-type-id ) )`'s ([dcl.align]/3), so held as that expression, taken as
+`sizeof` takes its type-id ([dcl.ambig.res]/2: a nofun-type-id when the parenthesized tokens are one, `typeIdInParens`; one with a
+parenthesized abstract declarator stops, `nofunTypeIdFollows`; `T()` is none, [dcl.name]/1, but the expression `T()`), and `alignas
+( constant-expression )` (a conditional-expression, [expr.const.core]/1). An ellipsis makes a pack expansion (/1, [temp.variadic]),
+and an attribute-specifier `[[ ... ]]` among them is an attribute: both stop. None but where the tokens start with `alignas`, so the
+parse of every declaration without one is unchanged (`Formal/AlignSpec.lean`). -/
+def alignSpecs (st : State) : Nat → List Token → Except Err (List AlignSpec × List Token)
+  | 0, ts => fail ts "attribute-specifier-seq too long"
+  | fuel + 1, ts@({ tok := .keyword "alignas", .. } :: rest) => do
+    let line := lineOf ts
+    let (_, r) ← expect "(" rest
+    let (e, r) ← (if startsType st r && nofunTypeIdFollows st r then
+        fail r "a function type or a parenthesized abstract declarator in a type-id is not in the reference yet"
+      else if startsType st r && typeIdInParens st r then do
+        let ((_, t), r) ← typeId st r
+        pure (Expr.alignofType t, r)
+      else match typeId st r with
+        | .ok (_, { tok := .punct "...", .. } :: _) => fail r alignasPack
+        | _ => conditional st depthLimit r : Except Err (Expr × List Token))
+    if isPunct "..." r then fail r alignasPack else
+    let (_, r) ← expect ")" r
+    let (more, r) ← alignSpecs st fuel r
+    pure ({ line := line, e := e } :: more, r)
+  | _ + 1, ts@({ tok := .punct "[", .. } :: { tok := .punct "[", .. } :: _) => fail ts "an attribute is not in the reference yet"
+  | _ + 1, ts => pure ([], ts)
+where
+  alignasPack : String := "an alignment-specifier with an ellipsis, a pack expansion ([dcl.align]/1, [temp.variadic]), is not in the reference yet"
+
+/-- S77: `alignSpecs` where the tokens start with `alignas`, else none and the tokens unchanged. -/
+def alignsAt (st : State) (ts : List Token) : Except Err (List AlignSpec × List Token) :=
+  if isKw "alignas" ts then alignSpecs st 64 ts else pure ([], ts)
+
+/-- S77: the tokens after the alignment-specifiers at their start, without parsing them (`alignas` and a balanced parenthesized
+group each): the shapes of a class-head and of `class-key attribute-specifier-seq identifier ;` ([class.pre]/1, [dcl.type.elab]/2)
+are those of the tokens after the class-key and its attribute-specifier-seq. -/
+def skipAligns : Nat → List Token → List Token
+  | fuel + 1, ts@({ tok := .keyword "alignas", .. } :: rest@({ tok := .punct "(", .. } :: _)) =>
+    match group "(" ")" 0 [] rest with
+    | .ok (_, r) => skipAligns fuel r
+    | .error _ => ts
+  | _, ts => ts
+
+/-- S77: [dcl.align]/1: the message for an alignment-specifier appertaining to an entity of which `what` says what it is. -/
+def alignNotHere (what : String) : String := alignNotHereEarly what
+
+/-- S77: the alignment-specifiers at the start of a declaration (`lead`) appertain to each entity its declarators declare
+([dcl.pre]/4, [class.mem.general]/18): when it has none, or declares a function, a typedef-name or anything else, the
+declaration is ill-formed with `why`. -/
+def leadNone (lead : List AlignSpec) (ts : List Token) (why : String) : Except Err Unit :=
+  if lead.isEmpty then pure () else fail ts why
+
+/-- S77: the messages for an attribute-specifier-seq with alignment-specifiers at the start of a declaration that is no
+simple-declaration with an init-declarator-list ([dcl.pre]/1: `attribute-specifier-seq decl-specifier-seq init-declarator-list ;`)
+or member-declaration with a member-declarator-list ([class.mem.general]/18). -/
+def leadNoDeclarator : String :=
+  "an attribute-specifier-seq at the start of a simple-declaration needs an init-declarator-list, whose entities it appertains to ([dcl.pre]/1, /4)"
+def leadNoMemberDeclarator : String :=
+  "the attribute-specifier-seq of a member-declaration shall not appear if its member-declarator-list is omitted ([class.mem.general]/18)"
+def leadOther : String :=
+  "an attribute-specifier-seq with an alignment-specifier at the start of a declaration that declares no variable or class data member ([dcl.pre]/1, [dcl.align]/1)"
+
+/-- S77: the alignment-specifiers `lead` at the start of the declaration, before those after its declarator-id. -/
+def withAligns (lead : List AlignSpec) (d : VarDecl) : VarDecl :=
+  if lead.isEmpty then d else { d with aligns := lead ++ d.aligns }
+
 /-- Whether the tokens begin a ptr-operator ([dcl.decl.general]/4): `*`, `&`, `&&`, or a
 nested-name-specifier followed by `*`. -/
 def startsPtrOp : List Token → Bool
@@ -2014,8 +2099,8 @@ def startsPtrOp : List Token → Bool
 /-- declarator for the subset: pointer operators, a name, array bounds ([dcl.decl]), and
 parentheses around a declarator. The last component says that the outermost bound is omitted
 ([dcl.array]). -/
-def declaratorN (fuel : Nat) (st : State) (c : Bool) (b : Ty) : P (String × Bool × Ty × Bool) := fun ts =>
-  let ((c, t), ts) := ptrOps st ts c b
+def declaratorAN (fuel : Nat) (st : State) (c : Bool) (b : Ty) : P ((String × Bool × Ty × Bool) × List AlignSpec) := fun ts0 =>
+  let ((c, t), ts) := ptrOps st ts0 c b
   match fuel, ts with
   | 0, _ => fail ts "declarator too deeply nested"
   -- [dcl.meaning.general]/8: in `T ( D1 )` the declarator-id has the type it has in `T D1`. With a
@@ -2024,7 +2109,7 @@ def declaratorN (fuel : Nat) (st : State) (c : Bool) (b : Ty) : P (String × Boo
   -- the array bounds after them apply to `T` first ([dcl.array]/3), then D1, which fills them
   | fuel + 1, lp@{ tok := .punct "(", .. } :: rest =>
     if startsPtrOp rest then do
-      let (d, after) ← declaratorN fuel st c t rest
+      let (d, after) ← declaratorAN fuel st c t rest
       let (_, after) ← expect ")" after
       if isPunct "[" after || isPunct "(" after then
         fail after "a declarator of a pointer or reference to an array or a function is not in the reference yet"
@@ -2032,29 +2117,41 @@ def declaratorN (fuel : Nat) (st : State) (c : Bool) (b : Ty) : P (String × Boo
     else match group "(" ")" 0 [] (lp :: rest) with
       | .ok (g, after) => do
         let (t', after) ← arraySuffix c t after
-        let (d, left) ← declaratorN fuel st c t' ((g.drop 1).dropLast)
+        let (d, left) ← declaratorAN fuel st c t' ((g.drop 1).dropLast)
         if !left.isEmpty then fail left "expected ')'" else pure (d, after)
       | .error e => .error e
   | _, _ =>
   match ts with
-  | { tok := .ident n, .. } :: { tok := .punct "[", .. } :: { tok := .punct "]", .. } :: rest => do
-    let (inner, ts) ← arraySuffix c t rest
-    pure ((n, false, .array (c || elemConst inner) inner 0, true), ts)
   | { tok := .ident n, .. } :: rest => do
-    let (t', ts) ← arraySuffix c t rest
-    pure ((n, (match t' with | .array .. => false | _ => c), t', false), ts)
+    -- S77: the attribute-specifier-seq after the declarator-id appertains to the entity declared ([dcl.meaning.general]/1);
+    -- one after an array declarator's `]` to the array type ([dcl.array]/3), which [dcl.align]/1 does not allow
+    let (al, rest) ← alignsAt st rest
+    let ((d, ts) : (String × Bool × Ty × Bool) × List Token) ← (match rest with
+      | { tok := .punct "[", .. } :: { tok := .punct "]", .. } :: rest => do
+        let (inner, ts) ← arraySuffix c t rest
+        pure ((n, false, .array (c || elemConst inner) inner 0, true), ts)
+      | rest => do
+        let (t', ts) ← arraySuffix c t rest
+        pure ((n, (match t' with | .array .. => false | _ => c), t', false), ts))
+    if isKw "alignas" ts then fail ts (alignNotHere "the array type of an array declarator ([dcl.array]/3)") else
+    pure ((d, al), ts)
+  -- S77: an attribute-specifier-seq after a ptr-operator appertains to the pointer, reference or pointer-to-member type; at the
+  -- start of a declarator, after the decl-specifier-seq, to the type it determines ([dcl.spec.general]/1)
+  | { tok := .keyword "alignas", .. } :: _ =>
+    if ts.length == ts0.length then fail ts (alignNotHere "the type determined by the preceding decl-specifiers ([dcl.spec.general]/1)")
+    else fail ts (alignNotHere "the pointer, reference or pointer-to-member type of a ptr-operator ([dcl.ptr]/1, [dcl.ref]/1, [dcl.mptr]/2)")
   -- operator-function-id for the assignment operator ([over.oper.general]/1, [over.assign])
-  | { tok := .keyword "operator", .. } :: { tok := .punct "=", .. } :: rest => pure (("operator=", c, t, false), rest)
+  | { tok := .keyword "operator", .. } :: { tok := .punct "=", .. } :: rest => pure ((("operator=", c, t, false), []), rest)
   -- `operator==`, declared only by the implementation's `type_info` ([type.info]; component 12): a
   -- member function no expression of the subset calls, `==` on its class stopping (`Env.laterOperator`)
-  | { tok := .keyword "operator", origin := .impl, .. } :: { tok := .punct "==", .. } :: rest => pure (("operator==", c, t, false), rest)
+  | { tok := .keyword "operator", origin := .impl, .. } :: { tok := .punct "==", .. } :: rest => pure ((("operator==", c, t, false), []), rest)
   -- S62: the global allocation and deallocation functions, declared only by the implementation's <new> ([new.syn];
   -- component 12): `operator new`, `operator new[]`, `operator delete`, `operator delete[]` ([over.oper.general]/1)
   | { tok := .keyword "operator", origin := .impl, .. } :: { tok := .keyword k, .. } :: { tok := .punct "[", .. } :: { tok := .punct "]", .. } :: rest =>
-    if k == "new" || k == "delete" then pure ((s!"operator {k}[]", c, t, false), rest)
+    if k == "new" || k == "delete" then pure (((s!"operator {k}[]", c, t, false), []), rest)
     else fail ts "an operator function other than the assignment operator, or a conversion function, is not in the reference yet"
   | { tok := .keyword "operator", origin := .impl, .. } :: { tok := .keyword k, .. } :: rest =>
-    if k == "new" || k == "delete" then pure ((s!"operator {k}", c, t, false), rest)
+    if k == "new" || k == "delete" then pure (((s!"operator {k}", c, t, false), []), rest)
     else fail ts "an operator function other than the assignment operator, or a conversion function, is not in the reference yet"
   | { tok := .keyword "operator", .. } :: _ =>
     fail ts "an operator function other than the assignment operator, or a conversion function, is not in the reference yet"
@@ -2062,7 +2159,16 @@ def declaratorN (fuel : Nat) (st : State) (c : Bool) (b : Ty) : P (String × Boo
   | { tok := .punct "...", .. } :: _ => fail ts "a pack is not in the reference yet"
   | _ => fail ts "expected a declarator name"
 
-def declarator (st : State) (c : Bool) (b : Ty) : P (String × Bool × Ty × Bool) := declaratorN 64 st c b
+/-- S77: a declarator and the alignment-specifiers after its declarator-id ([dcl.meaning.general]/1), for the declarations of
+variables and data members, which take them. -/
+def declaratorA (st : State) (c : Bool) (b : Ty) : P ((String × Bool × Ty × Bool) × List AlignSpec) := declaratorAN 64 st c b
+
+/-- A declarator whose declarator-id has no alignment-specifier after it: a typedef-name's, a function's in a
+linkage-specification (S77: one with them is ill-formed, [dcl.align]/1). -/
+def declarator (st : State) (c : Bool) (b : Ty) : P (String × Bool × Ty × Bool) := fun ts => do
+  let ((d, al), r) ← declaratorA st c b ts
+  if !al.isEmpty then fail ts (alignNotHere "the entity declared, which is not a variable or a class data member") else
+  pure (d, r)
 
 
 /-- [basic.scope.scope]/4, /6: a declaration of a variable, function or enumerator `n`
@@ -2091,12 +2197,8 @@ be qualified ([class.pre]/3). -/
 def startsClassDef : List Token → Bool
   | { tok := .keyword k, .. } :: rest =>
     (k == "struct" || k == "class" || k == "union") &&
-    match rest with
-    | { tok := .ident _, .. } :: { tok := .punct "::", .. } :: _ => qualHead rest
-    | { tok := .punct "::", .. } :: r@({ tok := .ident _, .. } :: { tok := .punct "::", .. } :: _) => qualHead r
-    | { tok := .ident _, .. } :: { tok := .ident "final", .. } :: r => isPunct "{" r || isPunct ":" r
-    | { tok := .ident _, .. } :: r => isPunct "{" r || isPunct ";" r || isPunct ":" r
-    | r => isPunct "{" r
+    -- S77: after the class-key's attribute-specifier-seq ([class.pre]/1, [dcl.type.elab]/1)
+    classHeadShape (skipAligns 64 rest)
   | _ => false
 where
   qualHead : List Token → Bool
@@ -2104,16 +2206,29 @@ where
     | { tok := .ident _, .. } :: { tok := .ident "final", .. } :: r => isPunct "{" r || isPunct ":" r
     | { tok := .ident _, .. } :: r => isPunct "{" r || isPunct ":" r
     | _ => false
+  /-- The tokens after the class-key (and, S77, its attribute-specifier-seq): a class-head-name, perhaps qualified, and `final`,
+  then `{` or `:`, or `;` for an unqualified one; or `{` alone. -/
+  classHeadShape : List Token → Bool
+    | rest@({ tok := .ident _, .. } :: { tok := .punct "::", .. } :: _) => qualHead rest
+    | { tok := .punct "::", .. } :: r@({ tok := .ident _, .. } :: { tok := .punct "::", .. } :: _) => qualHead r
+    | { tok := .ident _, .. } :: { tok := .ident "final", .. } :: r => isPunct "{" r || isPunct ":" r
+    | { tok := .ident _, .. } :: r => isPunct "{" r || isPunct ";" r || isPunct ":" r
+    | r => isPunct "{" r
 
 def isClassFwd : List Token → Bool
-  | _ :: { tok := .ident _, .. } :: { tok := .punct ";", .. } :: _ => true
+  | _ :: rest => fwdShape (skipAligns 64 rest)
   | _ => false
+where
+  /-- S77: an identifier and `;` after the class-key and its attribute-specifier-seq ([dcl.type.elab]/2). -/
+  fwdShape : List Token → Bool
+    | { tok := .ident _, .. } :: { tok := .punct ";", .. } :: _ => true
+    | _ => false
 
 /-- Whether the tokens begin the class-specifier of an unnamed class with a base-clause, `class-key :`
 ([class.pre]/1), taken only after `typedef` (`typedefDefines`): elsewhere it stops as a class defined
 other than at the start of a declaration. -/
 def startsUnnamedBase : List Token → Bool
-  | { tok := .keyword k, .. } :: { tok := .punct ":", .. } :: _ => k == "struct" || k == "class" || k == "union"
+  | { tok := .keyword k, .. } :: rest => (k == "struct" || k == "class" || k == "union") && isPunct ":" (skipAligns 64 rest)
   | _ => false
 
 /-- The type a type alias of `t` with top-level const `c` denotes, as its declaration holds it
@@ -2168,6 +2283,8 @@ def linkageName (b : Ty) (ns : List (String × (Bool × Ty) × Nat)) : Option (S
 /-- Whether the tokens begin an alias-declaration `using identifier =` ([dcl.pre]/1). -/
 def isAliasDecl : List Token → Bool
   | { tok := .keyword "using", .. } :: { tok := .ident _, .. } :: { tok := .punct "=", .. } :: _ => true
+  -- S77: `using identifier attribute-specifier-seq = defining-type-id ;` ([dcl.pre]/1), its alignment-specifiers ill-formed
+  | { tok := .keyword "using", .. } :: { tok := .ident _, .. } :: rest@({ tok := .keyword "alignas", .. } :: _) => isPunct "=" (skipAligns 64 rest)
   | _ => false
 
 /-- Whether the tokens begin a using-declaration rather than an alias-declaration, a using-directive or a
@@ -2183,6 +2300,8 @@ stops: whether its class or enumeration has a typedef name for linkage purposes 
 [I]). -/
 def aliasDecl (st : State) (fuel : Nat) (inClass : Bool) : P (List (String × Bool × Ty)) := fun ts =>
   if isAliasDecl ts then
+    -- S77: an alias-declaration's attribute-specifier-seq appertains to its typedef-name ([dcl.pre]/1, [dcl.typedef]/2)
+    if isKw "alignas" (ts.drop 2) then fail (ts.drop 2) (alignNotHere "a typedef-name ([dcl.typedef]/1, /2)") else
     match ts with
     | _ :: { tok := .ident n, .. } :: _ :: rest => do
       -- [dcl.typedef]/2, /4: an alias-declaration "has the same semantics as if it were introduced by the
@@ -2569,6 +2688,8 @@ def params (st : State) (fuel : Nat) (acc : List Param) (defaults : Bool) : P (L
     if isPunct ")" ts && acc.isEmpty then .ok (([], st), ts.drop 1)
     else if isKw "void" ts && isPunct ")" (ts.drop 1) && acc.isEmpty then .ok (([], st), ts.drop 2)
     else if isPunct "..." ts then fail ts "a variadic function is not in the reference yet"
+    -- S77: an attribute-specifier-seq of a parameter-declaration appertains to the parameter ([dcl.fct]/2)
+    else if isKw "alignas" ts then fail ts (alignNotHere "a function parameter ([dcl.fct]/2)")
     -- [dcl.stc]/4: no static function parameters, the specifiers after a type name too ([dcl.spec.general]/1)
     else if (takeStatic (specsFirst ts)).isSome then fail ts "a function parameter declared 'static' ([dcl.stc]/4)"
     -- [dcl.constexpr]/1 (note: function parameters cannot be declared constexpr), [dcl.inline]/1
@@ -2585,6 +2706,8 @@ def params (st : State) (fuel : Nat) (acc : List Param) (defaults : Bool) : P (L
         | none => match ts with
           | { tok := .ident n, .. } :: rest => ((c, t), n, rest)
           | _ => ((c, t), "", ts)
+      -- S77: after its declarator-id ([dcl.meaning.general]/1)
+      if isKw "alignas" ts then fail ts (alignNotHere "a function parameter ([dcl.fct]/2)") else
       -- what else a parameter-declaration can have ([dcl.fct]/3, [dcl.fct.default]/1)
       if isPunct "(" ts then fail ts "a parenthesized declarator or a function type in a parameter is not in the reference yet" else
       -- [dcl.fct]/5: through a typedef-name as when spelled
@@ -2889,7 +3012,7 @@ def ctorConstexpr (cls : String) (ts : List Token) : Nat × List Token :=
 /-- member-declarator-list after the decl-specifier-seq, up to and including `;`
 ([class.mem.general]). Each member's name is declared in the class scope. -/
 def memberDeclarators (st : State) (cid : Lookup.ClassId) (fuel : Nat) (c : Bool) (b : Ty) (acc : Access) (out : MemberAcc) (first : Bool)
-    (stc : Bool := false) (inl : Bool := false) (virt : Bool := false) (cx : Bool := false) :
+    (stc : Bool := false) (inl : Bool := false) (virt : Bool := false) (cx : Bool := false) (lead : List AlignSpec := []) :
     P (MemberAcc × State) := fun ts =>
   match fuel with
   | 0 => fail ts "member declaration too long"
@@ -2902,20 +3025,24 @@ def memberDeclarators (st : State) (cid : Lookup.ClassId) (fuel : Nat) (c : Bool
       if virt then fail ts "'virtual' in the declaration of a data member" else   -- [dcl.fct.spec]/1
       if stc then fail ts "a bit-field shall not be a static member" else   -- [class.bit]/1
       if cx then fail ts "'constexpr' on a non-static data member, which is not a variable ([dcl.constexpr]/1)" else
+      if !lead.isEmpty then fail ts (alignNotHere "a bit-field ([class.bit]/1)") else
       let (w, ts) ← conditional st depthLimit (ts.drop 1)
       if isPunct "=" ts || isPunct "{" ts then fail ts "an unnamed bit-field cannot be initialized" else
       let m : MemberDecl := { name := "", const := dc, ty := t, access := acc, line := line, width := some w }
       let out := { out with data := (m, none) :: out.data }
-      if isPunct "," ts then memberDeclarators st cid fuel c b acc out false stc inl virt cx (ts.drop 1)
+      if isPunct "," ts then memberDeclarators st cid fuel c b acc out false stc inl virt cx lead (ts.drop 1)
       else do
         let (_, ts) ← expect ";" ts
         pure ((out, st), ts)
     else
-    let ((n, dc, t, unknown), ts) ← declarator st c b ts
+    -- S77: with the alignment-specifiers after its declarator-id ([dcl.meaning.general]/1), after those at the start
+    let (((n, dc, t, unknown), al), ts) ← declaratorA st c b ts
+    let al := lead ++ al
     freshMember st n ts
     if isPunct "(" ts then do
       -- [class.mem.general]/1: no initializer in parentheses, so the `(` begins parameters-and-qualifiers or nothing
       if !couldBeParams st (ts.drop 1) then fail ts memberParenInit else
+      if !al.isEmpty then fail ts (alignNotHere "a function") else
       -- a member function, [class.mfct]; a constexpr one ([dcl.constexpr]/2, S51)
       if unknown then fail ts "a function cannot return an array" else   -- [dcl.fct]/11
       if virt && n == "operator=" then fail ts "a virtual assignment operator is not in the reference yet" else
@@ -2949,7 +3076,7 @@ def memberDeclarators (st : State) (cid : Lookup.ClassId) (fuel : Nat) (c : Bool
           pure (({ out with methods := (m, some (some psc, (ts, rest.length))) :: out.methods }, st), rest)
       else
         let out := { out with methods := (m, none) :: out.methods }
-        if isPunct "," ts then memberDeclarators st cid fuel c b acc out false stc inl virt cx (ts.drop 1)
+        if isPunct "," ts then memberDeclarators st cid fuel c b acc out false stc inl virt cx lead (ts.drop 1)
         else do
           let (_, ts) ← expect ";" ts
           pure ((out, st), ts)
@@ -2980,9 +3107,9 @@ def memberDeclarators (st : State) (cid : Lookup.ClassId) (fuel : Nat) (c : Bool
           | .array .. => (false, constOver t)
           | _ => (true, t)) else (dc, t)
       let m : MemberDecl := { name := n, const := dc, ty := t, access := acc, line := line, init := init,
-                              direct := direct, static := true, inline := inl || cx, constexpr := cx, id := some mid }
+                              direct := direct, static := true, inline := inl || cx, constexpr := cx, id := some mid, aligns := al }
       let out := { out with data := (m, none) :: out.data }
-      if isPunct "," ts then memberDeclarators st cid fuel c b acc out false stc inl virt cx (ts.drop 1)
+      if isPunct "," ts then memberDeclarators st cid fuel c b acc out false stc inl virt cx lead (ts.drop 1)
       else do
         let (_, ts) ← expect ";" ts
         pure ((out, st), ts)
@@ -2990,6 +3117,7 @@ def memberDeclarators (st : State) (cid : Lookup.ClassId) (fuel : Nat) (c : Bool
       -- a bit-field: its width is the longest constant-expression after `:`
       -- ([class.mem.general]/14), and a default member initializer may follow
       let (width, ts) ← (if isPunct ":" ts then do
+          if !al.isEmpty then fail ts (alignNotHere "a bit-field ([class.bit]/1)") else
           let (w, ts) ← conditional st depthLimit (ts.drop 1)
           pure (some w, ts)
         else pure (none, ts) : Except Err (Option Expr × List Token))
@@ -3003,10 +3131,10 @@ def memberDeclarators (st : State) (cid : Lookup.ClassId) (fuel : Nat) (c : Bool
           let (toks, ts) ← balanced 0 [] ts
           pure (some (toks, true), ts)
         else pure (none, ts) : Except Err (Option (List Token × Bool) × List Token))
-      let m : MemberDecl := { name := n, const := dc, ty := t, access := acc, line := line, width := width, id := some st.len }
+      let m : MemberDecl := { name := n, const := dc, ty := t, access := acc, line := line, width := width, id := some st.len, aligns := al }
       let st := st.declareMember cid acc n .nonType
       let out := { out with data := (m, init) :: out.data }
-      if isPunct "," ts then memberDeclarators st cid fuel c b acc out false stc inl virt cx (ts.drop 1)
+      if isPunct "," ts then memberDeclarators st cid fuel c b acc out false stc inl virt cx lead (ts.drop 1)
       else do
         let (_, ts) ← expect ";" ts
         pure ((out, st), ts)
@@ -3079,7 +3207,12 @@ def memberSpec (st : State) (cls : String) (cid : Lookup.ClassId) (fuel : Nat) (
     | { tok := .keyword "public", .. } :: { tok := .punct ":", .. } :: rest => memberSpec st cls cid fuel .pub out rest
     | { tok := .keyword "private", .. } :: { tok := .punct ":", .. } :: rest => memberSpec st cls cid fuel .priv out rest
     | { tok := .keyword "protected", .. } :: { tok := .punct ":", .. } :: rest => memberSpec st cls cid fuel .prot out rest
-    | _ =>
+    | _ => do
+      -- S77: the attribute-specifier-seq of alignment-specifiers at the start of a member-declaration appertains to each entity
+      -- its member-declarators declare ([class.mem.general]/18)
+      let (lead, ts) ← alignsAt st ts
+      if !lead.isEmpty && (isPunct ";" ts || isPunct "}" ts || isKw "static_assert" ts || isKw "using" ts || isKw "namespace" ts ||
+          isKw "public" ts || isKw "private" ts || isKw "protected" ts) then fail ts leadOther else
       -- [dcl.spec.general]/1: `static`, `constexpr` and `inline` after a type name, a class-specifier or another
       -- keyword
       let ts := specsFirst ts true
@@ -3143,6 +3276,7 @@ def memberSpec (st : State) (cls : String) (cid : Lookup.ClassId) (fuel : Nat) (
       -- `const` before the specifier (`lc`, [dcl.spec.general]/1)
       let (td, lc, ts) := leading (typedefFirst ts)
       if !td && (isKw "typedef" ts || isAliasDecl ts) then do
+        leadNone lead ts (alignNotHere "a typedef-name ([dcl.typedef]/1, /2)")
         let (ns, ts') ← aliasDecl st 100000 true ts
         memberSpec (← decl st ns) cls cid fuel acc (aliased out ns) ts'
       else if isKw "using" ts && isKw "enum" (ts.drop 1) then do
@@ -3156,6 +3290,10 @@ def memberSpec (st : State) (cls : String) (cid : Lookup.ClassId) (fuel : Nat) (
           out.assignUsings (ts.drop 1)
         memberSpec st cls cid fuel acc { out with usings := us.reverse ++ out.usings, inherits := inh, assignUsings := asg } ts
       else if startsClassDef ts && isClassFwd ts then
+        if !lead.isEmpty then fail ts leadNoMemberDeclarator else
+        -- S77: with an attribute-specifier-seq after the class-key ([dcl.type.elab]/2), whose alignment [dcl.align]/6 compares
+        -- with the definition's: not in the reference yet
+        if isKw "alignas" (ts.drop 1) then fail ts "an alignment-specifier in a declaration of a member class that is not its definition is not in the reference yet" else
         -- a nested class declared, to be defined later in the class or outside it ([class.nest]/2)
         match ts with
         | _ :: { tok := .ident n, .. } :: _ :: rest => do
@@ -3179,6 +3317,7 @@ def memberSpec (st : State) (cls : String) (cid : Lookup.ClassId) (fuel : Nat) (
         let (c, ts) ← trailingConst lc ts
         memberDefChecks mstc minl mcx (d.isUnion && d.name == "") td ts
         if td || isKw "typedef" ts then do
+          leadNone lead ts (alignNotHere "a typedef-name ([dcl.typedef]/1)")
           -- the member type aliases of a typedef declaration that defines the class ([dcl.typedef]/4)
           let ((ns, link), ts) ← typedefDefinition st true td c (.classT d.id) (d.name == "") ts
           let out := { out with nested := (pos, .cls { d with linkName := link }) :: out.nested, pending := p :: out.pending }
@@ -3187,6 +3326,9 @@ def memberSpec (st : State) (cls : String) (cid : Lookup.ClassId) (fuel : Nat) (
         -- [dcl.type.cv]/1: `const` needs a declarator
         if c && isPunct ";" ts then fail ts cvNoDeclarator else
         let out := { out with nested := (pos, .cls d) :: out.nested, pending := p :: out.pending }
+        -- S77: an anonymous union member too: no member-declarator-list ([class.mem.general]/18; catalogue
+        -- `alignas-member-without-declarator`)
+        if isPunct ";" ts && !lead.isEmpty then fail ts leadNoMemberDeclarator else
         -- [class.mem.general]/4: a member-declaration declares a member name
         if isPunct ";" ts && d.name == "" then
           if d.isUnion then do
@@ -3203,7 +3345,7 @@ def memberSpec (st : State) (cls : String) (cid : Lookup.ClassId) (fuel : Nat) (
           else fail ts "a member declaration of an unnamed class that declares nothing"
         else if isPunct ";" ts then memberSpec st cls cid fuel acc out (ts.drop 1)
         else do
-          let ((out, st), ts) ← memberDeclarators st cid 100000 c (.classT d.id) acc out true mstc minl false mcx ts
+          let ((out, st), ts) ← memberDeclarators st cid 100000 c (.classT d.id) acc out true mstc minl false mcx lead ts
           memberSpec st cls cid fuel acc out ts
       else if startsEnumDef ts then do
         -- a member enumeration: its name and, if unscoped, its enumerators are members
@@ -3221,6 +3363,7 @@ def memberSpec (st : State) (cls : String) (cid : Lookup.ClassId) (fuel : Nat) (
         let (c, ts) ← trailingConst lc ts
         memberDefChecks mstc minl mcx false td ts
         if td || isKw "typedef" ts then do
+          leadNone lead ts (alignNotHere "a typedef-name ([dcl.typedef]/1)")
           -- the member type aliases of a typedef declaration that defines the enumeration ([dcl.typedef]/4)
           let ((ns, link), ts) ← typedefDefinition st true td c (.enumT d.id) (d.name == "") ts
           let out := { out with nested := (pos, .enm { d with linkName := link.map (·.1) } acc) :: out.nested }
@@ -3229,12 +3372,14 @@ def memberSpec (st : State) (cls : String) (cid : Lookup.ClassId) (fuel : Nat) (
         -- [dcl.type.cv]/1: `const` needs a declarator
         if c && isPunct ";" ts then fail ts cvNoDeclarator else
         let out := { out with nested := (pos, .enm d acc) :: out.nested }
+        if isPunct ";" ts && !lead.isEmpty then fail ts leadNoMemberDeclarator else
         if isPunct ";" ts && (enumNames d).isEmpty then fail ts "a member declaration that declares nothing"   -- [class.mem.general]/4
         else if isPunct ";" ts then memberSpec st cls cid fuel acc out (ts.drop 1)
         else do
-          let ((out, st), ts) ← memberDeclarators st cid 100000 c (.enumT d.id) acc out true mstc minl false mcx ts
+          let ((out, st), ts) ← memberDeclarators st cid 100000 c (.enumT d.id) acc out true mstc minl false mcx lead ts
           memberSpec st cls cid fuel acc out ts
       else if ctor && virt then fail ts "a constructor cannot be virtual"   -- [class.ctor.general]/1
+      else if !lead.isEmpty && (ctor || isPunct "~" ts) then fail ts (alignNotHere "a function")
       else if ctor then do
         -- a constructor: its declarator-id is the injected-class-name ([class.ctor.general]/1)
         let line := lineOf ts'
@@ -3327,7 +3472,7 @@ def memberSpec (st : State) (cls : String) (cid : Lookup.ClassId) (fuel : Nat) (
         -- class-specifier or an enum-specifier
         if isPunct ";" ts then fail ts "a member declaration that declares nothing"
         else do
-          let ((out, st), ts) ← memberDeclarators st cid 100000 c b acc out true stc inl virt cx ts
+          let ((out, st), ts) ← memberDeclarators st cid 100000 c b acc out true stc inl virt cx lead ts
           memberSpec st cls cid fuel acc out ts
 
 /-- class-specifier, at its class-key ([class.pre]), in the class `enc` (with the access of
@@ -3346,6 +3491,8 @@ def classSpec (st : State) (enc : Option (Lookup.ClassId × Access)) (fuel : Nat
   -- defined in a header of the implementation (component 12), as its class-key's origin says
   let impl := match ts with | t :: _ => t.origin == .impl | [] => false
   let ts := ts.drop 1
+  -- S77: the class-head's attribute-specifier-seq after the class-key appertains to the class ([class.pre]/2)
+  let (aligns, ts) ← alignsAt st ts
   -- a qualified class-head-name: the class or namespace it designates, the name, the class, the rest
   let qualified ← (match ts with
     | { tok := .ident _, .. } :: { tok := .punct "::", .. } :: _
@@ -3448,7 +3595,7 @@ def classSpec (st : State) (enc : Option (Lookup.ClassId × Access)) (fuel : Nat
   let d : ClassDef := { id := id, name := name, isClass := isClass, members := ms.data.map (·.1), methods := ms.methods.map (·.1),
                         line := line, nested := ms.nested, isUnion := isUnion, bases := baseSpec, virtualBases := virtualBases, final := final,
                         done := done, usings := ms.usings, inherits := ms.inherits, assignUsings := ms.assignUsings,
-                        impl := impl, typeAliases := ms.aliases, asserts := ms.asserts,
+                        impl := impl, typeAliases := ms.aliases, asserts := ms.asserts, aligns := aligns,
                         outer := match qualified with
                           | some (.ty (.classT o), _, _, _) => some o
                           | some _ => none
@@ -3458,8 +3605,15 @@ end
 
 /-- `class-key identifier ;`, at the class-key: declares the class unless one of that name
 is declared in the same scope ([dcl.type.elab]/2, [basic.scope.pdecl]/7). -/
-def classFwd (st : State) : P ((String × Lookup.ClassId) × State) := fun ts =>
+def classFwd (st : State) : P (((String × Lookup.ClassId) × List AlignSpec) × State) := fun ts => do
   let union := isKw "union" ts
+  -- S77: `class-key attribute-specifier-seq identifier ;`: its alignment-specifiers appertain to the class ([dcl.type.elab]/2)
+  let (aligns, r) ← alignsAt st (ts.drop 1)
+  let ts := (ts.take 1) ++ r
+  let ((ni, st), r) ← classFwdName st union ts
+  pure (((ni, aligns), st), r)
+where
+  classFwdName (st : State) (union : Bool) : P ((String × Lookup.ClassId) × State) := fun ts =>
   match ts with
   | _ :: { tok := .ident n, .. } :: { tok := .punct ";", .. } :: rest => do
     notNamespace st n ts
@@ -3479,14 +3633,15 @@ def classFwd (st : State) : P ((String × Lookup.ClassId) × State) := fun ts =>
 /-- init-declarator-list ending in `;` ([dcl.pre]). `first` is an already parsed declarator. Each
 name is declared at its point of declaration, before its initializer ([basic.scope.pdecl]/1);
 returns the declarations after the last. -/
-def initDeclarators (st : State) (fuel : Nat) (c : Bool) (b : Ty) (first : Option (String × Bool × Ty × Bool))
+def initDeclarators (st : State) (fuel : Nat) (c : Bool) (b : Ty) (first : Option ((String × Bool × Ty × Bool) × List AlignSpec))
     (acc : List VarDecl) : P (List VarDecl × State) := fun ts =>
   match fuel with
   | 0 => fail ts "declaration too long"
   | fuel + 1 => do
-    let ((n, dc, t, unknown), ts) ← match first with
+    -- S77: with the alignment-specifiers after its declarator-id ([dcl.meaning.general]/1)
+    let (((n, dc, t, unknown), al), ts) ← match first with
       | some d => pure (d, ts)
-      | none => declarator st c b ts
+      | none => declaratorA st c b ts
     notTypedef st n ts
     let prior := priorRef st n
     -- [basic.scope.pdecl]/1: the name is declared before its initializer
@@ -3508,7 +3663,7 @@ def initDeclarators (st : State) (fuel : Nat) (c : Bool) (b : Ty) (first : Optio
           pure ((some (.list (args.map clauseOf)), false, true), ts)
       else pure ((none, false, false), ts) : Except Err ((Option Init × Bool × Bool) × List Token))
     let d : VarDecl := { name := n, const := dc, ty := t, init := init, unknownBound := unknown, direct := direct, paren := paren,
-                         id := some id, prior := prior }
+                         id := some id, prior := prior, aligns := al }
     if isPunct "," ts then initDeclarators st fuel c b none (d :: acc) (ts.drop 1)
     else do
       let (_, ts) ← expect ";" ts
@@ -3518,6 +3673,8 @@ def initDeclarators (st : State) (fuel : Nat) (c : Bool) (b : Ty) (first : Optio
 expression. A condition that declares a variable, and an init-statement of an `if` or `switch`
 (`initOk`), are not in the reference yet. -/
 def condition (st : State) (initOk : Bool) (ts : List Token) : Except Err (Expr × List Token) :=
+  -- S77: a condition-declaration's attribute-specifier-seq ([stmt.pre]/1), with the declaration not in the reference yet
+  if isKw "alignas" ts then fail ts "a condition that declares a variable is not in the reference yet" else
   match expression st depthLimit ts with
   | .ok (c, rest) =>
     if initOk && isPunct ";" rest then fail rest "an init-statement of a selection statement is not in the reference yet"
@@ -3720,6 +3877,11 @@ def simple (st : State) (fuel : Nat) : P (Stmt × State) := fun ts =>
   | 0 => fail ts "statements too deeply nested"
   | fuel + 1 => do
     let line := lineOf ts
+    -- S77: an attribute-specifier-seq of alignment-specifiers at the start of a simple-declaration appertains to each entity its
+    -- init-declarators declare ([dcl.pre]/1, /4); no expression-statement begins with one
+    let (lead, ts) ← alignsAt st ts
+    if !lead.isEmpty && (isPunct ";" ts || isKw "namespace" ts || (isKw "using" ts && isKw "namespace" (ts.drop 1)) ||
+        isKw "static_assert" ts) then fail ts leadOther else
     -- [dcl.spec.general]/1: `static`, `constexpr` and `inline` after a type name or a class-specifier
     let ts := specsFirst ts
     -- [dcl.constexpr]/2: `consteval` (S51)
@@ -3739,6 +3901,7 @@ def simple (st : State) (fuel : Nat) : P (Stmt × State) := fun ts =>
       | none => pure (false, ts) : Except Err (Bool × List Token))
     if isKw "using" ts && isKw "enum" (ts.drop 1) then do
       -- a using-enum-declaration ([enum.udecl], [dcl.pre]/1)
+      leadNone lead ts leadOther
       let ((us, st), ts) ← usingEnumDeclaration st (ts.drop 2)
       pure ((match us with
         | [u] => .usingD line u
@@ -3746,6 +3909,7 @@ def simple (st : State) (fuel : Nat) : P (Stmt × State) := fun ts =>
     else
     if isUsingDeclaration ts then do
       -- a using-declaration ([namespace.udecl])
+      leadNone lead ts leadOther
       let ((us, st), ts) ← usingDeclaration st (ts.drop 1)
       pure ((match us with
         | [u] => .usingD line u
@@ -3756,14 +3920,16 @@ def simple (st : State) (fuel : Nat) : P (Stmt × State) := fun ts =>
     let (td, lc, ts) := leading (typedefFirst ts)
     if !td && (isKw "typedef" ts || isKw "using" ts) then do
       -- a type alias ([dcl.typedef])
+      leadNone lead ts (alignNotHere "a typedef-name ([dcl.typedef]/1, /2)")
       let (ns, ts) ← aliasDecl st 100000 false ts
       pure ((.alias line, declareAll st (aliasNames ns)), ts)
     else if startsClassDef ts || (td && startsUnnamedBase ts) then
       if isClassFwd ts then do
         if stat then fail ts staticNoDeclarator else
         if cx then fail ts constexprNotVariable else
-        let (((n, id), st), ts) ← classFwd st ts
-        pure ((.classFwd line n id, st), ts)
+        leadNone lead ts leadNoDeclarator
+        let ((((n, id), al), st), ts) ← classFwd st ts
+        pure ((.classFwd line n id al, st), ts)
       else match ts with
       | _ :: { tok := .ident _, .. } :: { tok := .punct "::", .. } :: _
       | _ :: { tok := .punct "::", .. } :: { tok := .ident _, .. } :: _ =>
@@ -3777,11 +3943,13 @@ def simple (st : State) (fuel : Nat) : P (Stmt × State) := fun ts =>
         let (c, ts) ← trailingConst lc ts
         definedSpecChecks cx false (d.isUnion && d.name == "") td ts
         if td || isKw "typedef" ts then do
+          leadNone lead ts (alignNotHere "a typedef-name ([dcl.typedef]/1)")
           let ((ns, link), ts) ← typedefDefinition st false td c (.classT d.id) (d.name == "") ts
           pure ((.seq [.classS line { d with linkName := link }, .alias line], declareAll st (aliasNames ns)), ts)
         else
         -- [dcl.type.cv]/1: `const` needs a declarator
         if c && isPunct ";" ts then fail ts cvNoDeclarator else
+        if isPunct ";" ts && !lead.isEmpty then fail ts leadNoDeclarator else
         -- [dcl.pre]/6: a declaration without declarators introduces a name
         if isPunct ";" ts && d.name == "" then
           if d.isUnion then do
@@ -3796,7 +3964,7 @@ def simple (st : State) (fuel : Nat) : P (Stmt × State) := fun ts =>
           if stat then fail ts staticNoDeclarator else pure ((.classS line d, st), ts.drop 1)
         else do
           let ((ds, st), ts) ← initDeclarators st depthLimit c (.classT d.id) none [] ts
-          pure ((.seq [.classS line d, .decl line (ds.map (withSpecs stat cx false))], st), ts)
+          pure ((.seq [.classS line d, .decl line (ds.map (withAligns lead ∘ withSpecs stat cx false))], st), ts)
     else if startsEnumDef ts then do
       -- a simple-declaration whose decl-specifier-seq is an enum-specifier
       let ((d, st), ts) ← enumSpec st none ts
@@ -3804,12 +3972,14 @@ def simple (st : State) (fuel : Nat) : P (Stmt × State) := fun ts =>
       let (c, ts) ← trailingConst lc ts
       definedSpecChecks cx false false td ts
       if td || isKw "typedef" ts then do
+        leadNone lead ts (alignNotHere "a typedef-name ([dcl.typedef]/1)")
         let (d, st) := declareEnumerators st d
         let ((ns, link), ts) ← typedefDefinition st false td c (.enumT d.id) (d.name == "") ts
         pure ((.seq [.enumS line { d with linkName := link.map (·.1) }, .alias line], declareAll st (aliasNames ns)), ts)
       else
       -- [dcl.type.cv]/1: `const` needs a declarator
       if c && isPunct ";" ts then fail ts cvNoDeclarator else
+      if isPunct ";" ts && !lead.isEmpty then fail ts leadNoDeclarator else
       if isPunct ";" ts && (enumNames d).isEmpty then fail ts "a declaration that declares nothing"   -- [dcl.pre]/6
       else
       if isPunct ";" ts && stat then fail ts staticNoDeclarator else
@@ -3817,28 +3987,29 @@ def simple (st : State) (fuel : Nat) : P (Stmt × State) := fun ts =>
       if isPunct ";" ts then pure ((.enumS line d, st), ts.drop 1)
       else do
         let ((ds, st), ts) ← initDeclarators st depthLimit c (.enumT d.id) none [] ts
-        pure ((.seq [.enumS line d, .decl line (ds.map (withSpecs stat cx false))], st), ts)
+        pure ((.seq [.enumS line d, .decl line (ds.map (withAligns lead ∘ withSpecs stat cx false))], st), ts)
     else if stat then do
       -- [dcl.stc]/4: a block variable declared `static` has static storage duration
       -- ([basic.stc.static]/1); there are no static function declarations in a block
       let ((c, b), ts) ← declSpecs st ts [] false
-      match declarator st c b ts with
-      | .ok ((_, _, _, false), r@({ tok := .punct "(", .. } :: r1)) =>
+      match declaratorA st c b ts with
+      | .ok (((_, _, _, false), _), r@({ tok := .punct "(", .. } :: r1)) =>
         if couldBeParams st r1 then
           fail r "a function declaration within a block declared 'static' ([dcl.stc]/4)"
         else pure ()
       | _ => pure ()
       let ((ds, st), ts) ← initDeclarators st depthLimit c b none [] ts
-      pure ((.decl line (ds.map (withSpecs true cx false)), st), ts)
+      pure ((.decl line (ds.map (withAligns lead ∘ withSpecs true cx false)), st), ts)
     else if startsType st ts then
       let asDecl : Except Err ((Stmt × State) × List Token) := do
         let ((c, b), ts) ← declSpecs st ts [] false
         -- [dcl.meaning.general]/3: a function declaration at block scope, whose name is bound in the
         -- block scope and whose target scope is the innermost enclosing namespace scope
-        let fn ← (match declarator st c b ts with
-          | .ok ((n, dc, t, false), r@({ tok := .punct "(", .. } :: r1)) =>
+        let fn ← (match declaratorA st c b ts with
+          | .ok (((n, dc, t, false), al), r@({ tok := .punct "(", .. } :: r1)) =>
             -- [dcl.ambig.res]/1
             if couldBeParams st r1 then do
+              leadNone (lead ++ al) r (alignNotHere "a function")
               notTypedef st n r
               let ((ps, st', _), ts) ← paramClause st true r1
               funTail ts
@@ -3855,15 +4026,16 @@ def simple (st : State) (fuel : Nat) : P (Stmt × State) := fun ts =>
         | some r => pure r
         | none =>
         let ((ds, st), ts) ← initDeclarators st depthLimit c b none [] ts
-        pure ((.decl line (ds.map (withSpecs false cx false)), st), ts)
+        pure ((.decl line (ds.map (withAligns lead ∘ withSpecs false cx false)), st), ts)
       match asDecl with
       | .ok r => .ok r
       -- [stmt.ambig]/3: disambiguation is syntactic; a declaration whose form the reference does
       -- not model yet may still be one, so it is not read as an expression instead
-      | .error e => if isNotYet e then .error e else
+      | .error e => if isNotYet e || !lead.isEmpty then .error e else
         match asExpr with
         | .ok r => .ok r
         | .error _ => .error e
+    else if !lead.isEmpty then fail ts leadOther
     else asExpr
 
 /-- handler-seq ([except.pre]/1): each handler in a block scope of its own, entered from `st`, which its
@@ -3878,6 +4050,9 @@ def handlers (st : State) (fuel : Nat) (acc : List Handler) : P (List Handler ×
       let hst := st.enter .block
       let scope := st.len
       let ((decl, hst), ts) ← (if isPunct "..." ts then pure ((none, hst), ts.drop 1) else do
+          -- S77: its attribute-specifier-seq, and one after its declarator-id, appertain to the variable of the handler, an
+          -- exception-declaration ([except.pre]/1, [dcl.align]/1)
+          if isKw "alignas" ts then fail ts (alignNotHere "the variable of an exception-declaration ([except.pre]/1)") else
           -- exception-declaration: a type-specifier-seq with a declarator or an abstract-declarator
           let ((c, b), ts) ← declSpecs hst ts [] false
           let ((c, t), ts) := ptrOps hst ts c b
@@ -3886,6 +4061,7 @@ def handlers (st : State) (fuel : Nat) (acc : List Handler) : P (List Handler ×
           let (name, ts) := match ts with
             | { tok := .ident n, .. } :: rest => (n, rest)
             | _ => ("", ts)
+          if isKw "alignas" ts then fail ts (alignNotHere "the variable of an exception-declaration ([except.pre]/1)") else
           if isPunct "(" ts then fail ts "a parenthesized declarator or a function type in an exception-declaration is not in the reference yet" else
           let (t, ts) ← arraySuffix c t ts
           -- declared in the handler's block scope, at its locus after the declarator ([basic.scope.pdecl]/1)
@@ -4202,6 +4378,13 @@ def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st
           fail ts' "an anonymous union at namespace scope must be static, not extern ([class.union.anon]/2)"
         else fail ts "'extern' is not in the reference yet"
       | _ =>
+      -- S77: an attribute-specifier-seq of alignment-specifiers at the start of the declaration: of a simple-declaration, it
+      -- appertains to each entity its init-declarators declare ([dcl.pre]/1, /4); before an attribute-declaration's `;`, a
+      -- namespace-definition, a using-directive or a linkage-specification it appertains to no variable or class
+      let (lead, ts) ← alignsAt st ts
+      if !lead.isEmpty && (isPunct ";" ts || isPunct "}" ts || isKw "namespace" ts || isKw "extern" ts ||
+          (isKw "inline" ts && isKw "namespace" (ts.drop 1)) || (isKw "using" ts && isKw "namespace" (ts.drop 1))) then
+        fail ts leadOther else
       -- [dcl.stc]/4: `static` among the leading decl-specifiers of a declaration of a variable, a function
       -- or an anonymous union; before anything that starts no type it stays and stops
       let qualified : List Token → Bool
@@ -4222,6 +4405,7 @@ def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st
         | none => pure (false, ts) : Except Err (Bool × List Token))
       -- a static_assert-declaration ([dcl.pre]/1)
       if isKw "static_assert" ts then do
+        leadNone lead ts leadOther
         let (a, ts) ← staticAssertDecl st (lineOf ts) (ts.drop 1)
         topLevel emit st fuel (← emit out (.staticAssert a) st) braces ts
       else
@@ -4231,6 +4415,7 @@ def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st
       if isKw "using" ts && isKw "enum" (ts.drop 1) then do
         -- a using-enum-declaration ([enum.udecl], [dcl.pre]/1)
         let line := lineOf ts
+        leadNone lead ts leadOther
         let ((us, st), ts) ← usingEnumDeclaration st (ts.drop 2)
         let out ← us.foldlM (fun out u => emit out (.usingD line u) st) out
         topLevel emit st fuel out braces ts
@@ -4238,6 +4423,7 @@ def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st
       if isUsingDeclaration ts then do
         -- a using-declaration ([namespace.udecl])
         let line := lineOf ts
+        leadNone lead ts leadOther
         let ((us, st), ts) ← usingDeclaration st (ts.drop 1)
         let out ← us.foldlM (fun out u => emit out (.usingD line u) st) out
         topLevel emit st fuel out braces ts
@@ -4247,14 +4433,18 @@ def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st
       let (td, lc, ts) := leading (typedefFirst ts)
       if !td && (isKw "typedef" ts || isKw "using" ts) then do
         -- a type alias ([dcl.typedef])
+        leadNone lead ts (alignNotHere "a typedef-name ([dcl.typedef]/1, /2)")
         let (ns, ts) ← aliasDecl st 100000 false ts
         topLevel emit (declareAll st (aliasNames ns)) fuel out braces ts
       else if startsClassDef ts || (td && startsUnnamedBase ts) then
         if isClassFwd ts then do
           if stat then fail ts staticNoDeclarator else
           if cx || inl then fail ts (if cx then constexprNotVariable else inlineNotVariable) else
-          let ((_, st), ts) ← classFwd st ts
-          topLevel emit st fuel out braces ts
+          leadNone lead ts leadNoDeclarator
+          let ((((_, id), al), st), ts) ← classFwd st ts
+          -- S77: one with alignment-specifiers is in the tree, for [dcl.align]/6
+          if al.isEmpty then topLevel emit st fuel out braces ts
+          else topLevel emit st fuel (← emit out (.classFwd line id al) st) braces ts
         else do
           let ((d, st, base, p), ts) ← classSpec st none 1000000 ts
           let (d, resolved) ← resolveClass depthLimit base d p
@@ -4262,12 +4452,14 @@ def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st
           let (c, ts) ← trailingConst lc ts
           definedSpecChecks cx inl (d.isUnion && d.name == "") td ts
           if td || isKw "typedef" ts then do
+            leadNone lead ts (alignNotHere "a typedef-name ([dcl.typedef]/1)")
             let ((ns, link), ts) ← typedefDefinition st false td c (.classT d.id) (d.name == "") ts
             let st := declareAll st (aliasNames ns)
             topLevel emit st fuel (← emit out (.classD line { d with linkName := link }) st) braces ts
           else
           -- [dcl.type.cv]/1: `const` needs a declarator
           if c && isPunct ";" ts then fail ts cvNoDeclarator else
+          if isPunct ";" ts && !lead.isEmpty then fail ts leadNoDeclarator else
           -- [dcl.pre]/6: a declaration without declarators introduces a name; [class.union.anon]/2:
           -- an anonymous union in a namespace with external linkage is static
           if isPunct ";" ts && d.name == "" then
@@ -4285,7 +4477,7 @@ def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st
             topLevel emit st fuel (← emit out (.classD line d) st) braces (ts.drop 1)
           else do
             let ((ds, st), ts) ← initDeclarators st depthLimit c (.classT d.id) none [] ts
-            let ds := ds.map (withSpecs stat cx inl)
+            let ds := ds.map (withAligns lead ∘ withSpecs stat cx inl)
             topLevel emit st fuel (← emit (← emit out (.classD line d) st) (.vars line ds) st) braces ts
       else if startsEnumDef ts then do
         let ((d, st), ts) ← enumSpec st none ts
@@ -4293,6 +4485,7 @@ def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st
         let (c, ts) ← trailingConst lc ts
         definedSpecChecks cx inl false td ts
         if td || isKw "typedef" ts then do
+          leadNone lead ts (alignNotHere "a typedef-name ([dcl.typedef]/1)")
           let (d, st) := declareEnumerators st d
           let ((ns, link), ts) ← typedefDefinition st false td c (.enumT d.id) (d.name == "") ts
           let st := declareAll st (aliasNames ns)
@@ -4300,13 +4493,14 @@ def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st
         else
         -- [dcl.type.cv]/1: `const` needs a declarator
         if c && isPunct ";" ts then fail ts cvNoDeclarator else
+        if isPunct ";" ts && !lead.isEmpty then fail ts leadNoDeclarator else
         if isPunct ";" ts && (enumNames d).isEmpty then fail ts "a declaration that declares nothing" else   -- [dcl.pre]/6
         if isPunct ";" ts && stat then fail ts staticNoDeclarator else
         let (d, st) := declareEnumerators st d
         if isPunct ";" ts then topLevel emit st fuel (← emit out (.enumD line d) st) braces (ts.drop 1)
         else do
           let ((ds, st), ts) ← initDeclarators st depthLimit c (.enumT d.id) none [] ts
-          let ds := ds.map (withSpecs stat cx inl)
+          let ds := ds.map (withAligns lead ∘ withSpecs stat cx inl)
           topLevel emit st fuel (← emit (← emit out (.enumD line d) st) (.vars line ds) st) braces ts
       else
       -- the declarator-id of a constructor or destructor defined outside its class: a
@@ -4327,6 +4521,7 @@ def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st
       let enclosingMsg := "the member is redeclared in a scope that does not contain it ([expr.prim.id.qual]/3)"
       if (match special with | some (id, _, _, _) => notEnclosing id | none => false) then fail ts enclosingMsg else
       if special.isSome && stat then fail ts staticMemberOutside else
+      if special.isSome && !lead.isEmpty then fail ts (alignNotHere "a function") else
       match special with
       | some (id, n, true, ts) => do
         -- a destructor defined outside its class ([class.mfct]/2)
@@ -4376,6 +4571,7 @@ def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st
         -- [I] the target scope, for the scope chain: that of the first nominable declaration found
         let tsc := ((prior.id.bind st.declScope).bind fun t => (st.nsScopes 1000 t).head?).getD sc
         if isPunct "(" rest then do
+          leadNone lead ts (alignNotHere "a function")
           -- [basic.scope.namespace]/1: after the declarator-id, in the scope of the target namespace
           -- and of those enclosing it
           let nst := st.inNamespace tsc.id
@@ -4406,6 +4602,7 @@ def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st
       | some (id, { tok := .ident m, .. } :: rest) =>
         let ctn := st.inClass id
         if isPunct "(" rest then do
+          leadNone lead ts (alignNotHere "a function")
           -- the definition of a member function ([class.mfct]/2); after the declarator-id the
           -- names of the class scope are found ([basic.scope.class]/1)
           let ((ps, ctn, psc), ts) ← paramClause ctn false (rest.drop 1)
@@ -4421,15 +4618,19 @@ def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st
           topLevel emit (st.after inner) fuel (← emit out (.func f) (st.after inner)) braces ts
         else do
           -- `T C::name` not followed by `(`: the definition of a static data member at namespace
-          -- scope; its initializer is in the scope of the class ([class.static.data]/3)
+          -- scope; its initializer is in the scope of the class ([class.static.data]/3); S77: the alignment-specifiers after its
+          -- declarator-id ([dcl.meaning.general]/1)
+          let (al, rest) ← alignsAt st rest
           let (qt, rest) ← arraySuffix qc qt rest
+          if isKw "alignas" rest then fail rest (alignNotHere "the array type of an array declarator ([dcl.array]/3)") else
           let qc := match qt with | .array .. => false | _ => qc
-          let ((ds, inner), ts) ← initDeclarators ctn depthLimit qc qt (some (m, qc, qt, false)) [] rest
+          let ((ds, inner), ts) ← initDeclarators ctn depthLimit qc qt (some ((m, qc, qt, false), [])) [] rest
           match ds with
           -- it declares the member again, which it does not conflict with ([class.static.data]/3)
-          | [d] => topLevel emit (st.after inner) fuel (← emit out (.vars line [withSpecs false cx inl { d with member := some id, prior := {} }]) (st.after inner)) braces ts
+          | [d] => topLevel emit (st.after inner) fuel (← emit out (.vars line [withAligns lead (withSpecs false cx inl { d with member := some id, prior := {}, aligns := al })]) (st.after inner)) braces ts
           | _ => fail ts "a definition of a static data member with other declarators is not in the reference yet"
       | some (id, { tok := .keyword "operator", .. } :: { tok := .punct "=", .. } :: { tok := .punct "(", .. } :: rest) => do
+        leadNone lead ts (alignNotHere "a function")
         let ctn := st.inClass id
         let ((ps, ctn, psc), ts) ← paramClause ctn false rest
         let (cq, rq, ts) ← cvQualifiers ts
@@ -4446,12 +4647,13 @@ def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st
           fail rest "an operator function other than the assignment operator, or a conversion function, is not in the reference yet"
         else fail rest "expected the name of a member"
       | none =>
-      let ((n, dc, t, unknown), ts) ← declarator st c b ts1
+      let (((n, dc, t, unknown), al), ts) ← declaratorA st c b ts1
       -- [dcl.ambig.res]/1: a parenthesized list that cannot be a parameter-declaration-clause
       -- is an initializer
       let function := isPunct "(" ts && (couldBeParams st (ts.drop 1))
       if isPunct "(" ts && unknown then fail ts "a function cannot return an array"   -- [dcl.fct]
       else if function then do
+        leadNone (lead ++ al) ts (alignNotHere "a function")
         -- [basic.start.main]/3: a program that declares main constexpr is ill-formed
         if cx && n == "main" && (nsOf st.innermostNs).isNone then fail ts "'main' is declared constexpr ([basic.start.main]/3)" else
         notTypedef st n ts
@@ -4476,8 +4678,8 @@ def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st
                               static := stat, inline := inl, constexpr := cx, noexcept := nx }
           topLevel emit (st.after inner) fuel (← emit out (.func f) (st.after inner)) braces ts
       else do
-        let ((ds, st), ts) ← initDeclarators st depthLimit c b (some (n, dc, t, unknown)) [] ts
-        topLevel emit st fuel (← emit out (.vars line (ds.map (withSpecs stat cx inl))) st) braces ts
+        let ((ds, st), ts) ← initDeclarators st depthLimit c b (some ((n, dc, t, unknown), al)) [] ts
+        topLevel emit st fuel (← emit out (.vars line (ds.map (withAligns lead ∘ withSpecs stat cx inl))) st) braces ts
 
 def translationUnit (ts : List Token) : Except Err (List TopDecl) :=
   (topLevel (fun acc d _ => pure (d :: acc)) {} (ts.length + 1) [] [] ts).map (·.1.reverse)

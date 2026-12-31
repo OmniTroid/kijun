@@ -65,3 +65,4 @@ import Formal.ImplicitRest
 import Formal.ReuseBases
 import Formal.CastLife
 import Formal.ViewRest
+import Formal.AlignSpec

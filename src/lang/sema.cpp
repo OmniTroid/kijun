@@ -782,6 +782,10 @@ struct StaticInfo {
   // declared `constexpr` in its class ([dcl.constexpr]/1), so redeclared outside it without an initializer
   // ([basic.def]/2, [depr.static.constexpr]; StaticInfo.constexpr)
   bool isConstexpr = false;
+  // S77: its declaration in the class has alignment-specifiers, and the alignment they give (0 for none, /4), which its
+  // definition outside the class shall specify equivalently ([dcl.align]/6; StaticInfo.aligned, .align)
+  bool aligned = false;
+  u64 align = 0;
 };
 // A constructor ([class.ctor]), declared by the program or implicitly.
 struct CtorInfo {
@@ -913,6 +917,8 @@ struct ClassInfo {
   u32 vownersFrom = 0, vownersN = 0;
   u64 virtMask = 0;   // its base-specifiers that are virtual (ClassInfo.virtualBases)
   bool isVirtualBase(u32 k) const { return k < 64 && ((virtMask >> k) & 1); }
+  // S77: the alignment the alignment-specifiers of its class-head give it ([dcl.align]/4; 0 for none; ClassInfo.alignSpec)
+  u64 alignSpec = 0;
 };
 // An enumerator of a member enumeration, with the access of its member-declaration.
 struct EnumMember {
@@ -7396,7 +7402,7 @@ struct Sema {
   // static data members and of enumerators, which are not complete-class contexts, look names up.
   // A non-static data member or an unnamed bit-field, for layout (Field in Types.lean): its
   // width if it is a bit-field, else NONE.
-  struct Field { TypeId ty; u32 width; bool named; };
+  struct Field { TypeId ty; u32 width; bool named; u64 align = 0; };   // S77: align, Field.align in Types.lean
   // The point advanced past the events of the member using-declarator `u` of class `c`, one `memberUsing`
   // event for each declaration it names: analysis has reached its locus ([basic.scope.pdecl]/4), so a
   // search from there finds it ([class.member.lookup]/3; Env.pastUsings in Elab.lean).
@@ -7551,7 +7557,23 @@ struct Sema {
               past(ast.ids[m.anonFrom + j]);
             }
           }
-          fields.push(Field{m.ty, NONE, true});
+          // S77: the alignment its alignment-specifiers require ([dcl.align]/2 to /5), in its field (Field.align)
+          u64 fa = 0;
+          if (m.alignsN) {
+            if (types[m.ty].kind == TyKind::Ref) {
+              good = err("an alignment-specifier applied to a data member of reference type is not in the reference yet");
+              break;
+            }
+            access.push(d.id);
+            bool ok = alignOfSpecs(m.alignsFrom, m.alignsN, fa);
+            access.n--;
+            if (!ok) { good = false; break; }
+            line = m.line;
+            char what[200];
+            snprintf(what, sizeof what, "the member '%.*s'", (int)m.name.n, m.name.p);
+            if (!alignNotWeaker(what, m.ty, fa)) { good = false; break; }
+          }
+          fields.push(Field{m.ty, NONE, true, fa});
           continue;
         }
         // [class.bit]/1: of integral or enumeration type, its width an integral constant
@@ -7600,6 +7622,12 @@ struct Sema {
         VarDecl vd{m.name, m.c, m.ty, m.init, false, m.direct, false};
         vd.isConstexpr = m.isConstexpr;
         vd.id = m.id;
+        vd.alignsFrom = m.alignsFrom;
+        vd.alignsN = m.alignsN;
+        // S77: the alignment its declaration in the class specifies ([dcl.align]/4, /5), for /6 at its definition
+        u64 sal;
+        if (!alignOfSpecs(m.alignsFrom, m.alignsN, sal)) { good = false; break; }
+        line = m.line;
         lookup::VarId id;
         u32 from, n;
         TypeId ty;
@@ -7615,14 +7643,24 @@ struct Sema {
           break;
         }
         if (!pushGlobal(TGlobal{Obj::ofVar(id), ty, from, n})) { good = false; break; }
-        sts.push(StaticInfo{m.name, ty, m.c || arrayConst(ty), m.access, id, m.isInline, !m.isInline, m.isConstexpr});
+        sts.push(StaticInfo{m.name, ty, m.c || arrayConst(ty), m.access, id, m.isInline, !m.isInline, m.isConstexpr, sal != 0, sal});
         bind(m.id, staticEntity(sts[sts.n - 1], d.id));
       } else {
         // a declaration only: the variable of its key, which its definition declares again
         // ([class.static.data]/3, [basic.link]/8)
         lookup::VarId id = declareVar(lookup::VarKey::mkMember(d.id, m.name));
         objTypes.push(ObjTy{Obj::ofVar(id), m.ty});
-        sts.push(StaticInfo{m.name, m.ty, m.c || arrayConst(m.ty), m.access, id, false, false});
+        u64 sal;
+        if (!alignOfSpecs(m.alignsFrom, m.alignsN, sal)) { good = false; break; }
+        line = m.line;
+        if (types[m.ty].kind == TyKind::Ref && m.alignsN) {
+          good = err("an alignment-specifier applied to a variable of reference type is not in the reference yet");
+          break;
+        }
+        char what[200];
+        snprintf(what, sizeof what, "'%.*s'", (int)m.name.n, m.name.p);
+        if (!alignNotWeaker(what, m.ty, sal)) { good = false; break; }
+        sts.push(StaticInfo{m.name, m.ty, m.c || arrayConst(m.ty), m.access, id, false, false, false, sal != 0, sal});
         bind(m.id, staticEntity(sts[sts.n - 1], d.id));
       }
     }
@@ -7732,6 +7770,21 @@ struct Sema {
     // [class.derived.general]/2: each base class is a complete class
     for (u32 i = 0; i < d.nbases; i++)
       if (!classById(d.bases[i])) return err("the base class is incomplete here");
+    // S77: the alignment the alignment-specifiers of its class-head require ([class.pre]/2, [dcl.align]/2 to /4), evaluated where
+    // the class-head is; every earlier declaration `class-key attribute-specifier-seq identifier ;` of it with alignment-specifiers
+    // specifies the same ([dcl.align]/6; elabClass in Elab.lean)
+    u64 calign;
+    {
+      u32 ln = line;
+      if (!alignOfSpecs(d.alignsFrom, d.alignsN, calign)) return false;
+      line = ln;
+      for (u32 i = 0; i < fwdCls.n; i++)
+        if (fwdCls[i] == d.id && fwdVals[i] != calign) {
+          char m[300];
+          snprintf(m, sizeof m, "the definition of '%.*s' does not specify the alignment a declaration of it specifies ([dcl.align]/6)", (int)d.name.n, d.name.p);
+          return err(m);
+        }
+    }
     // its member using-declarators ([namespace.udecl]/3): what only semantic analysis tells of the
     // declarations each names (elabClass in Elab.lean)
     // /11: whether a using-declarator of the class names none of the base member function of event `i`:
@@ -8795,6 +8848,7 @@ struct Sema {
         const Field f = fields[k];
         u64 fs, fa;
         L.sizeAlign(t, types, f.ty, fs, fa);
+        if (f.align > fa) fa = f.align;   // S77: its alignment-specifiers (Field.align)
         if (f.width != NONE) {
           fs = (f.width + 7) / 8;
           if (!f.named) fa = 1;
@@ -8821,6 +8875,7 @@ struct Sema {
       const Field f = fields[k];
       u64 sz, al;
       L.sizeAlign(t, types, f.ty, sz, al);
+      if (f.align > al) al = f.align;   // S77: its alignment-specifiers (Field.align; fieldStep's max in Types.lean)
       if (f.width == NONE) {
         u64 o = alignUp((cur + 7) / 8, al);
         // Itanium C++ ABI: none of its empty class subobjects at the address of another of the
@@ -8940,8 +8995,20 @@ struct Sema {
       voff[j] = o;
     }
     free(top.p);
-    cl.nvalign = cl.align;
+    // S77: the class's own alignment-specifiers raise its alignment, nvalign included, not its data size and non-virtual size
+    // (classLayout's classAlign in Types.lean); [dcl.align]/5: not less strict than the alignment it would have without them
+    {
+      u64 natural = alC > 1 ? alC : 1;
+      if (calign && calign < natural) {
+        char m[300];
+        snprintf(m, sizeof m, "the alignment-specifiers of '%.*s' specify the alignment %llu, less strict than the alignment %llu it would have without them ([dcl.align]/5)",
+                 (int)d.name.n, d.name.p, static_cast<unsigned long long>(calign), static_cast<unsigned long long>(natural));
+        return err(m);
+      }
+    }
+    cl.nvalign = cl.align > calign ? cl.align : calign;
     cl.align = alC > 1 ? alC : 1;
+    if (calign > cl.align) cl.align = calign;
     cl.size = alignUp(szC > 0 ? szC : 1, cl.align);
     cl.dsize = d.isUnion ? cl.size : pod ? cl.size : big;
     cl.nearlyEmpty = dynamic && cl.dsize == 8;
@@ -9002,6 +9069,7 @@ struct Sema {
     ci.nsScope = classNs(d.id);
     ci.hasLink = d.hasLink;
     ci.linkName = d.linkName;
+    ci.alignSpec = calign;
     ci.hasRoot = linkRoot(d, ci.rootName, ci.rootLine);
     ci.nbases = d.nbases;
     ci.ownFields = d.n + d.unnamedN > 0;
@@ -9287,7 +9355,7 @@ struct Sema {
     if (si.isConstexpr && d.init == NONE) {
       if (d.ty != si.ty || (d.c || arrayConst(d.ty)) != si.c)
         return err("the redeclaration of a static data member does not have the type of its declaration");   // [basic.link]/11
-      return true;
+      return alignStaticRedecl(d, si, false);
     }
     // [basic.def.odr]/2: one definition; an inline one is defined in its class
     if (si.isInline || staticDefined(si.id)) return err("redefinition of a static data member");
@@ -9297,7 +9365,7 @@ struct Sema {
     if (si.hasInit) {
       // /4: initialized in its class, it is defined without an initializer
       if (d.init != NONE) return err("a static data member is initialized in its class and in its definition");
-      return true;
+      return alignStaticRedecl(d, si, true);
     }
     // the variable of its key, the one declared in the class: the declaration adds no entry; the
     // initializer is in the scope of the class, with its access
@@ -9310,7 +9378,9 @@ struct Sema {
     u32 from, n;
     TypeId ty;
     bool zero;
+    alignDecl = &si;
     bool good = var(vd, true, key, id, ty, zero, from, n);
+    alignDecl = nullptr;
     popScope(savedScope);
     access.n = savedAccess;
     if (!good) return false;
@@ -15594,6 +15664,126 @@ struct Sema {
     return true;
   }
 
+  // S77: the alignment the alignment-specifiers `from`, `n` of a declaration require ([dcl.align]/2 to /4; Env.alignOfSpecs in
+  // Elab.lean): each an integral constant expression, its value 0 or an alignment value (a power of two up to the policy's
+  // maxAlignment, [basic.align]/4, /9); the strictest nonzero one in `out`, 0 if none.
+  static constexpr u64 maxAlignment = 268435456;   // DESIGN.md component 1 (maxAlignment in Types.lean)
+  bool alignOfSpecs(u32 from, u32 n, u64& out) {
+    out = 0;
+    for (u32 i = 0; i < n; i++) {
+      const AlignSpecD sp = ast.aligns[from + i];
+      line = sp.line;
+      R r;
+      if (!expr(sp.e, r)) return false;
+      line = sp.line;
+      r = rvalue(r);
+      u32 we;
+      Basic wb;
+      u64 v;
+      if (!intValue(r, false, we, wb) || !constInt(we, v))
+        return constStop(r.e) && err("the constant-expression of an alignment-specifier shall be an integral constant expression ([dcl.align]/2)");
+      line = sp.line;
+      if (v == 0) continue;
+      bool neg = isSignedBasic(t, wb) && static_cast<long long>(v) < 0;
+      bool pow2 = !neg && (v & (v - 1)) == 0;
+      char m[300];
+      if (pow2 && v > maxAlignment) {
+        snprintf(m, sizeof m, "the alignment-specifier requests the extended alignment %llu, which the implementation does not support ([dcl.align]/2, [basic.align]/9; the policy's strictest alignment is %llu)",
+                 static_cast<unsigned long long>(v), static_cast<unsigned long long>(maxAlignment));
+        return err(m);
+      }
+      if (!pow2) {
+        if (neg) snprintf(m, sizeof m, "the constant expression of an alignment-specifier evaluates to %lld, which is not an alignment value ([dcl.align]/2, [basic.align]/4: a power of two)", static_cast<long long>(v));
+        else snprintf(m, sizeof m, "the constant expression of an alignment-specifier evaluates to %llu, which is not an alignment value ([dcl.align]/2, [basic.align]/4: a power of two)", static_cast<unsigned long long>(v));
+        return err(m);
+      }
+      if (v > out) out = v;
+    }
+    return true;
+  }
+  // S77: [dcl.align]/5 (Env.alignNotWeaker): the alignment `a` the alignment-specifiers specify is not less strict than the type's.
+  bool alignNotWeaker(const char* what, TypeId ty, u64 a) {
+    if (a == 0 || a >= alignOf(ty)) return true;
+    char m[300];
+    snprintf(m, sizeof m, "the alignment-specifiers of %s specify the alignment %llu, less strict than the alignment %llu it would have without them ([dcl.align]/5)",
+             what, static_cast<unsigned long long>(a), static_cast<unsigned long long>(alignOf(ty)));
+    return err(m);
+  }
+  // S77: the alignment-specifiers of the declaration `d` of the variable `id` of type `ty` (Env.alignVar): their alignment, not
+  // less strict than the type's (/5), recorded for the machine (Program::alignObjs); a static data member's definition outside its
+  // class specifies the alignment its declaration in the class specifies, if that has alignment-specifiers (/6); [I] on a
+  // reference, not in the reference yet.
+  // the declaration in its class of the static data member staticDef is defining (Lean's alignVar finds it by d.member)
+  const StaticInfo* alignDecl = nullptr;
+  bool alignVar(const VarDecl& d, TypeId ty, lookup::VarId id) {
+    const StaticInfo* decl = alignDecl;
+    if (d.alignsN == 0 && !(decl && decl->aligned)) return true;
+    if (types[ty].kind == TyKind::Ref && d.alignsN)
+      return err("an alignment-specifier applied to a variable of reference type is not in the reference yet");
+    u32 ln = line;
+    u64 a;
+    if (!alignOfSpecs(d.alignsFrom, d.alignsN, a)) return false;
+    line = ln;
+    char what[200];
+    snprintf(what, sizeof what, "'%.*s'", (int)d.name.n, d.name.p);
+    if (!alignNotWeaker(what, ty, a)) return false;
+    if (decl && decl->aligned && decl->align != a) {
+      snprintf(what, sizeof what, "the definition of the static data member '%.*s' does not specify the alignment its declaration in the class specifies ([dcl.align]/6)", (int)d.name.n, d.name.p);
+      return err(what);
+    }
+    if (a) {
+      prog.alignObjs.push(Obj::ofVar(id));
+      prog.alignVals.push(a);
+    }
+    return true;
+  }
+  // S77: [dcl.align]/6 for a declaration of the static data member `si` outside its class that var() does not elaborate
+  // (Env.alignStaticRedecl): the definition of one initialized in its class (`defining`), a redeclaration of a constexpr one.
+  bool alignStaticRedecl(const VarDecl& d, const StaticInfo& si, bool defining) {
+    if (d.alignsN == 0 && !si.aligned) return true;
+    if (types[d.ty].kind == TyKind::Ref && d.alignsN)
+      return err("an alignment-specifier applied to a variable of reference type is not in the reference yet");
+    u32 ln = line;
+    u64 a;
+    if (!alignOfSpecs(d.alignsFrom, d.alignsN, a)) return false;
+    line = ln;
+    char m[300];
+    snprintf(m, sizeof m, "'%.*s'", (int)d.name.n, d.name.p);
+    if (!alignNotWeaker(m, d.ty, a)) return false;
+    if (defining && si.aligned && si.align != a) {
+      snprintf(m, sizeof m, "the definition of the static data member '%.*s' does not specify the alignment its declaration in the class specifies ([dcl.align]/6)", (int)d.name.n, d.name.p);
+      return err(m);
+    }
+    if (!defining && a && si.align != a) {
+      snprintf(m, sizeof m, "the redeclaration of the static data member '%.*s' does not specify the alignment its definition in the class specifies ([dcl.align]/6)", (int)d.name.n, d.name.p);
+      return err(m);
+    }
+    if (defining && a) {
+      prog.alignObjs.push(Obj::ofVar(si.id));
+      prog.alignVals.push(a);
+    }
+    return true;
+  }
+  // S77: [dcl.align]/6 for `class-key attribute-specifier-seq identifier ;` of the class `c` (Env.alignFwd): equivalent to the
+  // definition's alignment if the class is defined, else recorded for its definition (fwdCls, fwdVals).
+  Vec<ClassId> fwdCls;
+  Vec<u64> fwdVals;
+  bool alignFwd(ClassId c, u32 from, u32 n) {
+    if (n == 0) return true;
+    u32 ln = line;
+    u64 a;
+    if (!alignOfSpecs(from, n, a)) return false;
+    line = ln;
+    // [I] alignment-specifiers that all have the value 0 have no effect (/4): the declaration counts as one without them
+    if (a == 0) return true;
+    if (const ClassInfo* ci = clsOf(types.classT(c))) {
+      if (ci->alignSpec != a) return err("the declaration of the class specifies an alignment that is not equivalent to the one its definition specifies ([dcl.align]/6)");
+      return true;
+    }
+    fwdCls.push(c);
+    fwdVals.push(a);
+    return true;
+  }
   // A declared variable, of key `key`: its variable, completed type, whether it is zeroed first, and
   // the values written to it (appended to prog.inits). A reference bound to a temporary comes with
   // that temporary, an object with an ID of its own declared first, which persists for the lifetime
@@ -15630,6 +15820,8 @@ struct Sema {
     if (!declare(d.id, d.prior, d.name, d.c, ty, global, key, id)) return false;
     // [basic.type.qualifier]/1: a const object, from the end of its initialization ([dcl.type.cv]/4)
     markConst(Obj::ofVar(id), constObject(d.c, ty));
+    // S77: the alignment its alignment-specifiers require ([dcl.align]), for the machine
+    if (!alignVar(d, ty, id)) return false;
     zero = false;
     initFrom = prog.inits.n;
     initN = 0;
@@ -15930,6 +16122,9 @@ struct Sema {
         out = mkS(TS::Nop);
         return true;
       case SKind::ClassFwd:
+        // S77: its alignment-specifiers ([dcl.align]/6; Stmt.classFwd's last field, in declsFrom/declsN)
+        line = x.line;
+        if (!alignFwd(ClassId{x.e}, x.declsFrom, x.declsN)) return false;
         // the class it declares, by the key's name
         if (x.e < lk->classes.size()) addLocal(lk->classes.v[x.e].name, LocalKind::Cls, x.e);
         out = mkS(TS::Nop);
@@ -16391,6 +16586,12 @@ struct Sema {
       }
       if (td.staticAssert != NONE) {
         if (!staticAssert(ast.asserts[td.staticAssert])) return false;
+        continue;
+      }
+      // S77: `class-key attribute-specifier-seq identifier ;` with alignment-specifiers (TopDecl.classFwd)
+      if (td.fwdClass.v != NONE) {
+        line = td.line;
+        if (!alignFwd(td.fwdClass, td.alignsFrom, td.alignsN)) return false;
         continue;
       }
       if (td.enumDef != NONE) {

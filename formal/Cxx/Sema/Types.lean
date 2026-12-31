@@ -594,12 +594,28 @@ def bitValue (t : Target) (L : Layouts) (ty : Ty) (w : Nat) (v : Int) : Int :=
 
 def alignUp (x a : Nat) : Nat := if a == 0 then x else (x + a - 1) / a * a
 
+/-- S77: the strictest alignment the implementation supports, in every context (DESIGN.md component 1): the alignment values
+([basic.align]/4) are the powers of two up to it, extended ones ([basic.align]/3) included, for variables with static, thread,
+automatic and dynamic storage duration, class data members and classes alike ([dcl.align]/2, [basic.align]/9). 2^28, the largest
+GCC 16 accepts for an object with static storage duration on x86-64 ELF ("exceeds object file maximum 268435456"); Clang 21
+accepts more, and both accept it in every context (probed by S77). -/
+def maxAlignment : Nat := 268435456
+
+/-- S77: whether `v` is an alignment value of the implementation ([basic.align]/4: "Every alignment value shall be a non-negative
+integral power of two"; `maxAlignment`). -/
+def alignmentValue (v : Int) : Bool :=
+  v > 0 && v ≤ maxAlignment && (v.toNat &&& (v.toNat - 1)) == 0
+
 /-- A non-static data member or an unnamed bit-field, for layout: its type, its width if it
 is a bit-field ([class.bit]/1), and whether it is named, a member (/2). -/
 structure Field where
   ty : Ty
   width : Option Nat := none
   named : Bool := true
+  /-- S77: the alignment its alignment-specifiers give it ([dcl.align]/4), 0 for none: a member that is not a bit-field (/1) is
+  placed at an offset aligned to the larger of its type's alignment and this, which the class's alignment covers (Itanium C++ ABI
+  2.4, with `alignas` as Clang and GCC apply it, MODEL.md 10). -/
+  align : Nat := 0
 
 /-- The offset at or after `o`, in steps of `a`, where an object whose empty class subobjects are
 `mine` has none at the address of one of `placed` of the same class: Itanium C++ ABI, the
@@ -622,6 +638,8 @@ def fieldStep (t : Target) (L : Layouts) (acc : Nat × Nat × List Nat × List (
     Nat × Nat × List Nat × List (Nat × Lookup.ClassId) :=
   let (cur, al, offs, emp) := acc
   let (s, a) := L.sizeAlign t f.ty
+  -- S77: a member's alignment-specifiers ([dcl.align]/4; 0 for none, so `max a 0` is its type's)
+  let a := max a f.align
   match f.width with
   | none =>
     let mine := L.emptiesOf t f.ty
@@ -841,7 +859,7 @@ base, except one that is the primary base of a subobject before it in inheritanc
 shares that subobject's address (III). The class's size covers all of them. -/
 def classLayout (t : Target) (L : Layouts) (id : Lookup.ClassId) (fields : List Field) (standardLayout : Bool)
     (bases : List Lookup.ClassId := []) (pod : Bool := true) (dynamic : Bool := false)
-    (virtualBases : List Nat := []) : ClassLayout :=
+    (virtualBases : List Nat := []) (classAlign : Nat := 0) : ClassLayout :=
   let isV (k : Nat) : Bool := virtualBases.contains k
   let n := nvPart t L fields bases dynamic virtualBases
   let named := fields.filter (·.named)
@@ -852,7 +870,10 @@ def classLayout (t : Target) (L : Layouts) (id : Lookup.ClassId) (fields : List 
   let nv := max ((n.fin + 7) / 8) n.sz
   let va := vbaseAlloc L id bases virtualBases n nv
   let vbaseOffsets := va.2.2
-  let al := max 1 va.1
+  -- S77: the class's own alignment-specifiers (`classAlign`, 0 for none) raise its alignment, nvalign included, and so its size,
+  -- rounded up to it; its data size and non-virtual size stay (a base class subobject's tail padding is reused as before), as Clang
+  -- and GCC lay them out (MODEL.md 10)
+  let al := max 1 (max va.1 classAlign)
   let size := alignUp (max va.2.1 1) al
   let nvCellsOf (b : Lookup.ClassId) : List Ty := ((L.cls? b).map (·.nvCells)).getD []
   let nvCells := (if n.vptr then [.classT id] else []) ++
@@ -877,7 +898,7 @@ def classLayout (t : Target) (L : Layouts) (id : Lookup.ClassId) (fields : List 
     dsize := if pod then size else nv,
     empties := nvEmp ++ vEmp, dynamic := n.dynamic, vptr := n.vptr,
     virtualBases := virtualBases, vbases := n.vbases, vbaseOffsets := vbaseOffsets, vcells := vcellsL.length,
-    vempties := vEmp.length, nvalign := n.al, primaryV := n.primaryV,
+    vempties := vEmp.length, nvalign := max n.al classAlign, primaryV := n.primaryV,
     nearlyEmpty := n.dynamic && (if pod then size else nv) == 8,
     bitShifts := baseTy.map (fun _ => 0) ++ n.shifts }
 
@@ -886,11 +907,13 @@ sole member of a class, all at offset 0; the size the largest of theirs rounded 
 largest alignment, as `classLayout` gives for one field. Its first cell records the active
 member, then come the cells of each member in turn, each bit-field a memory location of its
 own. -/
-def unionLayout (t : Target) (L : Layouts) (id : Lookup.ClassId) (fields : List Field) (standardLayout : Bool) : ClassLayout :=
+def unionLayout (t : Target) (L : Layouts) (id : Lookup.ClassId) (fields : List Field) (standardLayout : Bool)
+    (classAlign : Nat := 0) : ClassLayout :=
   let sole := fields.map fun f => classLayout t L id [f] standardLayout
   let named := fields.filter (·.named)
   let members := named.map (·.ty)
-  let al := (sole.map (·.align)).foldl max 1
+  -- S77: and the union's own alignment-specifiers
+  let al := max ((sole.map (·.align)).foldl max 1) classAlign
   let sz := ((fields.zip sole).map fun (f, c) => match f.width with
       | some w => (w + 7) / 8
       | none => c.size).foldl max 1

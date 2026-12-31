@@ -31,6 +31,13 @@ const char* const kInlineNotVariable = "'inline' applies only to the declaration
 const char* const kInlineInBlock = "'inline' on a block scope declaration ([dcl.inline]/1)";
 // [expr.alignof]/1: the message for `alignof(T(...))` whose parenthesized tokens begin with a
 // parameter-declaration-clause (alignofNofun in Parser.lean).
+// S77: leadNoDeclarator, leadNoMemberDeclarator and leadOther in Parser.lean.
+const char* const kLeadNoDeclarator =
+    "an attribute-specifier-seq at the start of a simple-declaration needs an init-declarator-list, whose entities it appertains to ([dcl.pre]/1, /4)";
+const char* const kLeadNoMemberDeclarator =
+    "the attribute-specifier-seq of a member-declaration shall not appear if its member-declarator-list is omitted ([class.mem.general]/18)";
+const char* const kLeadOther =
+    "an attribute-specifier-seq with an alignment-specifier at the start of a declaration that declares no variable or class data member ([dcl.pre]/1, [dcl.align]/1)";
 const char* const kAlignofNofun =
     "the operand of alignof shall be a nofun-type-id ([expr.unary.general]/1, [expr.alignof]/1), and a type-id whose abstract declarator begins with a parameter-declaration-clause is none ([dcl.name]/1)";
 // [class.mem.general]/1: a member-declarator whose `(` begins no parameter-declaration-clause (memberParenInit in
@@ -1463,6 +1470,17 @@ struct Parser {
       else d.c = true;
     }
   }
+  // S77: withAligns in Parser.lean: the alignment-specifiers at the start of the declaration (`lf`, `ln`), before those after each
+  // declarator-id, for the declared variables from `from` ([dcl.pre]/4).
+  void withAligns(u32 from, u32 n, u32 lf, u32 ln) {
+    for (u32 i = 0; ln && i < n; i++) {
+      VarDecl& d = ast.decls[from + i];
+      u32 f, k;
+      joinAligns(lf, ln, d.alignsFrom, d.alignsN, f, k);
+      ast.decls[from + i].alignsFrom = f;
+      ast.decls[from + i].alignsN = k;
+    }
+  }
   // typedefScan and typedefFirst in Parser.lean ([dcl.spec.general]/1): a `typedef` after other leading
   // decl-specifiers, among keywords of staticScan, class-keys, `enum`, identifiers and `::`, moved to `pos`.
   void typedefFirst() {
@@ -1768,6 +1786,13 @@ struct Parser {
         // elaborated-type-specifier: the class-key agrees in kind with a class ([dcl.type.elab]/7):
         // `union` for a union, `struct` or `class` for another class
         bool unionKey = isKw("union");
+        // S77: an elaborated-type-specifier with an attribute-specifier-seq other than `class-key attribute-specifier-seq
+        // identifier ;` ([dcl.type.elab]/3)
+        if (isKw("alignas", pos + 1)) {
+          pos++;
+          good = fail("an elaborated-type-specifier other than 'class-key attribute-specifier-seq identifier ;' shall not have an attribute-specifier-seq ([dcl.type.elab]/3)");
+          break;
+        }
         if (!isIdent(pos + 1) && !(isPunct("::", pos + 1) && isIdent(pos + 2))) {
           good = fail("a class defined other than at the start of a declaration is not in the reference yet");
           break;
@@ -1795,7 +1820,10 @@ struct Parser {
         ks.push(ts[pos].text);
         pos++;
       } else if (isKw("enum")) {
-        good = fail("an enumeration defined other than at the start of a declaration is not in the reference yet");
+        // S77: an enum-head's attribute-specifier-seq appertains to the enumeration ([dcl.enum]/1)
+        if (isKw("alignas", pos + 1) || ((isKw("class", pos + 1) || isKw("struct", pos + 1)) && isKw("alignas", pos + 2)))
+          good = alignNotHere("an enumeration ([dcl.enum]/1)");
+        else good = fail("an enumeration defined other than at the start of a declaration is not in the reference yet");
         break;
       } else if (startsNested(pos)) {
         // a qualified type name, [dcl.type.simple]; otherwise the declarator-id of a member
@@ -1823,6 +1851,11 @@ struct Parser {
         // in the reference yet
         if (lk.innermost().region == Region::Class) good = fail("'virtual' after a type specifier is not in the reference yet");
         else good = fail("'virtual' outside a member-specification");
+        break;
+      } else if (isKw("alignas")) {
+        // S77: an attribute-specifier-seq after decl-specifiers appertains to the type they determine ([dcl.spec.general]/1)
+        good = ks.n == 0 && !named && !c ? alignNotHere("no variable, class data member or class declared here (after a decl-specifier, to the type, [dcl.spec.general]/1)")
+                                         : alignNotHere("the type determined by the preceding decl-specifiers ([dcl.spec.general]/1)");
         break;
       } else {
         bool notYet = false;
@@ -3060,6 +3093,86 @@ struct Parser {
     return isPunct("*", at) || isPunct("&", at) || isPunct("&&", at) || (isIdent(at) && isPunct("::", at + 1));
   }
 
+  // S77: the position after the alignment-specifiers at `at`, without parsing them (`alignas` and a balanced parenthesized
+  // group each; skipAligns in Parser.lean).
+  u32 skipAligns(u32 at) const {
+    for (u32 fuel = 64; fuel > 0 && isKw("alignas", at) && isPunct("(", at + 1); fuel--) {
+      u32 depth = 0, i = at + 1;
+      for (; i < ts.n; i++) {
+        if (isPunct("(", i)) depth++;
+        else if (isPunct(")", i) && --depth == 0) break;
+      }
+      if (i >= ts.n) return at;
+      at = i + 1;
+    }
+    return at;
+  }
+  // S77: [dcl.align]/1: the message for an alignment-specifier appertaining to `what` (alignNotHere in Parser.lean).
+  bool alignNotHere(const char* what) {
+    char m[300];
+    snprintf(m, sizeof m, "an alignment-specifier appertains to %s, but it may be applied only to a variable, a class data member that is not a bit-field, or a class ([dcl.align]/1)", what);
+    return fail(m);
+  }
+  // S77: the alignment-specifiers of an attribute-specifier-seq at `pos` ([dcl.attr.grammar]/1; alignSpecs and alignsAt in
+  // Parser.lean), pushed to `aligns` (`from`, `n`; none unless the tokens start with `alignas`): `alignas ( nofun-type-id )` as
+  // the expression `alignof ( nofun-type-id )` ([dcl.align]/3), taken as sizeof takes its type-id ([dcl.ambig.res]/2), or
+  // `alignas ( constant-expression )`; an ellipsis (a pack expansion) and an attribute-specifier `[[` among them stop.
+  bool alignsAt(u32& from, u32& n) {
+    from = ast.aligns.n;
+    n = 0;
+    if (!isKw("alignas")) return true;
+    static const char* const pack = "an alignment-specifier with an ellipsis, a pack expansion ([dcl.align]/1, [temp.variadic]), is not in the reference yet";
+    Vec<AlignSpecD> got;
+    bool good = true;
+    for (u32 fuel = 64;; fuel--) {
+      if (fuel == 0) { good = fail("attribute-specifier-seq too long"); break; }
+      if (isPunct("[") && isPunct("[", pos + 1)) { good = fail("an attribute is not in the reference yet"); break; }
+      if (!isKw("alignas")) break;
+      u32 ln = line();
+      pos++;
+      if (!expect("(")) { good = false; break; }
+      u32 e;
+      if (startsType(pos) && nofunTypeIdFollows(pos)) {
+        good = fail("a function type or a parenthesized abstract declarator in a type-id is not in the reference yet");
+        break;
+      } else if (startsType(pos) && typeIdInParens(pos)) {
+        bool c;
+        TypeId t;
+        if (!typeId(c, t)) { good = false; break; }
+        e = mk(EKind::AlignofType, ln);
+        ast.exprs[e].ty = t;
+      } else {
+        u32 save = pos;
+        Diag saved = diag;
+        bool c;
+        TypeId t;
+        bool packed = typeId(c, t) && isPunct("...");
+        pos = save;
+        diag = saved;
+        if (packed) { good = fail(pack); break; }
+        if (!conditional(e)) { good = false; break; }
+      }
+      if (isPunct("...")) { good = fail(pack); break; }
+      if (!expect(")")) { good = false; break; }
+      got.push(AlignSpecD{ln, e});
+    }
+    from = ast.aligns.n;
+    n = good ? got.n : 0;
+    for (u32 i = 0; good && i < got.n; i++) ast.aligns.push(got[i]);
+    free(got.p);
+    return good;
+  }
+  // S77: the alignment-specifiers (`f1`, `n1`) at the start of a declaration before those (`f2`, `n2`) after a declarator-id, as
+  // one range of `aligns` (withAligns in Parser.lean).
+  void joinAligns(u32 f1, u32 n1, u32 f2, u32 n2, u32& from, u32& n) {
+    if (n1 == 0) { from = f2; n = n2; return; }
+    if (n2 == 0) { from = f1; n = n1; return; }
+    from = ast.aligns.n;
+    n = n1 + n2;
+    for (u32 i = 0; i < n1; i++) { AlignSpecD a = ast.aligns[f1 + i]; ast.aligns.push(a); }
+    for (u32 i = 0; i < n2; i++) { AlignSpecD a = ast.aligns[f2 + i]; ast.aligns.push(a); }
+  }
+
   // The `)` matching the `(` at `at`, or NONE.
   u32 matchingParen(u32 at) const {
     u32 depth = 0;
@@ -3072,8 +3185,31 @@ struct Parser {
 
   // declarator for the subset: pointer operators, a name, array bounds ([dcl.decl]), and
   // parentheses around a declarator. `unknown`: the outermost bound is omitted ([dcl.array]).
-  bool declarator(bool c, TypeId b, Str& name, bool& dc, TypeId& t, bool& unknown, u32 fuel = 64) {
+  // S77: the alignment-specifiers after the declarator-id of the declarator being parsed ([dcl.meaning.general]/1), in `aligns`.
+  u32 declAlignFrom = 0, declAlignN = 0;
+  // A declarator and the alignment-specifiers after its declarator-id, for the declarations of variables and data members,
+  // which take them (declaratorA in Parser.lean).
+  bool declaratorA(bool c, TypeId b, Str& name, bool& dc, TypeId& t, bool& unknown, u32& alFrom, u32& alN) {
+    declAlignFrom = ast.aligns.n;
+    declAlignN = 0;
+    bool ok = declaratorCore(c, b, name, dc, t, unknown);
+    alFrom = declAlignFrom;
+    alN = declAlignN;
+    return ok;
+  }
+  // A declarator whose declarator-id has no alignment-specifier after it (S77: one with them is ill-formed, [dcl.align]/1).
+  bool declarator(bool c, TypeId b, Str& name, bool& dc, TypeId& t, bool& unknown) {
+    u32 at = pos, f, n;
+    if (!declaratorA(c, b, name, dc, t, unknown, f, n)) return false;
+    if (n) {
+      pos = at;
+      return alignNotHere("the entity declared, which is not a variable or a class data member");
+    }
+    return true;
+  }
+  bool declaratorCore(bool c, TypeId b, Str& name, bool& dc, TypeId& t, bool& unknown, u32 fuel = 64) {
     t = b;
+    u32 at0 = pos;
     ptrOps(c, t);
     // [dcl.meaning.general]/8: in `T ( D1 )` the declarator-id has the type it has in `T D1`. With
     // a ptr-operator in front of D1, an array or function suffix after the parentheses makes a
@@ -3084,7 +3220,7 @@ struct Parser {
       if (fuel == 0) return fail("declarator too deeply nested");
       if (startsPtrOp(pos + 1)) {
         pos++;
-        if (!declarator(c, t, name, dc, t, unknown, fuel - 1) || !expect(")")) return false;
+        if (!declaratorCore(c, t, name, dc, t, unknown, fuel - 1) || !expect(")")) return false;
         if (isPunct("[") || isPunct("("))
           return fail("a declarator of a pointer or reference to an array or a function is not in the reference yet");
         return true;
@@ -3096,10 +3232,16 @@ struct Parser {
       if (!arraySuffix(c, outer)) return false;
       u32 after = pos;
       pos = open + 1;
-      if (!declarator(c, outer, name, dc, t, unknown, fuel - 1)) return false;
+      if (!declaratorCore(c, outer, name, dc, t, unknown, fuel - 1)) return false;
       if (pos != close) return fail("expected ')'");
       pos = after;
       return true;
+    }
+    // S77: an attribute-specifier-seq after a ptr-operator appertains to the pointer, reference or pointer-to-member type; at
+    // the start of a declarator, after the decl-specifier-seq, to the type it determines ([dcl.spec.general]/1)
+    if (isKw("alignas")) {
+      if (pos == at0) return alignNotHere("the type determined by the preceding decl-specifiers ([dcl.spec.general]/1)");
+      return alignNotHere("the pointer, reference or pointer-to-member type of a ptr-operator ([dcl.ptr]/1, [dcl.ref]/1, [dcl.mptr]/2)");
     }
     // operator-function-id for the assignment operator ([over.oper.general]/1, [over.assign])
     if (isKw("operator") && isPunct("=", pos + 1)) {
@@ -3140,8 +3282,12 @@ struct Parser {
     if (pos >= ts.n || ts[pos].kind != TokKind::Ident) return fail("expected a declarator name");
     name = ts[pos].text;
     pos++;
+    // S77: the attribute-specifier-seq after the declarator-id appertains to the entity declared ([dcl.meaning.general]/1); one
+    // after an array declarator's `]` to the array type ([dcl.array]/3), which [dcl.align]/1 does not allow
+    if (!alignsAt(declAlignFrom, declAlignN)) return false;
     TypeId before = t;
     if (!arraySuffix(c, t, &unknown)) return false;
+    if (isKw("alignas")) return alignNotHere("the array type of an array declarator ([dcl.array]/3)");
     dc = t != before ? false : c;
     return true;
   }
@@ -3238,12 +3384,15 @@ struct Parser {
 
   // init-declarator-list ending in `;` ([dcl.pre]).
   bool initDeclarators(bool c, TypeId b, bool haveFirst, Str name, bool dc, TypeId t, bool unknown, u32& from,
-                       u32& n) {
+                       u32& n, u32 firstAlF = 0, u32 firstAlN = 0) {
     Vec<VarDecl> ds;
     bool good = true;
     for (;;) {
-      if (!haveFirst && !declarator(c, b, name, dc, t, unknown)) { good = false; break; }
+      // S77: with the alignment-specifiers after its declarator-id ([dcl.meaning.general]/1)
+      u32 alF = firstAlF, alN = firstAlN;
+      if (!haveFirst && !declaratorA(c, b, name, dc, t, unknown, alF, alN)) { good = false; break; }
       haveFirst = false;
+      firstAlN = 0;
       if (!notTypedef(name)) { good = false; break; }
       u32 prior = priorRef(name);
       u32 id = declareId(name);   // [basic.scope.pdecl]/1: declared before its initializer
@@ -3271,6 +3420,8 @@ struct Parser {
       VarDecl vd{name, dc, t, init, unknown, direct, paren};
       vd.id = id;
       vd.prior = prior;
+      vd.alignsFrom = alF;
+      vd.alignsN = alN;
       ds.push(vd);
       if (isPunct(",")) { pos++; continue; }
       good = expect(";");
@@ -3443,7 +3594,8 @@ struct Parser {
   // may be qualified ([class.pre]/3).
   bool startsClassDef() const {
     if (!isKw("struct") && !isKw("class") && !isKw("union")) return false;
-    u32 at = pos + 1;
+    // S77: after the class-key's attribute-specifier-seq ([class.pre]/1, [dcl.type.elab]/1; skipAligns in Parser.lean)
+    u32 at = skipAligns(pos + 1);
     if (isPunct("::", at) && isIdent(at + 1) && isPunct("::", at + 2)) at++;
     if (isIdent(at) && isPunct("::", at + 1)) {
       while (isIdent(at) && isPunct("::", at + 1)) at += 2;
@@ -3460,12 +3612,21 @@ struct Parser {
     }
     return isPunct("{", at);
   }
-  bool isClassFwd() const { return pos + 2 < ts.n && ts[pos + 1].kind == TokKind::Ident && isPunct(";", pos + 2); }
+  bool isClassFwd() const {
+    u32 at = skipAligns(pos + 1);
+    return at + 1 < ts.n && ts[at].kind == TokKind::Ident && isPunct(";", at + 1);
+  }
 
   // `class-key identifier ;`: declares the class unless one of that name is declared in the
   // same scope ([dcl.type.elab]/2, [basic.scope.pdecl]/7).
-  bool classFwd(Str& name, ClassId& id) {
-    name = ts[pos + 1].text;
+  bool classFwd(Str& name, ClassId& id, u32& alFrom, u32& alN) {
+    // S77: `class-key attribute-specifier-seq identifier ;`: its alignment-specifiers appertain to the class ([dcl.type.elab]/2)
+    u32 key = pos;
+    pos = key + 1;
+    if (!alignsAt(alFrom, alN)) return false;
+    u32 at = pos;
+    pos = key;
+    name = ts[at].text;
     bool isUnion = isKw("union");
     if (!notNamespace(name)) return false;
     // [basic.link]/8, /11: an enumeration of its key is the same entity, a type of another kind
@@ -3480,7 +3641,7 @@ struct Parser {
       id = lk.declareClassKey(lk.keyHere(name));
       if (!notUsing(name, Kind::type(types.classT(id)))) return false;
     }
-    pos += 3;
+    pos = at + 2;
     if (r == 0) {
       lk.declareClass(id, name, isUnion);
       declareType(name, types.classT(id));
@@ -3596,7 +3757,10 @@ struct Parser {
   }
 
   // Whether the tokens begin an alias-declaration `using identifier =` ([dcl.pre]/1).
-  bool isAliasDecl() const { return isKw("using") && isIdent(pos + 1) && isPunct("=", pos + 2); }
+  bool isAliasDecl() const {
+    // S77: `using identifier attribute-specifier-seq = ...` too (isAliasDecl in Parser.lean)
+    return isKw("using") && isIdent(pos + 1) && (isPunct("=", pos + 2) || (isKw("alignas", pos + 2) && isPunct("=", skipAligns(pos + 2))));
+  }
 
   // One type alias `n` of type `t` (`c` its top-level const) that a typedef declaration or an
   // alias-declaration declares, of the type it denotes (`c` dropped for an array, whose elements have it,
@@ -3662,6 +3826,11 @@ struct Parser {
   // unsettled (MODEL.md 14 [I]).
   bool aliasDecl(ClassId cid = ClassId{}, Access acc = Access::Public, Str cls = Str(), u32* count = nullptr) {
     if (isAliasDecl()) {
+      // S77: an alias-declaration's attribute-specifier-seq appertains to its typedef-name ([dcl.pre]/1, [dcl.typedef]/2)
+      if (isKw("alignas", pos + 2)) {
+        pos += 2;
+        return alignNotHere("a typedef-name ([dcl.typedef]/1, /2)");
+      }
       // [dcl.typedef]/2, /4: an alias-declaration "has the same semantics as if it were introduced by the
       // typedef specifier", but /4 and [basic.link]/4 speak of a class "defined in a typedef declaration"
       Str n = ts[pos + 1].text;
@@ -3707,7 +3876,7 @@ struct Parser {
   // Whether the tokens at `at` begin the class-specifier of an unnamed class with a base-clause,
   // `class-key :` ([class.pre]/1), taken only after `typedef` (typedefDefines).
   bool startsUnnamedBase(u32 at) const {
-    return (isKw("struct", at) || isKw("class", at) || isKw("union", at)) && isPunct(":", at + 1);
+    return (isKw("struct", at) || isKw("class", at) || isKw("union", at)) && isPunct(":", skipAligns(at + 1));
   }
 
   // The decl-specifiers `typedef` and `const` before a class-specifier or an enum-specifier that defines a
@@ -3981,7 +4150,7 @@ struct Parser {
   // ([class.mem.general]). Each member's name is declared in the class scope of `cid`.
   bool memberDeclarators(ClassId cid, bool c, TypeId b, Access acc, bool st, bool inl, Vec<MemberDecl>& out,
                          Vec<MethodDef>& meths, Vec<u32>& bodies, Vec<u32>& inits, u32 npos, bool virt = false,
-                         bool cx = false) {
+                         bool cx = false, u32 leadF = 0, u32 leadN = 0) {
     for (bool first = true;; first = false) {
       u32 ln = line();
       Str name;
@@ -3998,6 +4167,7 @@ struct Parser {
           if (virt) return fail("'virtual' in the declaration of a data member");   // [dcl.fct.spec]/1
           if (st) return fail("a bit-field shall not be a static member");   // [class.bit]/1
           if (cx) return fail(kConstexprMember);
+          if (leadN) return alignNotHere("a bit-field ([class.bit]/1)");
           pos++;
           MemberDecl m{Str("", 0), uc, ut, acc, ln, NONE, false};
           if (!conditional(m.width)) return false;
@@ -4011,11 +4181,15 @@ struct Parser {
         }
         pos = save;
       }
-      if (!declarator(c, b, name, dc, t, unknown)) return false;
+      // S77: with the alignment-specifiers after its declarator-id ([dcl.meaning.general]/1), after those at the start
+      u32 alF0, alN0, alF, alN;
+      if (!declaratorA(c, b, name, dc, t, unknown, alF0, alN0)) return false;
+      joinAligns(leadF, leadN, alF0, alN0, alF, alN);
       if (!freshMember(name)) return false;
       if (isPunct("(")) {
         // [class.mem.general]/1: no initializer in parentheses, so the `(` begins parameters-and-qualifiers or nothing
         if (!couldBeParams(pos + 1)) return fail(kMemberParenInit);
+        if (alN) return alignNotHere("a function");
         // a member function, [class.mfct]; a constexpr one ([dcl.constexpr]/2, S51)
         if (unknown) return fail("a function cannot return an array");   // [dcl.fct]/11
         if (virt && name == Str("operator=")) return fail("a virtual assignment operator is not in the reference yet");
@@ -4087,6 +4261,8 @@ struct Parser {
           }
           MemberDecl m{name, mc, mt, acc, ln, NONE, isPunct("{")};
           m.id = mid;
+          m.alignsFrom = alF;
+          m.alignsN = alN;
           m.isStatic = true;
           m.isInline = inl || cx;
           m.isConstexpr = cx;
@@ -4107,6 +4283,7 @@ struct Parser {
         // ([class.mem.general]/14), and a default member initializer may follow
         u32 width = NONE;
         if (isPunct(":")) {
+          if (alN) return alignNotHere("a bit-field ([class.bit]/1)");
           pos++;
           if (!conditional(width)) return false;
         }
@@ -4128,6 +4305,8 @@ struct Parser {
         MemberDecl md{name, dc, t, acc, ln, NONE, direct};
         md.width = width;
         md.id = lk.next();
+        md.alignsFrom = alF;
+        md.alignsN = alN;
         out.push(md);
         declareMember(cid, acc, name, false, 0);
       }
@@ -4184,6 +4363,13 @@ struct Parser {
         pos += 2;
         continue;
       }
+      // S77: the attribute-specifier-seq of alignment-specifiers at the start of a member-declaration appertains to each entity
+      // its member-declarators declare ([class.mem.general]/18)
+      u32 leadF, leadN;
+      if (!alignsAt(leadF, leadN)) return false;
+      if (leadN && (isPunct(";") || isPunct("}") || isKw("static_assert") || isKw("using") || isKw("namespace") || isKw("public") ||
+                    isKw("private") || isKw("protected")))
+        return fail(kLeadOther);
       // [dcl.spec.general]/1: `static`, `constexpr` and `inline` after a type name, a class-specifier or another
       // keyword, and before a class-specifier or an enum-specifier (memberDefSpecs)
       specsFirst(true);
@@ -4194,6 +4380,7 @@ struct Parser {
       typedefFirst();
       leading(td, lc);
       if (!td && (isKw("typedef") || isAliasDecl())) {
+        if (leadN) return alignNotHere("a typedef-name ([dcl.typedef]/1, /2)");
         // a member typedef or alias-declaration ([class.mem.general]/5)
         if (!aliasDecl(cid, acc, cls, &aliases)) return false;
         continue;
@@ -4230,6 +4417,10 @@ struct Parser {
       }
       if (laterDeclaration()) return false;
       if (startsClassDef() && isClassFwd()) {
+        if (leadN) return fail(kLeadNoMemberDeclarator);
+        // S77: with an attribute-specifier-seq after the class-key ([dcl.type.elab]/2), whose alignment [dcl.align]/6 compares
+        // with the definition's: not in the reference yet
+        if (isKw("alignas", pos + 1)) return fail("an alignment-specifier in a declaration of a member class that is not its definition is not in the reference yet");
         // a nested class declared, to be defined later in the class or outside it ([class.nest]/2)
         Str n = ts[pos + 1].text;
         if (cls.n > 0 && n == cls) return fail("a member type or enumerator named as its class");   // /25
@@ -4271,6 +4462,7 @@ struct Parser {
         if (!memberDefChecks(mst, minl, mcx, nd.isClass && ast.classes[nd.index].isUnion && ast.classes[nd.index].name.n == 0, td))
           return false;
         if (td || isKw("typedef")) {
+          if (leadN) return alignNotHere("a typedef-name ([dcl.typedef]/1)");
           // the member type aliases of a typedef declaration that defines the class or enumeration
           // ([dcl.typedef]/4)
           bool h;
@@ -4290,6 +4482,8 @@ struct Parser {
         }
         // [dcl.type.cv]/1: `const` needs a declarator
         if (c && isPunct(";")) return fail(kCvNoDeclarator);
+        // S77: an anonymous union member too: no member-declarator-list ([class.mem.general]/18)
+        if (isPunct(";") && leadN) return fail(kLeadNoMemberDeclarator);
         // [class.mem.general]/4: a member-declaration declares a member name
         if (isPunct(";") && nd.isClass && ast.classes[nd.index].name.n == 0) {
           const ClassDef& u = ast.classes[nd.index];
@@ -4321,7 +4515,7 @@ struct Parser {
             (ast.enums[nd.index].isScoped || ast.enums[nd.index].n == 0))
           return fail("a member declaration that declares nothing");
         if (isPunct(";")) { pos++; continue; }
-        if (!memberDeclarators(cid, c, ty, acc, mst, minl, out, meths, bodies, inits, nested.n, false, mcx)) return false;
+        if (!memberDeclarators(cid, c, ty, acc, mst, minl, out, meths, bodies, inits, nested.n, false, mcx, leadF, leadN)) return false;
         continue;
       }
       // [dcl.constexpr]/2: `consteval` stops (an immediate function), beside `constexpr` it is ill-formed (S51)
@@ -4353,6 +4547,7 @@ struct Parser {
       }
       bool ctor = cls.n > 0 && at < ts.n && ts[at].kind == TokKind::Ident && ts[at].text == cls && isPunct("(", at + 1);
       if (ctor && virt) return fail("a constructor cannot be virtual");   // [class.ctor.general]/1
+      if (leadN && (ctor || isPunct("~"))) return alignNotHere("a function");
       if (ctor) {
         // a constructor: its declarator-id is the injected-class-name ([class.ctor.general]/1)
         MethodDef m{};
@@ -4485,7 +4680,7 @@ struct Parser {
       // [class.mem.general]/17: the member-declarator-list is omitted only after a
       // class-specifier or an enum-specifier
       if (isPunct(";")) return fail("a member declaration that declares nothing");
-      if (!memberDeclarators(cid, c, b, acc, st, inl, out, meths, bodies, inits, nested.n, virt, cx)) return false;
+      if (!memberDeclarators(cid, c, b, acc, st, inl, out, meths, bodies, inits, nested.n, virt, cx, leadF, leadN)) return false;
     }
   }
 
@@ -4566,6 +4761,8 @@ struct Parser {
     // defined in a header of the implementation (component 12), as its class-key's origin says
     d.impl = pos < ts.n && ts[pos].origin == pp::Origin::Impl;
     pos++;
+    // S77: the class-head's attribute-specifier-seq after the class-key appertains to the class ([class.pre]/2)
+    if (!alignsAt(d.alignsFrom, d.alignsN)) return false;
     d.name = Str("", 0);
     ClassId qualOuter;
     // a class-head-name qualified by a namespace: its scope ([class.pre]/3)
@@ -4789,6 +4986,12 @@ struct Parser {
   // be a declaration is one, so the declaration is tried first.
   bool simple(u32& r) {
     u32 ln = line();
+    // S77: an attribute-specifier-seq of alignment-specifiers at the start of a simple-declaration appertains to each entity its
+    // init-declarators declare ([dcl.pre]/1, /4); no expression-statement begins with one
+    u32 leadF, leadN;
+    if (!alignsAt(leadF, leadN)) return false;
+    if (leadN && (isPunct(";") || isKw("namespace") || (isKw("using") && isKw("namespace", pos + 1)) || isKw("static_assert")))
+      return fail(kLeadOther);
     // [dcl.stc]/4: `static` among the leading decl-specifiers of a declaration of a block variable or an
     // anonymous union ([class.union.anon]/2); before anything that starts no type it stays and stops
     // [dcl.constexpr]/1, [dcl.inline]/1: `constexpr` and `inline` among the leading decl-specifiers; `inline` on
@@ -4805,6 +5008,7 @@ struct Parser {
     u32 start = pos;
     bool isEnum = isKw("using") && isKw("enum", pos + 1);
     if (isEnum || isUsingDeclaration()) {
+      if (leadN) return fail(kLeadOther);
       // a using-declaration ([namespace.udecl]), each using-declarator a statement; a
       // using-enum-declaration ([enum.udecl], [dcl.pre]/1), each of its using-declarators one
       pos += isEnum ? 2 : 1;
@@ -4834,6 +5038,7 @@ struct Parser {
     typedefFirst();
     leading(td, lc);
     if (!td && (isKw("typedef") || isKw("using"))) {
+      if (leadN) return alignNotHere("a typedef-name ([dcl.typedef]/1, /2)");
       // a type alias ([dcl.typedef])
       if (!aliasDecl()) return false;
       r = mkStmt(SKind::Expr, ln);
@@ -4843,11 +5048,16 @@ struct Parser {
       if (isClassFwd()) {
         if (stat) return fail(kStaticNoDeclarator);
         if (cx) return fail(kConstexprNotVariable);
+        if (leadN) return fail(kLeadNoDeclarator);
         Str name;
         ClassId id;
-        if (!classFwd(name, id)) return false;
+        u32 alF, alN;
+        if (!classFwd(name, id, alF, alN)) return false;
         r = mkStmt(SKind::ClassFwd, ln);
         ast.stmts[r].e = id.v;  // the class it declares (Stmt.classFwd)
+        // S77: its alignment-specifiers, in `aligns` (Stmt.classFwd's last field)
+        ast.stmts[r].declsFrom = alF;
+        ast.stmts[r].declsN = alN;
         return true;
       }
       if ((isIdent(pos + 1) && isPunct("::", pos + 2)) || (isPunct("::", pos + 1) && isIdent(pos + 2)))
@@ -4862,6 +5072,7 @@ struct Parser {
       if (!trailingConst(lc, c)) return false;
       if (!definedSpecChecks(cx, false, ast.classes[d].isUnion && ast.classes[d].name.n == 0, td)) return false;
       if (td || isKw("typedef")) {
+        if (leadN) return alignNotHere("a typedef-name ([dcl.typedef]/1)");
         bool h;
         Str n;
         u32 l;
@@ -4876,6 +5087,7 @@ struct Parser {
       }
       // [dcl.type.cv]/1: `const` needs a declarator
       if (c && isPunct(";")) return fail(kCvNoDeclarator);
+      if (isPunct(";") && leadN) return fail(kLeadNoDeclarator);
       // [dcl.pre]/6: a declaration without declarators introduces a name
       if (isPunct(";") && ast.classes[d].name.n == 0) {
         const ClassDef& u = ast.classes[d];
@@ -4906,6 +5118,7 @@ struct Parser {
       u32 from, n;
       if (!initDeclarators(c, types.classT(ast.classes[d].id), false, Str(), false, 0, false, from, n)) return false;
       withSpecs(from, n, stat, cx, false);
+      withAligns(from, n, leadF, leadN);
       u32 ds = mkStmt(SKind::Decl, ln);
       ast.stmts[ds].declsFrom = from;
       ast.stmts[ds].declsN = n;
@@ -4926,6 +5139,7 @@ struct Parser {
       if (!trailingConst(lc, c)) return false;
       if (!definedSpecChecks(cx, false, false, td)) return false;
       if (td || isKw("typedef")) {
+        if (leadN) return alignNotHere("a typedef-name ([dcl.typedef]/1)");
         bool h;
         Str n;
         u32 l;
@@ -4938,6 +5152,7 @@ struct Parser {
       }
       // [dcl.type.cv]/1: `const` needs a declarator
       if (c && isPunct(";")) return fail(kCvNoDeclarator);
+      if (isPunct(";") && leadN) return fail(kLeadNoDeclarator);
       if (isPunct(";") && ast.enums[d].name.n == 0 && ast.enums[d].n == 0)
         return fail("a declaration that declares nothing");   // [dcl.pre]/6
       if (isPunct(";") && stat) return fail(kStaticNoDeclarator);
@@ -4949,6 +5164,7 @@ struct Parser {
       u32 from, n;
       if (!initDeclarators(c, types.enumT(ast.enums[d].id), false, Str(), false, 0, false, from, n)) return false;
       withSpecs(from, n, stat, cx, false);
+      withAligns(from, n, leadF, leadN);
       u32 ds = mkStmt(SKind::Decl, ln);
       ast.stmts[ds].declsFrom = from;
       ast.stmts[ds].declsN = n;
@@ -4971,7 +5187,8 @@ struct Parser {
         Str name;
         bool dc, unknown = false;
         TypeId t;
-        bool fn = declarator(c, b, name, dc, t, unknown) && !unknown && isPunct("(") &&
+        u32 alF, alN;
+        bool fn = declaratorA(c, b, name, dc, t, unknown, alF, alN) && !unknown && isPunct("(") &&
                   (couldBeParams(pos + 1));
         if (!diag.ok) diag = Diag{};
         if (fn) return fail("a function declaration within a block declared 'static' ([dcl.stc]/4)");
@@ -4979,6 +5196,7 @@ struct Parser {
       }
       if (!initDeclarators(c, b, false, Str(), false, 0, false, from, n)) return false;
       withSpecs(from, n, true, cx, false);
+      withAligns(from, n, leadF, leadN);
       r = mkStmt(SKind::Decl, ln);
       ast.stmts[r].declsFrom = from;
       ast.stmts[r].declsN = n;
@@ -4993,11 +5211,12 @@ struct Parser {
       int fn = 0;
       if (declSpecs(c, b)) {
         // [dcl.meaning.general]/3: a function declaration at block scope
-        fn = blockFunDecl(c, b, ln, r, cx);
+        fn = blockFunDecl(c, b, ln, r, cx, leadN);
         if (fn == 1) return true;
       }
       if (fn == 0 && diag.ok && initDeclarators(c, b, false, Str(), false, 0, false, from, n)) {
         withSpecs(from, n, false, cx, false);
+        withAligns(from, n, leadF, leadN);
         r = mkStmt(SKind::Decl, ln);
         ast.stmts[r].declsFrom = from;
         ast.stmts[r].declsN = n;
@@ -5005,7 +5224,7 @@ struct Parser {
       }
       // [stmt.ambig]/3: disambiguation is syntactic; a declaration whose form the reference does
       // not model yet may still be one, so it is not read as an expression instead
-      if (isNotYet(diag.msg)) return false;
+      if (isNotYet(diag.msg) || leadN) return false;
       // not a declaration: try an expression, keeping the declaration's error if that fails too
       Diag declErr = diag;
       diag.ok = true;
@@ -5023,6 +5242,7 @@ struct Parser {
       diag = declErr;
       return false;
     }
+    if (leadN) return fail(kLeadOther);
     u32 e;
     if (!expression(e) || !expect(";")) return false;
     r = mkStmt(SKind::Expr, ln);
@@ -5034,20 +5254,23 @@ struct Parser {
   // name is bound in the block scope and whose target scope is the innermost enclosing namespace
   // scope: 1 when parsed, -1 when it fails, 0 (the tokens left as they were) when the declaration
   // is not one. Mirrors the `funDecl` case of simple in Parser.lean.
-  int blockFunDecl(bool c, TypeId b, u32 ln, u32& r, bool cx) {
+  int blockFunDecl(bool c, TypeId b, u32 ln, u32& r, bool cx, u32 leadN = 0) {
     u32 save = pos;
     Diag saved = diag;
     lookup::NsId ns = nsOf(lk.innermostNs());
     Str name;
     bool dc, unknown = false;
     TypeId t;
-    bool ok = declarator(c, b, name, dc, t, unknown);
+    u32 alF, alN;
+    bool ok = declaratorA(c, b, name, dc, t, unknown, alF, alN);
     // [dcl.ambig.res]/1
     if (!ok || unknown || !isPunct("(") || !(couldBeParams(pos + 1))) {
       pos = save;
       diag = saved;
       return 0;
     }
+    // S77: alignment-specifiers appertaining to a function ([dcl.align]/1)
+    if (leadN || alN) return alignNotHere("a function") ? 1 : -1;
     u32 at = pos;
     if (!notTypedef(name)) return -1;
     pos++;
@@ -5108,6 +5331,8 @@ struct Parser {
   // expression. A condition that declares a variable, and an init-statement of an `if` or
   // `switch` (`initOk`), are not in the reference yet. Mirrors condition in Parser.lean.
   bool condition(u32& c, bool initOk) {
+    // S77: a condition-declaration's attribute-specifier-seq ([stmt.pre]/1), with the declaration not in the reference yet
+    if (isKw("alignas")) return fail("a condition that declares a variable is not in the reference yet");
     u32 start = pos;
     if (expression(c)) {
       if (initOk && isPunct(";")) return fail("an init-statement of a selection statement is not in the reference yet");
@@ -5333,6 +5558,9 @@ struct Parser {
           pos++;
           h.any = true;
         } else {
+          // S77: its attribute-specifier-seq, and one after its declarator-id, appertain to the variable of the handler
+          // ([except.pre]/1, [dcl.align]/1)
+          if (isKw("alignas")) return alignNotHere("the variable of an exception-declaration ([except.pre]/1)");
           // exception-declaration: a type-specifier-seq with a declarator or an abstract-declarator
           bool c;
           TypeId t;
@@ -5342,6 +5570,7 @@ struct Parser {
           if (isPunct("&&")) return fail("the exception-declaration of a handler denotes an rvalue reference type ([except.handle]/1)");
           Str name("", 0);
           if (pos < ts.n && ts[pos].kind == TokKind::Ident) name = ts[pos++].text;
+          if (isKw("alignas")) return alignNotHere("the variable of an exception-declaration ([except.pre]/1)");
           if (isPunct("(")) return fail("a parenthesized declarator or a function type in an exception-declaration is not in the reference yet");
           if (!arraySuffix(c, t)) return false;
           // declared in the handler's block scope, at its locus after the declarator ([basic.scope.pdecl]/1)
@@ -5395,6 +5624,8 @@ struct Parser {
         bool c;
         TypeId t;
         if (isPunct("...")) { good = fail("a variadic function is not in the reference yet"); break; }
+        // S77: an attribute-specifier-seq of a parameter-declaration appertains to the parameter ([dcl.fct]/2)
+        if (isKw("alignas")) { good = alignNotHere("a function parameter ([dcl.fct]/2)"); break; }
         // [dcl.stc]/4: no static function parameters, the specifiers after a type name too ([dcl.spec.general]/1)
         specsFirst();
         if (staticAt() != NONE) { good = fail("a function parameter declared 'static' ([dcl.stc]/4)"); break; }
@@ -5410,6 +5641,8 @@ struct Parser {
         Str name("", 0);
         // [dcl.fct]/3, [dcl.meaning.general]: redundant parentheses around the declarator-id and its ptr-operators
         if (!parenDeclarator(64, c, t, name) && pos < ts.n && ts[pos].kind == TokKind::Ident) name = ts[pos++].text;
+        // S77: after its declarator-id ([dcl.meaning.general]/1)
+        if (isKw("alignas")) { good = alignNotHere("a function parameter ([dcl.fct]/2)"); break; }
         // what else a parameter-declaration can have ([dcl.fct]/3, [dcl.fct.default]/1)
         const char* later = isPunct("(") ? "a parenthesized declarator or a function type in a parameter is not in the reference yet"
                             // [dcl.fct]/5: through a typedef-name as when spelled
@@ -5711,6 +5944,14 @@ struct Parser {
         pos = at;
         return fail("'extern' is not in the reference yet");
       }
+      // S77: an attribute-specifier-seq of alignment-specifiers at the start of the declaration: of a simple-declaration, it
+      // appertains to each entity its init-declarators declare ([dcl.pre]/1, /4); before an attribute-declaration's `;`, a
+      // namespace-definition, a using-directive or a linkage-specification it appertains to no variable or class
+      u32 leadF, leadN;
+      if (!alignsAt(leadF, leadN)) return false;
+      if (leadN && (isPunct(";") || isPunct("}") || isKw("namespace") || isKw("extern") || (isKw("inline") && isKw("namespace", pos + 1)) ||
+                    (isKw("using") && isKw("namespace", pos + 1))))
+        return fail(kLeadOther);
       // [dcl.stc]/4: `static` among the leading decl-specifiers of a declaration of a variable, a
       // function or an anonymous union; before anything that starts no type or qualified name (the
       // declarator-id of a constructor or destructor defined outside its class) it stays and stops
@@ -5726,6 +5967,7 @@ struct Parser {
       if (!takeStaticDecl(true, stat)) return false;
       // a static_assert-declaration ([dcl.pre]/1)
       if (isKw("static_assert")) {
+        if (leadN) return fail(kLeadOther);
         u32 sln = line();
         pos++;
         StaticAssertD a;
@@ -5739,6 +5981,7 @@ struct Parser {
       if (laterDeclaration()) return false;
       bool isEnum = isKw("using") && isKw("enum", pos + 1);
       if (isEnum || isUsingDeclaration()) {
+        if (leadN) return fail(kLeadOther);
         // a using-declaration ([namespace.udecl]), each using-declarator a declaration; a
         // using-enum-declaration ([enum.udecl], [dcl.pre]/1), each of its using-declarators one
         pos += isEnum ? 2 : 1;
@@ -5758,6 +6001,7 @@ struct Parser {
       typedefFirst();
       leading(tdef, lc);
       if (!tdef && (isKw("typedef") || isKw("using"))) {
+        if (leadN) return alignNotHere("a typedef-name ([dcl.typedef]/1, /2)");
         // a type alias ([dcl.typedef])
         if (!aliasDecl()) return false;
         continue;
@@ -5766,9 +6010,19 @@ struct Parser {
         if (isClassFwd()) {
           if (stat) return fail(kStaticNoDeclarator);
           if (cx || inl) return fail(cx ? kConstexprNotVariable : kInlineNotVariable);
+          if (leadN) return fail(kLeadNoDeclarator);
           Str name;
           ClassId id;
-          if (!classFwd(name, id)) return false;
+          u32 alF, alN;
+          if (!classFwd(name, id, alF, alN)) return false;
+          // S77: one with alignment-specifiers is in the tree, for [dcl.align]/6 (TopDecl.classFwd)
+          if (alN) {
+            TopDecl td{false, ln, 0, 0, 0};
+            td.fwdClass = id;
+            td.alignsFrom = alF;
+            td.alignsN = alN;
+            ast.top.push(td);
+          }
           continue;
         }
         u32 d, pend;
@@ -5779,6 +6033,7 @@ struct Parser {
         if (!trailingConst(lc, c)) return false;
         if (!definedSpecChecks(cx, inl, ast.classes[d].isUnion && ast.classes[d].name.n == 0, tdef)) return false;
         if (tdef || isKw("typedef")) {
+          if (leadN) return alignNotHere("a typedef-name ([dcl.typedef]/1)");
           bool h;
           Str n;
           u32 l;
@@ -5792,6 +6047,7 @@ struct Parser {
         }
         // [dcl.type.cv]/1: `const` needs a declarator
         if (c && isPunct(";")) return fail(kCvNoDeclarator);
+        if (isPunct(";") && leadN) return fail(kLeadNoDeclarator);
         // [dcl.pre]/6: a declaration without declarators introduces a name; [class.union.anon]/2:
         // an anonymous union in a namespace with external linkage is static
         if (isPunct(";") && ast.classes[d].name.n == 0) {
@@ -5818,6 +6074,7 @@ struct Parser {
         u32 from, n;
         if (!initDeclarators(c, types.classT(ast.classes[d].id), false, Str(), false, 0, false, from, n)) return false;
         withSpecs(from, n, stat, cx, inl);
+        withAligns(from, n, leadF, leadN);
         ast.top.push(TopDecl{false, ln, 0, from, n});
         continue;
       }
@@ -5830,6 +6087,7 @@ struct Parser {
         if (!trailingConst(lc, c)) return false;
         if (!definedSpecChecks(cx, inl, false, tdef)) return false;
         if (tdef || isKw("typedef")) {
+          if (leadN) return alignNotHere("a typedef-name ([dcl.typedef]/1)");
           bool h;
           Str n;
           u32 l;
@@ -5841,6 +6099,7 @@ struct Parser {
         }
         // [dcl.type.cv]/1: `const` needs a declarator
         if (c && isPunct(";")) return fail(kCvNoDeclarator);
+        if (isPunct(";") && leadN) return fail(kLeadNoDeclarator);
         if (isPunct(";") && ast.enums[d].name.n == 0 && ast.enums[d].n == 0)
           return fail("a declaration that declares nothing");   // [dcl.pre]/6
         if (isPunct(";") && stat) return fail(kStaticNoDeclarator);
@@ -5851,6 +6110,7 @@ struct Parser {
         u32 from, n;
         if (!initDeclarators(c, types.enumT(ast.enums[d].id), false, Str(), false, 0, false, from, n)) return false;
         withSpecs(from, n, stat, cx, inl);
+        withAligns(from, n, leadF, leadN);
         ast.top.push(TopDecl{false, ln, 0, from, n});
         continue;
       }
@@ -5868,6 +6128,7 @@ struct Parser {
             lk.classify(Lookup::Own, ts[rest + 1].text, id).injected) {
           if (notEnclosing(id)) return fail(kEnclosingMsg);
           if (stat) return fail(kStaticMemberOutside);
+          if (leadN) return alignNotHere("a function");
           // a destructor defined outside its class ([class.mfct]/2)
           FunDef f{};
           f.line = ln;
@@ -5892,6 +6153,7 @@ struct Parser {
         if (id.v != NONE && isIdent(rest) && isPunct("(", rest + 1) && lk.classify(Lookup::Own, ts[rest].text, id).injected) {
           if (notEnclosing(id)) return fail(kEnclosingMsg);
           if (stat) return fail(kStaticMemberOutside);
+          if (leadN) return alignNotHere("a function");
           // a constructor defined outside its class ([class.mfct]/2), without a return type
           FunDef f{};
           f.line = ln;
@@ -5969,6 +6231,7 @@ struct Parser {
                    (int)m.n, m.p);
           return fail(msg);
         }
+        if (leadN) return alignNotHere("a function");
         pos++;
         // [basic.scope.namespace]/1: after the declarator-id, in the scope of the target namespace
         // and of those enclosing it
@@ -6020,25 +6283,31 @@ struct Parser {
           // scope; its initializer is in the scope of the class ([class.static.data]/3)
           Str mname = ts[pos].text;
           pos++;
+          // S77: the alignment-specifiers after its declarator-id ([dcl.meaning.general]/1)
+          u32 alF, alN;
+          if (!alignsAt(alF, alN)) return false;
           TypeId before = qt;
           if (!arraySuffix(qc, qt)) return false;
+          if (isKw("alignas")) return alignNotHere("the array type of an array declarator ([dcl.array]/3)");
           bool mc = qt != before ? false : qc;
           lookup::Mark mark = lk.mark();
           lk.inClass(member);
           u32 from, n;
-          if (!initDeclarators(qc, qt, true, mname, mc, qt, false, from, n)) return false;
+          if (!initDeclarators(qc, qt, true, mname, mc, qt, false, from, n, alF, alN)) return false;
           lk.after(mark);
           if (n != 1) return fail("a definition of a static data member with other declarators is not in the reference yet");
           ast.decls[from].member = member;
           // it declares the member again, which it does not conflict with ([class.static.data]/3)
           ast.decls[from].prior = NONE;
           withSpecs(from, n, false, cx, inl);
+          withAligns(from, n, leadF, leadN);
           ast.top.push(TopDecl{false, ln, 0, from, n});
           continue;
         }
         if (!opAssign && isKw("operator"))
           return fail("an operator function other than the assignment operator, or a conversion function, is not in the reference yet");
         if (!opAssign && !isIdent(pos)) return fail("expected the name of a member");
+        if (leadN) return alignNotHere("a function");
         // the definition of a member function ([class.mfct]/2); after the declarator-id the
         // names of the class scope are found ([basic.scope.class]/1)
         FunDef f{};
@@ -6066,12 +6335,14 @@ struct Parser {
         continue;
       }
       pos = afterSpecs;
-      if (!declarator(c, b, name, dc, t, unknown)) return false;
+      u32 alF, alN;
+      if (!declaratorA(c, b, name, dc, t, unknown, alF, alN)) return false;
       // [dcl.ambig.res]/1: a parenthesized list that cannot be a parameter-declaration-clause is
       // an initializer
       bool function = isPunct("(") && (couldBeParams(pos + 1));
       if (isPunct("(") && unknown) return fail("a function cannot return an array");  // [dcl.fct]
       if (function) {
+        if (leadN || alN) return alignNotHere("a function");
         // [basic.start.main]/3: a program that declares main constexpr is ill-formed
         if (cx && name == Str("main") && nsOf(lk.innermostNs()).v == NONE) return fail("'main' is declared constexpr ([basic.start.main]/3)");
         pos++;
@@ -6106,8 +6377,9 @@ struct Parser {
         ast.top.push(TopDecl{true, ln, ast.funs.n - 1, 0, 0});
       } else {
         u32 from, n;
-        if (!initDeclarators(c, b, true, name, dc, t, unknown, from, n)) return false;
+        if (!initDeclarators(c, b, true, name, dc, t, unknown, from, n, alF, alN)) return false;
         withSpecs(from, n, stat, cx, inl);
+        withAligns(from, n, leadF, leadN);
         ast.top.push(TopDecl{false, ln, 0, from, n});
       }
     }

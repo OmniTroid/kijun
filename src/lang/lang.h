@@ -204,6 +204,8 @@ struct MemberDecl {
   u32 anonFrom = 0, anonN = 0;
   // The point at which its default member initializer was parsed (MODEL.md 2.4).
   u32 initPoint = 0;
+  // S77: the alignment-specifiers appertaining to it ([dcl.align]/1; MemberDecl.aligns in Ast.lean), in `aligns`.
+  u32 alignsFrom = 0, alignsN = 0;
 };
 // A non-static member function declared in its class ([class.mfct]): its declarator, the
 // cv-qualifier-seq (`c`, [class.mfct.non.static]/2), and the body when the declaration is a
@@ -286,6 +288,8 @@ struct ClassDef {
   // in `asserts`: its static_assert-declarations ([class.mem.general]/1), in order, each with its place
   // (ClassDef.asserts in Ast.lean)
   u32 assertsFrom = 0, assertsN = 0;
+  // S77: the alignment-specifiers of its class-head ([class.pre]/2; ClassDef.aligns), in `aligns`.
+  u32 alignsFrom = 0, alignsN = 0;
 };
 // A static_assert-declaration ([dcl.pre]/1, /12, /13; StaticAssert in Ast.lean): its line, its constant-expression,
 // the text of its static_assert-message (an unevaluated-string) if it has one, in `text`, and in a class its place
@@ -371,6 +375,14 @@ struct VarDecl {
   // parser makes a non-reference object const as if `const` were spelled, constexprObj); declared
   // `inline` ([dcl.inline]/2), an inline variable at namespace scope. VarDecl.constexpr and .inline in Ast.lean.
   bool isConstexpr = false, isInline = false;
+  // S77: the alignment-specifiers appertaining to it ([dcl.align]/1; VarDecl.aligns), in `aligns`.
+  u32 alignsFrom = 0, alignsN = 0;
+};
+// S77: an alignment-specifier ([dcl.attr.grammar]/1, [dcl.align]; AlignSpec in Ast.lean): its line and expression, an id in
+// `exprs` (`alignas ( nofun-type-id )` as `alignof ( nofun-type-id )`, [dcl.align]/3).
+struct AlignSpecD {
+  u32 line;
+  u32 e;
 };
 // mem-initializer, [class.base.init]/1: the mem-initializer-id, and its expression-list
 // (`paren`) or braced-init-list, as a list in `init` (an id in `inits`).
@@ -532,6 +544,10 @@ struct TopDecl {
   u32 classDef = NONE;   // a class-specifier instead: its index in `classes`
   u32 usingD = NONE;     // a using-declarator at namespace scope instead: its index in `usings`
   u32 staticAssert = NONE;   // a static_assert-declaration instead: its index in `asserts`
+  // S77: `class-key attribute-specifier-seq identifier ;` with alignment-specifiers instead (TopDecl.classFwd): the class, and
+  // the alignment-specifiers in `aligns`
+  lookup::ClassId fwdClass{};
+  u32 alignsFrom = 0, alignsN = 0;
 };
 
 struct Ast {
@@ -562,6 +578,7 @@ struct Ast {
   Vec<Ref> refs;
   Vec<u32> ids;          // event IDs: of `refs`, and the lists of declarations
   Vec<StaticAssertD> asserts;
+  Vec<AlignSpecD> aligns;   // S77: alignment-specifiers
   Vec<char> text;        // the texts of static_assert-messages
 };
 
@@ -1362,6 +1379,10 @@ struct Program {
   // included, the temporaries a reference to const binds, and the type_info objects; the machine makes each a
   // const object at the end of its initialization ([dcl.type.cv]/4).
   Vec<Obj> constObjs;
+  // S77: the variables whose alignment-specifiers give them an alignment ([dcl.align]/4; Program.objAligns), with it: the
+  // machine aligns their storage to the larger of it and their type's (Alloc::declAlign, storageBaseAlign).
+  Vec<Obj> alignObjs;
+  Vec<u64> alignVals;
   // The objects with static storage duration that have constant destruction and whose destruction invokes a
   // user-provided constexpr destructor (Program.constDestruction, S55): destroyed at termination after every other
   // object with static storage duration ([basic.start.term]/3).

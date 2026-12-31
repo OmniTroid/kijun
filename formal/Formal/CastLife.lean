@@ -76,12 +76,14 @@ def S74.storageBaseAlign (t : Target) (L : Layouts) (al : Alloc) : Nat :=
   if al.call.isSome || (al.dynamic && !al.arrayNew) then al.storageAlign
   else (L.sizeAlign t al.ty).2
 
-theorem storageBaseAlign_old (t : Target) (L : Layouts) (al : Alloc) (h : (al.dynamic && al.arrayNew) = false) :
+/-- (S77: for an allocation without an alignment its variable's alignment-specifiers give, `Alloc.declAlign`.) -/
+theorem storageBaseAlign_old (t : Target) (L : Layouts) (al : Alloc) (h : (al.dynamic && al.arrayNew) = false)
+    (hd : al.declAlign = 0) :
     storageBaseAlign t L al = S74.storageBaseAlign t L al := by
   unfold storageBaseAlign S74.storageBaseAlign
   by_cases hc : (al.call.isSome || (al.dynamic && !al.arrayNew)) = true
   · simp only [hc, ite_true]
-  · simp only [hc, ite_false, h, Bool.false_eq_true]
+  · simp only [hc, ite_false, h, Bool.false_eq_true, hd, Nat.max_zero]
 
 theorem storageBaseAlign_noCookie (t : Target) (L : Layouts) (al : Alloc) (hc : al.call = none) (hd : al.dynamic = true)
     (ha : al.arrayNew = true) (hk : al.cookie = 0) : storageBaseAlign t L al = al.storageAlign := by

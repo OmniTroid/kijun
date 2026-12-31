@@ -298,6 +298,13 @@ structure Param where
   /-- Its default argument, the initializer-clause after `=` ([dcl.fct.default]/1). -/
   dflt : Option Expr := none
 
+/-- S77: an alignment-specifier ([dcl.attr.grammar]/1, [dcl.align]) of a declaration, with its line: `alignas (
+constant-expression )` holds the expression, `alignas ( nofun-type-id )` the expression `alignof ( nofun-type-id )`, whose
+effect it has ([dcl.align]/3). The parser does not evaluate it; semantic analysis does, where the declaration is. -/
+structure AlignSpec where
+  line : Nat
+  e : Expr
+
 /-- A non-static data member declaration ([class.mem.general]), with its default member
 initializer if it has one: `= clause`, or a braced list with `direct` ([class.mem.general]/12). -/
 structure MemberDecl where
@@ -335,6 +342,9 @@ structure MemberDecl where
   /-- The point at which its default member initializer was parsed, once the outermost class
   enclosing it was complete (the length of the log there, MODEL.md 2.4). -/
   initPoint : Nat := 0
+  /-- S77: the alignment-specifiers appertaining to it ([dcl.align]/1): those at the start of its member-declaration
+  ([class.mem.general]/23) and after its declarator-id ([dcl.meaning.general]/1), in order. -/
+  aligns : List AlignSpec := []
 
 /-- enum-specifier, [dcl.enum]. -/
 structure EnumDef where
@@ -410,6 +420,9 @@ structure VarDecl where
   constexpr : Bool := false
   /-- Declared `inline` ([dcl.inline]/2): an inline variable, at namespace scope. -/
   inline : Bool := false
+  /-- S77: the alignment-specifiers appertaining to it ([dcl.align]/1): those at the start of its simple-declaration
+  ([dcl.pre]/5) and after its declarator-id ([dcl.meaning.general]/1), in order. -/
+  aligns : List AlignSpec := []
 
 /-- A using-declarator at namespace or block scope ([namespace.udecl]): its terminal name, the events of
 the declarations it names (/1), which the parser bound the name to at its locus ([basic.scope.pdecl]/4),
@@ -496,8 +509,9 @@ inductive Stmt where
   | defaultS : Nat → Stmt → Stmt
   | enumS : Nat → EnumDef → Stmt
   | classS : Nat → ClassDef → Stmt
-  /-- `class-key identifier ;`, declaring the class with this id ([dcl.type.elab]/2). -/
-  | classFwd : Nat → String → Lookup.ClassId → Stmt
+  /-- `class-key identifier ;`, declaring the class with this id ([dcl.type.elab]/2), and the alignment-specifiers of its
+  attribute-specifier-seq, which appertain to the class (/3; S77). -/
+  | classFwd : Nat → String → Lookup.ClassId → List AlignSpec → Stmt
   /-- Several statements in the enclosing scope: a declaration that defines an
   enumeration and declares variables of it. -/
   | seq : List Stmt → Stmt
@@ -578,6 +592,9 @@ the implicitly declared ones included, are the library's (`Env.implFun`). -/
   member-specification (as `MethodDef.place`): it is checked there, the class incomplete and only the members
   declared before it found (it is not a complete-class context, [class.mem.general]/8). -/
   asserts : List ((Nat × Nat) × StaticAssert) := []
+  /-- S77: the alignment-specifiers of its class-head, after the class-key, which appertain to the class ([class.pre]/2,
+  [dcl.align]/1). -/
+  aligns : List AlignSpec := []
 
 /-- A nested type defined in a member-specification ([class.mem.general]/4): a class, or an
 enumeration with the access of its member-declaration. -/
@@ -698,5 +715,8 @@ inductive TopDecl where
   | usingD : Nat → UsingDecl → TopDecl
   /-- A static_assert-declaration at namespace scope ([dcl.pre]/1). -/
   | staticAssert : StaticAssert → TopDecl
+  /-- S77: `class-key attribute-specifier-seq identifier ;` at namespace scope with alignment-specifiers ([dcl.type.elab]/3:
+  they appertain to the class, `ClassId`), for [dcl.align]/6; without any, the declaration is in the log only. -/
+  | classFwd : Nat → Lookup.ClassId → List AlignSpec → TopDecl
 
 end Cxx
