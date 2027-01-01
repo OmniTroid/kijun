@@ -2922,11 +2922,27 @@ struct Machine {
   }
   // The first of startObjs (from the second, `skipSelf`) of type `want`, or (`byValue`) of a scalar type type-accessible through
   // `want` by its value (typeAccess's Value), or (`similar`) of a type similar to `want`.
-  bool findStart(TypeId root, Loc& l, TypeId want, bool byValue, bool skipSelf = false, bool similar = false) {
+  // activeAlong in Machine.lean (S84): the object at `l` lies within the active member of every union on its path (the union's
+  // record, its first cell, holds the member's index and is not indeterminate, [class.union.general]/2): a member of a union that is
+  // not its active member, or of a union implicit object creation created, is no object a pointer converted from void* points to
+  // ([expr.static.cast]/12, [intro.object]/1).
+  bool activeAlong(const Loc& l) const {
+    const Alloc& a = allocs[l.alloc];
+    for (u32 i = 0; i < l.pathN; i++) {
+      if (!unionAt(l, i)) continue;
+      const Cell& c = cells[a.cellFrom + cellIndex(a.ty, l.path, i)];
+      if (c.indet || !c.init || c.v.i != static_cast<decltype(c.v.i)>(l.path[i])) return false;
+    }
+    return true;
+  }
+  bool findStart(TypeId root, Loc& l, TypeId want, bool byValue, bool skipSelf = false, bool similar = false,
+                 bool activeOnly = false) {
     Vec<Loc> ss;
     startObjs(root, l.alloc, ss);
     bool found = false;
     for (u32 i = skipSelf ? 1 : 0; i < ss.n && !found; i++) {
+      // S84: only objects within the active members of the unions on their paths (activeAlong)
+      if (activeOnly && !activeAlong(ss[i])) continue;
       TypeId at = typeAt(root, ss[i].path, ss[i].pathN);
       bool ok = similar ? overload::similar(types, unqual(at), unqual(want))
                 : byValue ? types[at].kind != TyKind::Class && types[at].kind != TyKind::Array && typeAccess(want, at) == TypeAccess::Value
@@ -3799,14 +3815,15 @@ struct Machine {
     }
     // S73: the objects at the start a pointer to it can point to (startObjs, which begins with the former list: the object, an
     // array's first element and the objects pointer-interconvertible with that)
+    // S84: only objects within the active members of the unions on their paths (activeAlong)
     Loc g = l;
-    if (findStart(root, g, T, false)) {
+    if (findStart(root, g, T, false, false, false, true)) {
       l = g;
       return true;
     }
     // S70: else a scalar object there type-accessible through the glvalue by its value ([basic.lval]/11, typeAccess)
     g = l;
-    if (findStart(root, g, T, true)) {
+    if (findStart(root, g, T, true, false, false, true)) {
       l = g;
       return true;
     }
@@ -5480,7 +5497,8 @@ struct Machine {
       if (unqual(root) == want) return true;
       // S73: the objects at the start a pointer to it can point to (startObjs, which begins with the former list)
       Loc f{p.alloc, {}, 0};
-      if (findStart(root, f, want, false)) {
+      // S84: only objects within the active members of the unions on their paths (activeAlong)
+      if (findStart(root, f, want, false, false, false, true)) {
         if (f.pathN != 0) markArith(p.alloc);   // S71
         out = addrOf(f);
       }

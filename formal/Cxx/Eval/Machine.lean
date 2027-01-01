@@ -847,6 +847,19 @@ def startObjs (L : Layouts) (root : Ty) : List (List Nat) :=
         | _ => []
   go 8 []
 
+/-- S84: whether the object at `q` of allocation `al` lies within the active member of every union on its path (`unionSteps`: the
+union's record, its first cell, holds the member's index and is not indeterminate, [class.union.general]/2). A member of a union that
+is not its active member, or of a union implicit object creation created, which begins no member's lifetime (MODEL.md 9.4's S69
+[I]), is no object a pointer converted from `void*` points to ([expr.static.cast]/12: "an object b ... that is
+pointer-interconvertible with a"; [intro.object]/1: such a member is created when it becomes active), so the finds of the objects at
+the start of an allocation function call's storage (`resolveAt0`, `fromVoid`) pass over it, and the pointer keeps pointing to the
+object it pointed to (before S84 such a member was found, and a read through `char` or `unsigned char` of the enclosing object called
+undefined by `implicitActive`). -/
+def activeAlong (L : Layouts) (al : Alloc) (q : List Nat) : Bool :=
+  (L.unionSteps al.ty [] q).all fun (u, j) =>
+    let ci := L.cellIndex al.ty u
+    !al.indet.contains ci && (match al.cells[ci]? with | some (some (.int v)) => v == Int.ofNat j | _ => false)
+
 /-- S70: the types [basic.lval]/11 lets a glvalue of access an object of any type through: `char` and `unsigned char` (its
 third bullet; `std::byte` is outside the subset). Not `signed char` ([basic.fundamental]/1 makes it a signed integer type, which
 the bullet does not name; before S70 `isCharTy` included it). -/
@@ -2097,7 +2110,8 @@ def resolveAt0 (l : Loc) (ty : Ty) : M Loc := do
   let first : List Nat := match L.typeAt al.ty [] with
     | .array .. => [0]
     | _ => []
-  let starts : List (List Nat) := startObjs L al.ty
+  -- S84: only objects within the active members of the unions on their paths (`activeAlong`)
+  let starts : List (List Nat) := (startObjs L al.ty).filter (activeAlong L al)
   -- S70: else a scalar object there that is type-accessible through the glvalue by its value ([basic.lval]/11: the signed or
   -- unsigned type corresponding to it, char or unsigned char on a narrow character type; `typeAccess`)
   match starts.find? (fun q => unqual (L.typeAt al.ty q) == T) <|>
@@ -3237,7 +3251,8 @@ def fromVoid (t : Target) (to : Ty) (p : Ptr) : M Ptr := do
           | .array .. => [0]
           | _ => []
         -- S73: the objects at the start a pointer to it can point to (`startObjs`, which begins with the former list)
-        let starts : List (List Nat) := startObjs L a.ty
+        -- S84: only objects within the active members of the unions on their paths (`activeAlong`)
+        let starts : List (List Nat) := (startObjs L a.ty).filter (activeAlong L a)
         match starts.find? (fun q => unqual (L.typeAt a.ty q) == unqual to) with
           | some q =>
             -- S71: a pointer into an implicitly created array other than its start (`markArith`)
