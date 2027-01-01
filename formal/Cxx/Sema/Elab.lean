@@ -289,6 +289,14 @@ inductive TExpr where
   `zeroOutside`, `Env.zeroSplit`), so its bytes keep the values the storage had ([basic.indet]/1). Before S65 the whole object
   was zeroed, so `S a[2] = {S()}; a[1].x` read 0, where it is erroneous. -/
   | uninit : Ty → TExpr
+  /-- S83: in a list of initializations of an object: the padding bits of the subobject at this path. With `true`, they are
+  initialized to zero bits, the padding bits of a zero-initialization the draft performs ([dcl.init.general]/5: a
+  value-initialization's, /8), as distinct from the zero steps that stand for the initialization of other subobjects (the
+  machine's zero-initialization before an aggregate initialization, S65's split steps, a folded form's union steps), which
+  leave them. With `false`, the first step of a folded form (`Env.foldObject`): the padding bits are what the initialization
+  it stands for left, which the fold does not record: zero where they were zero before, else not known (MODEL.md 9.1's S83
+  [D]). A mark beside the steps: removing it gives the tree without it (`Formal/PadZero.lean`). -/
+  | padding : Bool → TExpr
   /-- A prvalue of class `cls` initialized by the constructor with this ID with the
   arguments: the constructor runs on the result object ([class.ctor.general]/5). The `Seq` orders
   the initializations of its parameters: open for a parenthesized expression-list ([expr.call]/8,
@@ -3178,6 +3186,10 @@ where
               | .inThis p x => .inThis (mp ++ p) x
               | .fullStart => .fullStart
               | .fullEnd => .fullEnd
+              -- S83: the marks beside the steps, no expressions: S65's (before S83 wrapped, so the reference's machine
+              -- stopped on it, "a step of construction outside an initialization") and S83's
+              | .uninit t => .uninit t
+              | .padding z => .padding z
               | x => .inThis path x)
           -- [intro.execution]/5: used by a constructor, a full-expression of its own; by aggregate
           -- initialization (`copyList`), part of the enclosing one
@@ -5345,7 +5357,7 @@ def tempValsL (t : Target) (L : Layouts) (consts : Consts) (ty : Ty) : List (Lis
       | .setDynamic .. => some (unionMarks L ty p)
       | .zero _ | .inThis _ (.zero _) => some (unionMarks L ty p ++ zeroMark L ty p)
       | .endActive => some (unionMarks L ty p ++ [(p, CVal.unionRec none)])
-      | .uninit _ => some []
+      | .uninit _ | .padding _ => some []
       | .build _ inits => (tempValsL t L consts (L.typeAt ty p) inits).map fun vs =>
         unionMarks L ty p ++ (if buildZeroes inits then zeroMark L ty p else []) ++ vs.map fun (q, v) => (p ++ q, v)
       | .inThis _ (.build _ inits) => (tempValsL t L consts (L.typeAt ty p) inits).map fun vs =>
@@ -5477,7 +5489,7 @@ def constInit (t : Target) (L : Layouts) (consts : Consts) : Nat → TExpr → B
     -- the marks of full-expressions of its own ([intro.execution]/5)
     | .fullStart | .fullEnd => true
     -- S57: the step of a folded initialization that leaves a union without an active member (`Env.foldLits`)
-    | .endActive | .uninit _ => true
+    | .endActive | .uninit _ | .padding _ => true
     | .addr x | .decay _ x => match constPtr t L consts e with
       | some p => staticPtr p
       | none => constAddr fuel x && (rootOf fuel x).all fun r => (consts.rootTy r).isNone
@@ -8844,7 +8856,7 @@ def constVals (t : Target) (L : Layouts) (consts : Consts) (ty : Ty) : Nat → I
       | .setDynamic .. => some []
       | .zero _ => some (zeroMark L ty p)
       | .endActive => some [(p, CVal.unionRec none)]
-      | .uninit _ => some []
+      | .uninit _ | .padding _ => some []
       | .build _ inits =>
         (constVals t L consts (L.typeAt ty p) fuel inits).map fun vs =>
           (if buildZeroes inits then zeroMark L ty p else []) ++ vs.map fun (q, v) => (p ++ q, v)
@@ -9203,7 +9215,8 @@ def Env.foldLits (env : Env) (c : ClassId) (vals : List (List Nat × CVal)) : Ex
 
 def Env.foldObject (env : Env) (c : ClassId) (vals : List (List Nat × CVal)) : Except NotConstant TExpr := do
   let lits ← env.foldLits c vals
-  pure (.build (.classT c) (lits ++ env.foldRecords c vals))
+  -- S83: its padding bits, which the fold does not record, first (`TExpr.padding false`, `Eval.foldMarked`)
+  pure (.build (.classT c) (([], .padding false) :: lits ++ env.foldRecords c vals))
 
 /-- S52 (`Env.foldStep` before S54): an expression of the initialization of an object of type `ty` at path `p` whose
 constant evaluation invokes a defined constexpr function, replaced by the literal of the value the machine's constant mode
@@ -11149,6 +11162,35 @@ def caseValue (env : Env) (p : Basic) (e : Expr) : Except Err Int := do
     if p.represents env.target v then pure v
     else err env "the case value does not fit the type of the switch condition"
 
+/-- [dcl.init.general]/8: the value-initialization of the subobject at `path` of type `ty`, not a base class subobject, that a
+mem-initializer with an empty expression-list performs ([class.base.init]/7): for a class, zero-initialization first unless the
+constructor selected to default-initialize it is user-provided (`dmiInits` then gives that constructor's call, the
+initialization as a whole), then its default-initialization; for an array, each element value-initialized ("the semantic
+constraints of value-initializing a hypothetical element shall be met"), each followed by the step that records it known to be
+initialized ([except.ctor]/3); otherwise zero-initialization. An array none of whose elements needs more than its zeros is zeroed
+in one step, as before S83, which zeroed every array so and initialized no element of class type by its constructor or default
+member initializers (a bug since the first commit). -/
+def Env.valueInitSub (env : Env) : Nat → Ty → List Nat → Except Err Inits
+  | 0, _, _ => err env "initializer nested too deeply"
+  | fuel + 1, ty, path =>
+    match ty with
+    | .classT id =>
+      match env.cls? id with
+      | none => err env "the class is incomplete here"
+      | some ci =>
+        if ci.defaultDeleted then err env "the default constructor of the class is deleted"
+        else do
+          let inits ← dmiInits env 1000 ty path false false
+          match wholeInit path inits with
+          | some _ => pure inits
+          | none => pure (env.zeroOutside 1000 ty path (uninitPaths 1000 inits) ++ inits)
+    | .array _ et n => do
+      let each ← (List.range n).mapM fun i => do
+        pure ((← env.valueInitSub fuel et (path ++ [i])) ++ env.doneAt (path ++ [i]) et)
+      if each.all (fun is => match is with | [(_, .zero _)] => true | _ => false) then pure [(path, .zero ty)]
+      else pure each.flatten
+    | _ => pure [(path, .zero ty)]
+
 /-- The subobject at `path` of the object, of type `ty`, direct-initialized by a mem-initializer
 ([class.base.init]/7) with an expression-list (`paren`) or a braced-init-list: a member `[k]`, or the
 member `j` of the anonymous union member `k`, `[k, j]`, whose lifetime that initialization begins
@@ -11191,7 +11233,8 @@ def memberInit (env : Env) (path : List Nat) (ty : Ty) (args : List Init) (paren
       let is ← own (← initBraced 1000000 env ty path args true)
       -- S65: but of the subobjects a user-provided constructor initializes (`Env.zeroOutside`)
       pure (env.zeroOutside 1000 ty path (uninitPaths 1000 is) ++ is)
-    else if args.isEmpty then pure [(path, .zero ty)]
+    -- [dcl.init.general]/8: each element value-initialized (S83; before, zeroed only)
+    else if args.isEmpty then env.valueInitSub 1000 ty path
     else err env "a parenthesized aggregate initialization is not in the reference yet"
   | _ =>
     if !paren then do
@@ -12367,7 +12410,7 @@ def _root_.Cxx.TExpr.numberExt (own : Bool) : Nat → Nat → TExpr → Nat × T
     match e with
     | .intLit .. | .floatLit .. | .strLit .. | .nullPtr | .memPtr _ | .var .. | .old | .rhs | .thisPtr | .zero _
     | .setDynamic .. | .setState .. | .done .. | .inherited .. | .typeInfo _ | .rethrow | .caught | .caughtValue _
-    | .fullStart | .fullEnd | .endActive | .uninit _ => (n, e)
+    | .fullStart | .fullEnd | .endActive | .uninit _ | .padding _ => (n, e)
     | .extend tmp g t a =>
       if own then let (n', a) := go (n + 1) a; (n', .extend ⟨n⟩ g t a)
       else one (.extend tmp g t) a

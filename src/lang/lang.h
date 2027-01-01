@@ -840,6 +840,10 @@ enum class TK : u8 {
   // zero-initialization before the list (a zero flag, a Zero step, a Build) leaves it out (Sema::zeroOutside). No step of
   // its own.
   Uninit,
+  // S83 (TExpr.padding): in a list of initializations of an object, the padding bits of the subobject at the path: `flag`
+  // set, initialized to zero bits ([dcl.init.general]/5, a zero-initialization the draft performs, a value-initialization's);
+  // unset, the first step of a folded form (Sema::foldObject), zero where they were zero, else not known. No step of its own.
+  Padding,
   // S61 (TExpr.dtorCall): an explicit destructor call, of the destructor `fn` of class `cls`, for the glvalue `a`; a virtual
   // call ([expr.call]/2) has `vcall` 2 and the class of the object expression in `vcls`. A prvalue of type void.
   DtorCall,

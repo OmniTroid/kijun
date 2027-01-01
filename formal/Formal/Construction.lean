@@ -363,7 +363,7 @@ theorem unmarkFull_unmarked (l : List (List Nat × TExpr)) (h : ∀ x ∈ l, Unm
 /-- The marks are only around default member initializers: a member initialized from its default member
 initializer is marked as a full-expression of its own exactly when a constructor initializes it, not
 aggregate initialization (`copyList`, [dcl.init.aggr]/6), and without the marks it is the initializer's list
-rebased as before S32. -/
+rebased as before S32 (S83: the marks of S65 and S83 beside the steps, `TExpr.uninit` and `TExpr.padding`, kept as they are). -/
 theorem memberDefault_dmi (env : Env) (fuel : Nat) (ci : ClassInfo) (path : List Nat) (k : Nat) (copyList : Bool)
     (m : MemberInfo) (inits : List (List Nat × TExpr)) (hm : ci.members[k]? = some m) (hv : m.virt = false)
     (ht : m.dmiTemp = false) (hi : m.hasInit = true) (hd : m.dmi = some inits) :
@@ -372,6 +372,8 @@ theorem memberDefault_dmi (env : Env) (fuel : Nat) (ci : ClassInfo) (path : List
         | .inThis p x => .inThis (path ++ [k] ++ p) x
         | .fullStart => .fullStart
         | .fullEnd => .fullEnd
+        | .uninit t => .uninit t
+        | .padding z => .padding z
         | x => .inThis path x)
       .ok (if copyList then one else fullExpr path one) := by
   rw [dmiInits.memberDefault]

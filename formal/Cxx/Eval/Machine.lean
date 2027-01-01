@@ -1328,7 +1328,7 @@ def unionKid (c : ClassLayout) (k : Nat) (mt : Ty) (path : List Nat) (off : Nat)
 S65's mark of one a user-provided constructor initializes; not the steps of construction, full-expression marks and records. -/
 def itemPaths (inits : List (List Nat × TExpr)) : List (List Nat) :=
   (inits.filter fun (_, e) => match e with
-    | .fullStart | .fullEnd | .done .. | .setState .. | .setDynamic .. | .endActive => false
+    | .fullStart | .fullEnd | .done .. | .setState .. | .setDynamic .. | .endActive | .padding _ => false
     | _ => true).map (·.1)
 
 /-- S81: the padding state after the machine's zero-initialization of the object at `base` (of type `root`'s subobject there) of
@@ -1366,6 +1366,17 @@ semantic analysis writes for a value-initialization that zero-initializes ([dcl.
 distinct from the machine's zero-initialization before an aggregate initialization (`trickPad`). -/
 def zeroInitMarked (ty : Ty) : List (List Nat × TExpr) → Bool
   | ([], .zero t) :: _ => t == ty
+  | _ => false
+
+/-- S83: whether the list of a `build` is a folded form's (`Env.foldObject`), whose first step is its padding bits' mark
+(`TExpr.padding false`): the initialization the fold stands for may have zero-initialized them or left them (a value-initialization
+in a constructor's body or its mem-initializers, a user-provided constructor that initializes members only), which the fold does
+not record, so they are zero where they were zero before, else not known (`padMaybeZero`; MODEL.md 9.1's S83 [D]). Before S83 the
+folded form was taken for an aggregate initialization (`trickPad`): `constexpr E e = g();` for a `constexpr E g() { return E(); }`
+of an empty class read an erroneous byte where value-initialization zeroes it, and `constexpr W w;` for a `W { E e; constexpr W()
+{} }` a zero byte where it is erroneous. -/
+def foldMarked : List (List Nat × TExpr) → Bool
+  | ([], .padding false) :: _ => true
   | _ => false
 
 /-- S69: the objects within their lifetime of allocation `al` that overlap the bytes from `s` to `e` of its storage root, from
@@ -6515,7 +6526,7 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
       | .array .. | .classT _ => do pure (.obj (zeroList (← get).layouts 1000 ty))
       | t => pure (zeroOf t)
     | .inThis .. => stop (.internal "a default member initializer outside an initialization")
-    | .setDynamic .. | .setState .. | .done .. | .endActive | .uninit _ => stop (.internal "a step of construction outside an initialization")
+    | .setDynamic .. | .setState .. | .done .. | .endActive | .uninit _ | .padding _ => stop (.internal "a step of construction outside an initialization")
     | .fullStart | .fullEnd => stop (.internal "the mark of a full-expression outside a list of initializations")
     | .target .. => stop (.internal "the initialization by a target constructor outside an initialization")
     | .inherited .. => stop (.internal "an inherited constructor outside its initialization")
@@ -6545,6 +6556,9 @@ def evalInto (fuel : Nat) (c : Ctx) (e : TExpr) (loc : Loc) : M Unit :=
       if zeroInitMarked ty inits then
         let (lo, hi) := subRange (← get).target L a.ty loc.path
         setPads loc.alloc lo hi .zero
+      else if foldMarked inits then
+        let (lo, hi) := subRange (← get).target L a.ty loc.path
+        padMaybeZero loc.alloc lo hi
       else if buildZeroes inits then trickPad loc.alloc a.ty loc.path (itemPaths inits) 1000 [] ty
       initKnown fuel c (initList fuel c loc inits)
     | .cond _ cnd a b => do
@@ -6685,6 +6699,8 @@ def initList (fuel : Nat) (c : Ctx) (loc : Loc) : List (List Nat × TExpr) → M
       | .fullEnd => stop (.internal "the end of a full-expression that did not begin")
       -- S65: the mark of a subobject not zero-initialized, which the zero-initialization before the list left out
       | .uninit _ => pure ()
+      -- S83: the mark of a folded form's padding bits, which its `build` handles (`foldMarked`)
+      | .padding _ => pure ()
       | _ => initSub fuel c target e
       initList fuel c loc rest
 

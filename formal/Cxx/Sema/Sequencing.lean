@@ -42,7 +42,7 @@ def expr (o : Seq) : Nat → TExpr → TExpr
     let go := expr o f
     match e with
     | .intLit .. | .floatLit .. | .strLit .. | .nullPtr | .memPtr _ | .var .. | .old | .rhs | .thisPtr | .zero _
-    | .setDynamic .. | .setState .. | .done .. | .endActive | .uninit _ => e
+    | .setDynamic .. | .setState .. | .done .. | .endActive | .uninit _ | .padding _ => e
     | .load t a => .load t (go a)
     | .ucharValue a => .ucharValue (go a)
     | .decay ty a => .decay ty (go a)

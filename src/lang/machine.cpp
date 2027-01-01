@@ -1491,7 +1491,8 @@ struct Machine {
     for (u32 i = 0; i < n; i++) {
       const TInit& it = prog.inits[from + i];
       TK k = prog.exprs[it.e].kind;
-      if (k == TK::FullStart || k == TK::FullEnd || k == TK::Done || k == TK::SetState || k == TK::SetDynamic || k == TK::EndActive)
+      if (k == TK::FullStart || k == TK::FullEnd || k == TK::Done || k == TK::SetState || k == TK::SetDynamic || k == TK::EndActive ||
+          k == TK::Padding)
         continue;
       if (it.pathN != qn) continue;
       bool same = true;
@@ -1543,6 +1544,14 @@ struct Machine {
     const TInit& it = prog.inits[x.argsFrom];
     const TExpr& z = prog.exprs[it.e];
     return it.pathN == 0 && z.kind == TK::Zero && static_cast<TypeId>(z.value) == static_cast<TypeId>(x.value);
+  }
+  // S83 (foldMarked): the list of a Build is a folded form's (Sema::foldObject), its first step the mark of its padding bits
+  // (TK::Padding unset): zero where they were zero, else not known (padMaybeZero).
+  bool foldMarked(const TExpr& x) const {
+    if (x.argsN == 0) return false;
+    const TInit& it = prog.inits[x.argsFrom];
+    const TExpr& z = prog.exprs[it.e];
+    return it.pathN == 0 && z.kind == TK::Padding && !z.flag;
   }
   // overlapObjs: the objects within their lifetime of allocation `x` overlapping the bytes [s, e) of its root's storage, from the
   // object at `l` of type `ty` at offset `off`, reached as `part` says (S74); `outside`: a subobject within its lifetime of it lies
@@ -4744,6 +4753,8 @@ struct Machine {
           u64 lo, hi;
           subRange(l, lo, hi);
           setPads(l.alloc, lo, hi, repr::Pad::Zero);
+        } else if (foldMarked(x)) {
+          padMaybeZero(l);
         } else if (buildZeroes(prog, x)) {
           Loc at = l;
           trickPad(x.argsFrom, x.argsN, l.pathN, at, static_cast<TypeId>(x.value), 1000);
@@ -4769,6 +4780,8 @@ struct Machine {
       case TK::EndActive: endActive(l, l.pathN, true); return true;
       // S65: the mark of a subobject not zero-initialized, which the zero-initialization before the list left out
       case TK::Uninit: return true;
+      // S83: the mark of a folded form's padding bits, which its Build handles (foldMarked)
+      case TK::Padding: return true;
       case TK::Ctor: return ctorInto(x, l, true);
       // [class.inhctor.init]/1: an initialization by an inherited constructor, a single call
       case TK::Inherit: return inheritInto(x, l, x.value);
@@ -7585,7 +7598,7 @@ struct Machine {
       case TK::ThisPtr: out = thisVal; return true;
       case TK::Ctor: case TK::Inherit: return noResult();
       case TK::Inherited: return internal("an inherited constructor outside its initialization");
-      case TK::SetDynamic: case TK::SetState: case TK::EndActive: case TK::Uninit: return internal("a step of construction outside an initialization");
+      case TK::SetDynamic: case TK::SetState: case TK::EndActive: case TK::Uninit: case TK::Padding: return internal("a step of construction outside an initialization");
       case TK::Target: return internal("the initialization by a target constructor outside an initialization");
       case TK::FullStart: case TK::FullEnd: return internal("the mark of a full-expression outside a list of initializations");
       // the assignment of a base class subobject by an implicitly-defined assignment operator, which

@@ -7000,7 +7000,7 @@ struct Sema {
           unionMarks(root, p, prefix.n, out);
           out.push(CellVal{p, unionRec(~0ull)});
           break;
-        case TK::Uninit: break;
+        case TK::Uninit: case TK::Padding: break;
         case TK::Build:
           unionMarks(root, p, prefix.n, out);
           if (buildZeroes(x)) zeroMark(root, p, out);
@@ -9509,7 +9509,7 @@ struct Sema {
       // the marks of full-expressions of its own ([intro.execution]/5)
       case TK::FullStart: case TK::FullEnd: return true;
       // S57: the step of a folded initialization that leaves a union without an active member (foldObject)
-      case TK::EndActive: case TK::Uninit: return true;
+      case TK::EndActive: case TK::Uninit: case TK::Padding: return true;
       case TK::Addr: case TK::Decay: {
         CPtr p;
         if (constPtr(e, p)) return staticPtr(p);
@@ -10491,6 +10491,8 @@ struct Sema {
   // (S57) each union's record of its active member by unionFold's step.
   bool foldObject(TypeId ty, const Vec<ConstObjVal>& vals, const Vec<u32>& paths, u32& out, ConstResult& r) {
     Vec<TInit> lits;
+    // S83: its padding bits, which the fold does not record, first (TK::Padding unset, Machine::foldMarked)
+    lits.push(TInit{prog.paths.n, 0, mk(TK::Padding)});
     for (u32 i = 0; i < vals.n; i++) {
       Path q = Path().then(paths.p + vals[i].pathFrom, vals[i].pathN);
       if (!q.overflow && unionAtPath(ty, q.p, q.n)) {
@@ -10728,7 +10730,7 @@ struct Sema {
           unionMarks(root, p, prefix.n, out);
           out.push(CellVal{p, unionRec(~0ull)});
           break;
-        case TK::Uninit: break;
+        case TK::Uninit: case TK::Padding: break;
         case TK::Build:
           unionMarks(root, p, prefix.n, out);
           if (buildZeroes(x)) zeroMark(root, p, out);
@@ -13526,7 +13528,8 @@ struct Sema {
       const TInit in = dmis[m.dmiFrom + i];
       const TExpr x = prog.exprs[in.e];
       u32 e = in.e;
-      if (x.kind != TK::FullStart && x.kind != TK::FullEnd) {
+      // S83: nor the marks beside the steps (TK::Uninit, TK::Padding)
+      if (x.kind != TK::FullStart && x.kind != TK::FullEnd && x.kind != TK::Uninit && x.kind != TK::Padding) {
         Path base = x.kind == TK::InThis ? mp.then(prog.paths.p + x.argsFrom, x.argsN) : path;
         e = inThis(base, x.kind == TK::InThis ? x.a : in.e);
       }
@@ -15462,6 +15465,48 @@ struct Sema {
     return true;
   }
 
+  // S83 (Env.valueInitSub): [dcl.init.general]/8's value-initialization of the subobject at `path` of type `ty`, not a base
+  // class subobject, by a mem-initializer with an empty expression-list: a class zero-initialized first unless its selected
+  // default constructor is user-provided, then default-initialized; an array each element value-initialized, each followed by
+  // its Done step ([except.ctor]/3), zeroed in one step where no element needs more than its zeros; otherwise zero-initialized.
+  bool valueInitSub(const Path& path, TypeId ty, Vec<TInit>& out, u32 fuel = 1000) {
+    if (fuel == 0) return err("initializer nested too deeply");
+    if (isClass(ty)) {
+      const ClassInfo* ci = clsOf(ty);
+      if (!ci) return err("the class is incomplete here");
+      if (ci->defaultDeleted) return err("the default constructor of the class is deleted");
+      u32 before = out.n;
+      if (!dmiInits(ty, path, out, false, false)) return false;
+      if (wholeIn(out, before, path.n)) return true;
+      Vec<Path> ex;
+      uninitPaths(out.p + before, out.n - before, Path(), ex);
+      Vec<TInit> zs;
+      zeroOutside(ty, path, ex, zs);
+      insertInits(out, before, zs);
+      free(zs.p);
+      free(ex.p);
+      return true;
+    }
+    if (isArray(ty)) {
+      TypeId et = types[ty].inner;
+      u32 before = out.n;
+      bool onlyZero = true;
+      for (u32 i = 0; i < types[ty].bound; i++) {
+        u32 b = out.n;
+        Path q = path.with(i);
+        if (!valueInitSub(q, et, out, fuel - 1)) return false;
+        doneAt(q, et, true, out);
+        if (!(out.n == b + 1 && prog.exprs[out[b].e].kind == TK::Zero)) onlyZero = false;
+      }
+      if (!onlyZero) return true;
+      out.n = before;
+    }
+    u32 z = mk(TK::Zero);
+    prog.exprs[z].value = ty;
+    out.push(at(path, z));
+    return true;
+  }
+
   // The subobject at `path` of the object, of type `ty`, direct-initialized by a mem-initializer
   // ([class.base.init]/7) with an expression-list (`paren`) or a braced-init-list, the list
   // `init`: a member [k], or the member j of the anonymous union member k, [k, j], whose lifetime
@@ -15542,12 +15587,8 @@ struct Sema {
     }
     if (isArray(ty)) {
       if (paren && in.n != 0) return err("a parenthesized aggregate initialization is not in the reference yet");
-      if (paren) {
-        u32 z = mk(TK::Zero);
-        prog.exprs[z].value = ty;
-        out.push(at(path, z));
-        return true;
-      }
+      // [dcl.init.general]/8: each element value-initialized (S83; before, zeroed only)
+      if (paren) return valueInitSub(path, ty, out);
       if (!initBraced(ty, path, kids(in), in.n, out, true) || !own(before)) return false;
       // S65: but of the subobjects a user-provided constructor initializes (zeroOutside)
       Vec<Path> ex;
