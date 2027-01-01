@@ -5538,7 +5538,9 @@ struct Machine {
     // standard-layout classes
     while (l.pathN > 0 && (unionAt(l, l.pathN - 1) || interKid(typeAt(root, l.path, l.pathN - 1), l.path[l.pathN - 1])))
       l.pathN--;
-    if (findInterconvertible(l, root, unqual(to), 1000)) out = addrOf(l);
+    // S84: only objects within the active members of the unions on their paths (activeAlong): a member of a union that is not active
+    // is no object b ([expr.static.cast]/12), so the pointer value is unchanged
+    if (findInterconvertible(l, root, unqual(to), 1000, false, true)) out = addrOf(l);
     else if (allocs[p.alloc].call)
       return stop("not in the reference yet", "a pointer converted from void* to a type of which no object pointer-interconvertible with the object it points to exists, in storage an allocation function returned, where implicit object creation could have created one ([intro.object]/14, /16), is not in the reference yet");
     return true;
@@ -5575,11 +5577,13 @@ struct Machine {
   // pointer-interconvertible with the one at `l` going down: each member of a union, the first
   // member of a standard-layout class; a bit-field has no address ([class.bit]/3).
   // S70 (`byValue`): an object of a scalar type type-accessible through `want` by its value instead (typeAccess's Value).
-  bool findInterconvertible(Loc& l, TypeId root, TypeId want, u32 fuel, bool byValue = false) {
+  bool findInterconvertible(Loc& l, TypeId root, TypeId want, u32 fuel, bool byValue = false, bool activeOnly = false) {
     if (fuel == 0) return false;
     TypeId at = typeAt(root, l.path, l.pathN);
-    if (!byValue && unqual(at) == want) return true;
-    if (byValue && types[at].kind != TyKind::Class && types[at].kind != TyKind::Array && typeAccess(want, at) == TypeAccess::Value)
+    bool act = !activeOnly || activeAlong(l);   // S84
+    if (!byValue && unqual(at) == want && act) return true;
+    if (byValue && types[at].kind != TyKind::Class && types[at].kind != TyKind::Array && typeAccess(want, at) == TypeAccess::Value &&
+        act)
       return true;
     if (types[at].kind != TyKind::Class || l.pathN >= kMaxPath) return false;
     const ClassLayout* c = L.cls(types[at].cls);
@@ -5588,7 +5592,7 @@ struct Machine {
       for (u32 k = 0; k < c->membersN; k++) {
         if (L.width(*c, k) != 0) continue;
         l.path[l.pathN++] = k;
-        if (findInterconvertible(l, root, want, fuel - 1, byValue)) return true;
+        if (findInterconvertible(l, root, want, fuel - 1, byValue, activeOnly)) return true;
         l.pathN--;
       }
       return false;
@@ -5597,7 +5601,7 @@ struct Machine {
     for (u32 k = 0; k < c->membersN && k <= c->nbases; k++) {
       if (!interKid(at, k)) continue;
       l.path[l.pathN++] = k;
-      if (findInterconvertible(l, root, want, fuel - 1, byValue)) return true;
+      if (findInterconvertible(l, root, want, fuel - 1, byValue, activeOnly)) return true;
       l.pathN--;
     }
     return false;

@@ -3289,7 +3289,8 @@ def fromVoid (t : Target) (to : Ty) (p : Ptr) : M Ptr := do
       match objectPath p with
       | none => return p
       | some path =>
-        match (interconvertible L a.ty path).find? (fun q => unqual (L.typeAt a.ty q) == unqual to) with
+        -- S84: only objects within the active members of the unions on their paths (`activeAlong`)
+        match ((interconvertible L a.ty path).filter (activeAlong L a)).find? (fun q => unqual (L.typeAt a.ty q) == unqual to) with
         | some q => return ptrTo L a.ty ai q
         | none => return ← stop (.notYet "a pointer converted from void* to a type of which no object pointer-interconvertible with the object it points to exists, in storage an allocation function returned, where implicit object creation could have created one ([intro.object]/14, /16), is not in the reference yet")
     -- an address that does not satisfy the alignment of the type gives an unspecified
@@ -3304,7 +3305,9 @@ def fromVoid (t : Target) (to : Ty) (p : Ptr) : M Ptr := do
       match objectPath p with
       | none => pure p
       | some path =>
-        match (interconvertible L a.ty path).find? (fun q => unqual (L.typeAt a.ty q) == unqual to) with
+        -- S84: only objects within the active members of the unions on their paths (`activeAlong`): a member of a union that is not
+        -- active is no object b ([expr.static.cast]/12; MODEL.md 14's S84 [I]), so the pointer value is unchanged
+        match ((interconvertible L a.ty path).filter (activeAlong L a)).find? (fun q => unqual (L.typeAt a.ty q) == unqual to) with
         | some q => pure (ptrTo L a.ty ai q)
         | none => pure p
 
