@@ -173,7 +173,8 @@ DESIGN.md, build order).
   below); and new-expressions and delete-expressions of types with new-extended alignment (S78, below); and conditions that declare
   variables and the init-statements of selection statements (S79, below); and the object representations of scalar objects through
   `char` and `unsigned char` and the values of objects created over bytes with values (S80, below); and the bytes of bit-fields and
-  padding, with objects of class types created over bytes with values (S81, below); and bit-fields wider than their type (S82, below).
+  padding, with objects of class types created over bytes with values (S81, below); and bit-fields wider than their type (S82, below); and
+  the padding of value-initialized objects, every such zero-initialization marked by semantic analysis (S83, below).
   `tests/run/run.py` checks each
   program's result against its expectation and against binaries built by the
   compilers.
@@ -2536,18 +2537,63 @@ DESIGN.md, build order).
   [class.bit]/1 with [basic.fundamental]/10 (`bool`'s width), [class.bit]/1 with [basic.types.general]/2 (the extra bits after a store),
   [conv.prom]/5 (the values of a wide bit-field); rechecked (revision 121c, issues up to CWG3270, no change): the ended-storage and
   partly reused entries, CWG3024, [expr.add]/6 (CWG1701) and [expr.assign]/2 (P1839).
-- Next: what stays of object representations: pointer arithmetic through `char*` and `unsigned char*` into an object's
-  representation if the draft settles [expr.add]/6 (CWG1701; `later-repr-arithmetic-into-int.cpp`, and with it the bytes of a union
-  beyond its active member and a padding byte after byte 0, which only arithmetic reaches), modifications through `char` and
-  `unsigned char` of another type if P1839 lands ([expr.assign]/2; `later-repr-write-int.cpp`), the bytes of pointers (provenance,
-  byte-level memory: `later-repr-read-pointer.cpp`), the storage of an object whose lifetime ended if the draft gives it values
-  (`later-operator-new-non-allocating-after-pseudo-destructor-read.cpp`, `later-operator-new-non-allocating-class-over-ended-storage.cpp`),
-  padding in storage a placement new-expression reused (`later-repr-read-padding-reused-storage.cpp`), a created class's own padding and
-  the padding after the machine's zero steps that may or may not be zero-initializations (mem-initializers' `m()`, S65's split steps),
-  which need semantic analysis to mark every value-initialization as S81 marks `T()`'s; S82's stops: the extra bits of a bit-field wider
-  than its type after a store if the draft gives them a value (`later-bit-field-wide-repr-extra-bits-after-store.cpp`; today the stop
-  comes through S76's message for the created object, a narrower message would name the wide bit-field), and widths of 128 or more
-  (`later-bit-field-wide-128.cpp`) if a policy entry for the 128-bit T' and a 128-bit integer type enter the subset; then what
+- The padding of value-initialized objects (S83, MODEL.md 9.1, 9.4 and 14, DESIGN.md components 1 and 7 and steps 4 and 5). Step 1,
+  probes first, found three bugs, fixed in both tools in a commit of their own: a mem-initializer `m()` of an array member zeroed the
+  array and initialized no element of class type by its constructor or default member initializers, since the first commit
+  ([class.base.init]/7, [dcl.init.general]/8: each element value-initialized; `Env.valueInitSub`, C++ `Sema::valueInitSub`: `struct S { int
+  x; S() { x = 5; } };` read 0 for 5, and a polymorphic element's virtual call was called undefined); the reference stopped
+  ("internal: a step of construction outside an initialization") on a default member initializer `A a{};` of an aggregate with a member of
+  a class with a user-provided default constructor, since S65 (S65's mark `TExpr.uninit` wrapped as an expression in
+  `dmiInits.memberDefault`; the marks kept as they are, both tools); and since S81 the folded form of an initialization (`Env.foldObject`,
+  a constant mode's result) was taken for an aggregate initialization by the padding state, so `constexpr E e = g();` for `constexpr E g()
+  { return E(); }` read an erroneous byte (a false report) and `constexpr W w;` for `W { E e; constexpr W() {} }` a zero one where it is
+  erroneous: a folded form now begins with the new mark `TExpr.padding false` (C++ `TK::Padding` unset), its padding zero where it was zero,
+  else not known (a stop). Step 2, behaviour-preserving (its own commit, the snapshot unchanged): every zero-initialization the draft
+  performs as a value-initialization's is marked beside its zero step, `TExpr.padding true` at its path (`Elab.markZero`, C++ `markZero`):
+  `T()`'s `build` (`.valueInit`), a mem-initializer `m()` of a class, a base class subobject or an array, and `{}` of a class that is not an
+  aggregate with a default constructor that is not user-provided (`initBraced` direct, `dmiInits` copied from `{}`); `wholeInit` (C++
+  `wholeIn`) takes no mark for an initialization as a whole (the first snapshot caught `Hidden h{}` not zeroed). Step 3: the machine reads
+  a mark as a step (`padMark`, C++ `Machine::padMark`: zero over the object's bytes, a base class subobject's non-virtual part; S81's
+  `zeroInitMarked` and the fold's `foldMarked` gone); every unmarked zero step is `trickPad`'s (an aggregate's or a class's padding as it
+  was, a union's `padMaybeZero`; `trickPad` lost its items and its zeroing of a class that is not an aggregate, which the marks say now);
+  `padMaybeZero` remains for a union in `trickPad`, `setActive`'s `init`, `endActive`'s `fold` and the fold's mark. [I]s: none new; S81's
+  [I]s apply to the new forms (`m{}` of an aggregate and an array new-expression's later elements from `{}` leave the padding; default
+  initialization and a user-provided default constructor too); a union's padding bits are its bytes beyond its active member
+  (docs/UNCLEAR.md's new [dcl.init.general]/5, [basic.types.general]/4 entry; Clang and GCC zero them). Steps 4 and 5 (a created class's
+  own padding, the narrower message of S82's after-store stop) were not done: first in Next. No event, read or schema field. Every earlier
+  outcome, message, layout and log of both tools is unchanged (snapshot compared after each step). Tests: 6 run and 2 later- with the fixes;
+  11 run (`repr-read-padding-meminit-value-init`, `-value-init-dynamic`, `-base-value-init`, `-virtual-base-value-init`, `-base-defaulted`,
+  `-union-value-init`, `-array-value-init`, `-aggregate-user-member`, `-braced-non-aggregate`, `repr-read-padding-aggregate-element-non-aggregate`,
+  `-dmi-braced-non-aggregate`; Clang 21.1.8 and GCC 16.2.0 agree at -O0 and -O2, no sanitizer report), 4 eb-, 2 ub-, 3 later-
+  (`later-operator-new-non-allocating-class-padding-over-zero-byte`, `-over-padding`, `-over-nonzero-byte`). `Formal/PadZero.lean` (`unmarkPad`,
+  `markZero_unmark`, `markZero_cases`, `markZero_zero`, `markZero_scalar`, `wholeInit_padding`, `valueInitSub_scalar`, `foldObject_marked`,
+  `setPads_spec`, `padMark_zero`, `padMark_zero_padAt`, `trickPad_zero_fuel`, `trickPad_scalar`) proves the cheap properties;
+  `Formal/PadBits.lean`'s `zeroInitMarked_valueInit` (for `markZero`), `Formal/ConstDyn.lean`'s `foldObject_nondyn`,
+  `Formal/ConstCtor.lean`'s `foldObject_build` and `Formal/Construction.lean`'s `memberDefault_dmi` restated; `constInit_mono`,
+  `Formal/Angelic.lean`, `typeAccess_s79` and every other proof hold unchanged. No compiler deviation found. docs/UNCLEAR.md: new,
+  [dcl.init.general]/5 with [basic.types.general]/4 (a union's padding bits); updated, [basic.indet]/1's initialized padding, [dcl.init.list]/3's
+  `B b{}` (the mem-initializer and array new-expression forms, its heading's paragraphs corrected to [dcl.init.aggr]/6 and
+  [dcl.init.general]/8), [obj.lifetime]/5 (the created class's padding, probed), S82's extra bits; rechecked (revision 121c, issues up to
+  CWG3270, no change): the ended-storage and partly reused entries, CWG3024, [expr.add]/6 (CWG1701) and [expr.assign]/2 (P1839).
+- Next: what stays of object representations: first S83's steps 4 and 5, a created class's own padding by [obj.lifetime]/5's "contents
+  of the storage prior to the call" (S81's reading (a); MODEL.md 9.4: a region allocation's padding state known, `padKnown` excluding
+  regions today, the created object's padding bytes taking the root's padding state before the reuse, zero over a scalar byte of value
+  0, the nested creations reading the padding of the family's allocation that holds the byte; a byte of another value, an opaque byte and
+  ended storage staying not known; `later-operator-new-non-allocating-class-padding-over-zero-byte.cpp`, `-over-padding.cpp`, and
+  `-over-nonzero-byte.cpp` staying a stop) and the narrower message of S82's after-store stop (the created cell's unknown value from the
+  extra bits of a wide bit-field after a store: a reason per created cell, `later-bit-field-wide-repr-extra-bits-after-store.cpp`); then
+  the padding of folded forms (a constexpr or potentially-constant automatic object initialized through the constant mode,
+  `later-repr-read-padding-folded-*.cpp`: the constant mode's result would carry its padding state per byte); pointer arithmetic
+  through `char*` and `unsigned char*` into an object's representation if the draft settles [expr.add]/6 (CWG1701;
+  `later-repr-arithmetic-into-int.cpp`, and with it the bytes of a union beyond its active member and a padding byte after byte 0, which
+  only arithmetic reaches), modifications through `char` and `unsigned char` of another type if P1839 lands ([expr.assign]/2;
+  `later-repr-write-int.cpp`), the bytes of pointers (provenance, byte-level memory: `later-repr-read-pointer.cpp`), the storage of an
+  object whose lifetime ended if the draft gives it values (`later-operator-new-non-allocating-after-pseudo-destructor-read.cpp`,
+  `later-operator-new-non-allocating-class-over-ended-storage.cpp`), padding in storage a placement new-expression reused
+  (`later-repr-read-padding-reused-storage.cpp`), a union's padding after the machine's own steps (its members' initialization from `{}`
+  in an aggregate initialization); S82's stops: the extra bits of a bit-field wider than its type after a store if the draft gives them
+  a value, and widths of 128 or more (`later-bit-field-wide-128.cpp`) if a policy entry for the 128-bit T' and a 128-bit integer type
+  enter the subset; a constructor defaulted outside its class (user-provided, so no zero-initialization: a stop today); then what
   of S70's stops S76 leaves: an object the maximal array would end beyond its first element and unions among the objects a creation ends
   (`later-operator-new-non-allocating-beyond-first-element.cpp`, `-union-member`), if a sound rule appears; a past-the-end argument beyond
   the complete object (`later-operator-new-non-allocating-past-end-beyond-object.cpp`); then S69's (a region beyond the complete object,

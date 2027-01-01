@@ -2891,7 +2891,7 @@ aggregate initialization (the cells' trick for the members' value-initialization
 new-expression's), which [dcl.init.aggr] does not perform for the aggregate (`trickPad`: an aggregate's padding as it was, a class that is
 not an aggregate and that no item initializes as a whole zero, value-initialized from `{}`, a union's `padMaybeZero`'s); every other zero
 step of the machine (S65's split steps, mem-initializers' `m()`, a base class subobject's), which may or may not be a zero-initialization,
-`padMaybeZero` (zero stays zero, any other not known); a union's active member changing from another (`setActive`), its member ended
+`padMaybeZero` (zero stays zero, any other not known; S83 replaced this by the marks below); a union's active member changing from another (`setActive`), its member ended
 (`endActive`), a copy of a class value with a union (`storeVal`: the copy of a union copies its object representation,
 [class.copy.ctor]/15, which the cells do not carry), a placement new-expression's reuse (`reuseAt`) and the object an implicit creation
 makes of an exact one: not known; the machine's own union steps in an initialization (`setActive`'s `init`, `endActive`'s `fold`)
@@ -2904,6 +2904,35 @@ padding bytes, which retain the storage's initial value: an automatic `B b{5}`'s
 [dcl.init.list]/3 entry) `B b{}` for an aggregate is aggregate initialization ([dcl.init.list]/3.4), its padding erroneous, while
 `B b = B();` and `new B()` zero it. **[I]** (docs/UNCLEAR.md's ended-storage entry, not decided) padding in storage a placement
 new-expression reused, which is not obtained, stays not known (`later-repr-read-padding-reused-storage.cpp`).
+
+**[D]** (S83) The zero-initializations the draft performs are marked by semantic analysis, beside the zero steps that stand for
+other initializations: a mark of its own in the lists of initializations, `TExpr.padding true` at the path of the object zero-initialized
+(C++ `TK::Padding` with its flag), written before its zero step by `Elab.markZero` (a value-initialization, [dcl.init.general]/8: `T()`'s
+`build`, `.valueInit`; a mem-initializer `m()` of a class, a base class subobject's `B()`, virtual ones included, and an array's, whose
+elements are each value-initialized, `Env.valueInitSub`; where the constructor selected to default-initialize it is user-provided there is
+no zero-initialization and no mark) and, for a class that is not an aggregate with a default constructor that is not user-provided,
+value-initialized from `{}` ([dcl.init.list]/3.5), by `initBraced` for a direct-list-initialization and by `dmiInits` for a
+copy-initialization from `{}` (an element of an aggregate, of an array new-expression, a default member initializer). The machine reads a
+mark as a step (`padMark`): the padding state of the object's bytes (`subRange`, a base class subobject's non-virtual part) zero
+([dcl.init.general]/5: "its padding bits are initialized to zero bits"), also for a union, whose bytes beyond its first member are padding
+(docs/UNCLEAR.md's [dcl.init.general]/5, [basic.types.general]/4 entry); S81's `zeroInitMarked` is gone. Every unmarked zero step now
+stands for an aggregate initialization's subobjects (the zero-initialization before an aggregate initialization, S65's split steps,
+`Env.zeroOutside`, a braced mem-initializer or default member initializer of an aggregate, an array new-expression's elements from `{}`),
+all `trickPad`'s: an aggregate's padding as it was, a class that is not one as it was too (initialized as a whole by an item, or
+value-initialized from `{}`, then marked; S81's zeroing of such a class without an item is the marks' now), a union's `padMaybeZero`.
+`padMaybeZero` remains only for the machine's own steps whose padding the draft's initialization does not settle in the padding state's
+vocabulary: a union in `trickPad` (its members' initialization from `{}` not modelled for padding), the member the machine's zero step made
+active in an initialization (`setActive`'s `init`) or a folded form ended (`endActive`'s `fold`), and a folded form's padding bits
+(`TExpr.padding false`, the first step of `Env.foldObject`'s `build`: the constant mode's result crosses as constituent values, which do
+not record what the initialization did to the padding bits, so they are zero where they were zero, else not known; before S83 the folded
+form was taken for an aggregate initialization, a bug: `constexpr E e = g();` for `constexpr E g() { return E(); }` read an erroneous
+byte, `constexpr W w;` for `W { E e; constexpr W() {} }` a zero one where it is erroneous). A mark is no initialization of the object as a
+whole (`wholeInit`, C++ `wholeIn`: a list may be the mark alone). Considered: a node `.zeroInit ty` beside `.zero ty`, which every walker of
+the typed tree (the constant evaluators, the sequencing step, `odrUses`, `numberExt`, both mirrors) would have to treat as `.zero`; S81's
+first step of a `build` extended to every position, which a mem-initializer's list (no `build`) cannot hold; the mark beside the step
+leaves every zero step as it was, so removing the marks gives the tree without them (`Formal/PadZero.lean`'s `markZero_unmark`), and the
+snapshot of both tools was unchanged with the marks written and not read. S83 also fixed `m()` of an array member, which zeroed the array
+and initialized no element by its constructor (since the first commit; `Env.valueInitSub`).
 
 **[I]** (S82, docs/UNCLEAR.md's [class.bit]/1, [basic.types.general]/2 entry on the extra bits after a store) The extra bits of a
 bit-field wider than its type are padding bits of the bit-field object ([class.bit]/1, [basic.types.general]/2): no leaf holds them
@@ -4482,6 +4511,11 @@ scalar subobject gets `decode` of its bytes, a bit-field `decodeField` of its bi
 (implicit object creation begins no union member's lifetime, S69's [I]; S71's unbegun subobjects stop before). **[D]** A created class's
 own padding is not known (its storage's contents, which the machine does not keep per byte, `setPads` in the exact-object case; a region
 allocation's padding not known anyway): [bit.cast]/2 makes a result's padding unspecified, and a read stops rather than take one value.
+S83 (kept, first in CLAUDE.md's Next): [obj.lifetime]/5's "The object representation of a is the contents of the storage prior to the
+call" with reading (a) settles it (Clang and GCC keep the bytes: docs/UNCLEAR.md's [obj.lifetime]/5 entry, probes
+`tests/unclear/obj-lifetime-5-created-padding.{1,2}.cpp`), but saying it needs the padding state of a region allocation known (padKnown
+excludes regions) and the nested creations' padding read per allocation of the storage root's family, not the root's alone; what stays
+not known then: a byte with a value other than 0 (the vocabulary has no value), an opaque byte, ended storage (`later-operator-new-non-allocating-class-padding-over-*.cpp`).
 Lemma A1's direction as S80's: each value is the one every member of `K` with that object gives.
 
 ### 9.5 What the reference executor establishes
@@ -6222,7 +6256,8 @@ Destructors and the end of lifetimes (`destroyObj`, `fullExprD` and `destroyAll`
   member; objects of class types implicitly created over bytes with values, each scalar subobject its bytes' value, bit-fields their bits';
   scalars created over padding (zero for static storage duration, erroneous for automatic). What stops: padding the machine does not know
   (temporaries, the exception object, storage a placement new-expression reused or where an object ended, a union after its active member
-  changed or a copy of it, the machine's zero steps that may or may not be zero-initializations in automatic and dynamic storage), a
+  changed or a copy of it, the machine's zero steps that may or may not be zero-initializations in automatic and dynamic storage,
+  S83: now marked, see S83's entry), a
   created class's own padding, the bytes of pointers and references, created objects over the storage of an ended object, writes, pointer
   arithmetic into a representation. No event, read or schema field; semantic analysis writes value-initialization's zero-initialization as
   the first step of its `build` (`zeroInitMarked`), with every outcome, message, layout and log unchanged. Lifted:
@@ -6230,6 +6265,20 @@ Destructors and the end of lifetimes (`destroyObj`, `fullExprD` and `destroyAll`
   `eb-operator-new-non-allocating-int-over-padding-automatic.cpp`). No compiler deviation catalogued: GCC 16's -O0 binaries show stack bits
   as erroneous values, which [basic.indet]/1 says are "determined by the implementation independently of the state of the program", and
   copy a trivially copyable class's padding (docs/UNCLEAR.md), neither a case a test of tests/run can check.
+- **[D]** (S83) The padding of value-initialized objects ([dcl.init.general]/5, /8, /15.4, [class.base.init]/7, /9, [dcl.init.list]/3.4,
+  /3.5, [dcl.init.aggr]/6; 9.1's S83 [D]). What runs: a read of padding after every zero-initialization a value-initialization performs
+  (`T()`, a mem-initializer `m()` of a class, of a base class subobject, virtual ones included, of an array of classes, of a union; `{}`
+  of a class that is not an aggregate with a default constructor that is not user-provided, direct or copied, as an element, a member,
+  a default member initializer), zero in automatic and dynamic storage; erroneous, or indeterminate in dynamic storage, after a
+  default-initialization, an aggregate initialization (`m{}` of an aggregate, an array new-expression's later elements from `{}`) and a
+  value-initialization by a user-provided default constructor. What stops: a folded form's padding where it was not zero (a constexpr
+  or potentially-constant automatic object initialized through the constant mode, `later-repr-read-padding-folded-*.cpp`), a union after
+  the machine's own steps, a created class's own padding (9.4's S81 [D], kept), and S81's other stops. Bugs of earlier steps found and
+  fixed, in both tools: `m()` of an array member (zeroed, no element's constructor or default member initializer run: 0 for 5, a false
+  [basic.life]/7 report for a polymorphic element; since the first commit), the folded form's padding (a false erroneous report and a
+  missed one; since S81), and in the reference a default member initializer `A a{};` with S65's mark (an internal stop; since S65).
+  No event, read or schema field; every earlier outcome, message, layout and log unchanged (the snapshot of both tools compared after
+  each step). No compiler deviation found.
 - **[D]** (S82) Bit-fields wider than their type ([class.bit]/1, /4, [basic.types.general]/2, [conv.prom]/5, [expr.assign]/4; 9.1's S82
   [I], 10's S82 [D], the bit-field entries of 14 above). What runs: their declarations (both tools' `elabItems` stop gone), their layout
   by the Itanium ABI's `sizeof(T)*8 < n` case, in classes, unions and base classes, their values (their type's) at run time and in
