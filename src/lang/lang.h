@@ -485,6 +485,9 @@ struct FunDef {
   // S62: declared with `noexcept` ([except.spec]/2), which only the implementation's <new> has on a function that is not a
   // member (FunDef.noexcept)
   bool noexcept_ = false;
+  // S86: its function-body is `= default ;` ([dcl.fct.def.default]/1) or a deleted-function-body ([dcl.fct.def.delete]/1): a
+  // definition (hasBody) with an empty body and no block scope (FunDef.defaulted, .deleted)
+  bool defaulted = false, deleted = false;
 };
 
 // A using-declarator at namespace or block scope ([namespace.udecl]): its terminal name, the events

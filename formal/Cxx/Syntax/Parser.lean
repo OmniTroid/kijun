@@ -2954,6 +2954,32 @@ def deleteReason (ts : List Token) : Except Err (List Token) :=
     | _ => fail rest "the parenthesized operand of a deleted-function-body is an unevaluated-string ([dcl.fct.def.general]/1)"
   | _ => pure ts
 
+/-- S86: a function-body `= default ;` or a deleted-function-body `= delete ;`, `= delete ( unevaluated-string ) ;`
+([dcl.fct.def.general]/1) after a declarator: whether it is defaulted and whether deleted, and what follows the `;`; `none`
+where the function-body is another or there is none. -/
+def specialBody (ts : List Token) : Except Err (Option ((Bool × Bool) × List Token)) :=
+  match ts with
+  | { tok := .punct "=", .. } :: { tok := .keyword "default", .. } :: rest => do
+    let (_, r) ← expect ";" rest
+    pure (some ((true, false), r))
+  | { tok := .punct "=", .. } :: { tok := .keyword "delete", .. } :: rest => do
+    let (_, r) ← expect ";" (← deleteReason rest)
+    pure (some ((false, true), r))
+  | _ => pure none
+
+/-- S86: [dcl.fct.def.default]/1: only a special member function, a comparison operator function or a postfix increment or
+decrement operator function is explicitly defaulted. -/
+def defaultedNotMember : String :=
+  "a function that is not a member is explicitly defaulted: only special member functions, comparison operator functions and postfix increment and decrement operator functions are ([dcl.fct.def.default]/1)"
+
+/-- S86: the deleted definition of a function that is not a member, or `= default` on one (`defaultedNotMember`), after its
+declarator: the `;`'s rest and whether it is one. -/
+def freeSpecialBody (ts : List Token) : Except Err (Option (List Token)) := do
+  match ← specialBody ts with
+  | some ((true, _), _) => fail ts defaultedNotMember
+  | some (_, r) => pure (some r)
+  | none => pure none
+
 /-- static_assert-declaration after its keyword ([dcl.pre]/1): `( constant-expression )` or `( constant-expression
 , static_assert-message )`, then `;`. A static_assert-message that matches the syntactic requirements of an
 unevaluated-string is one ([dcl.pre]/12): a string-literal (after the concatenation of phase 6) before the `)`;
@@ -3871,8 +3897,8 @@ def rangeFor (depth q : Nat) : List Token → Bool
 
 /-- What may follow the parameters of the declarator of a function that is not a member, which the
 subset does not model yet: a noexcept-specifier ([except.spec]), a requires-clause
-([dcl.decl.general]/4), a trailing return type ([dcl.fct]/2), `= delete` ([dcl.fct.def.delete]), an
-attribute. -/
+([dcl.decl.general]/4), a trailing return type ([dcl.fct]/2), an attribute (S86: `= delete` is a deleted definition,
+`specialBody`). -/
 def funTail (ts : List Token) : Except Err Unit :=
   match ts with
   -- [except.pre]/1
@@ -3883,8 +3909,6 @@ def funTail (ts : List Token) : Except Err Unit :=
     else if ["throw", "requires"].contains k then fail ts s!"'{k}' after a function declarator is not in the reference yet"
     else pure ()
   | { tok := .punct "->", .. } :: _ => fail ts "a trailing return type is not in the reference yet"
-  | { tok := .punct "=", .. } :: r =>
-    if isKw "delete" r then fail ts "a deleted function that is not a member is not in the reference yet" else pure ()
   | { tok := .punct "[", .. } :: { tok := .punct "[", .. } :: _ => fail ts "an attribute is not in the reference yet"
   | _ => pure ()
 
@@ -4222,6 +4246,9 @@ def simple (st : State) (fuel : Nat) : P (Stmt × State) := fun ts =>
               funTail ts
               if ps.any (·.dflt.isSome) then fail r "a default argument in a function declaration at block scope is not in the reference yet" else
               if isPunct "{" ts then fail ts "a function definition at block scope ([dcl.fct.def.general]/2)" else
+              -- S86: a deleted or explicitly-defaulted definition is a function definition too
+              if isPunct "=" ts && (isKw "delete" (ts.drop 1) || isKw "default" (ts.drop 1)) then
+                fail ts "a function definition at block scope ([dcl.fct.def.general]/2)" else
               if isPunct "," ts then fail ts "a declaration of a function with other declarators is not in the reference yet" else
               let (_, ts) ← expect ";" ts
               let prior := priorRef st' n
@@ -4563,6 +4590,12 @@ def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st
         funTail ts
         let prior := priorRef st n
         let (st, id) := declareId st n .nonType
+        -- S86: a deleted definition ([dcl.fct.def.delete]/1)
+        if let some ts ← freeSpecialBody ts then
+          let f : FunDef := { line := line, ret := t, retConst := topConst dc t, name := n, params := ps, body := some [], cLinkage := true, id := some id,
+                              prior := prior, ns := nsOf st.innermostNs, nsScope := st.innermostNs.id, inline := inl, constexpr := cx, deleted := true }
+          topLevel emit st fuel (← emit out (.func f) st) braces ts
+        else
         if isPunct "{" ts then do
           -- [dcl.link]/2: the declaration of a linkage-specification is a function definition too
           let (body, inner, ts) ← block (bodyScope st psc) depthLimit [] (ts.drop 1)
@@ -4733,7 +4766,14 @@ def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st
       | some (id, n, true, ts) => do
         -- a destructor defined outside its class ([class.mfct]/2)
         let ctn := st.inClass id
-        if isPunct "=" ts then fail ts "a destructor defaulted outside its class is not in the reference yet" else
+        -- S86: explicitly defaulted ([dcl.fct.def.default]/1) or deleted ([dcl.fct.def.delete]/1) here, a definition without a
+        -- compound-statement, so without a block scope
+        match ← specialBody ts with
+        | some ((dft, del), ts) =>
+          let f : FunDef := { line := line, ret := .basic .void, name := "~" ++ n, params := [],
+                              body := some [], member := some id, dtor := true, constexpr := cx, defaulted := dft, deleted := del }
+          topLevel emit (st.after ctn) fuel (← emit out (.func f) (st.after ctn)) braces ts
+        | none =>
         if isKw "try" ts then fail ts "a function-try-block is not in the reference yet" else
         let (_, ts) ← expect "{" ts
         let (body, inner, ts) ← block (ctn.enter .block) depthLimit [] ts
@@ -4744,7 +4784,13 @@ def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st
         -- a constructor defined outside its class ([class.mfct]/2), without a return type
         let ctn := st.inClass id
         let ((ps, ctn, psc), ts) ← paramClause ctn false ts
-        if isPunct "=" ts then fail ts "a constructor defaulted or deleted outside its class is not in the reference yet" else
+        -- S86: explicitly defaulted or deleted here
+        match ← specialBody ts with
+        | some ((dft, del), ts) =>
+          let f : FunDef := { line := line, ret := .basic .void, name := n, params := ps, body := some [],
+                              member := some id, ctor := true, constexpr := cx, defaulted := dft, deleted := del }
+          topLevel emit (st.after ctn) fuel (← emit out (.func f) (st.after ctn)) braces ts
+        | none =>
         if isKw "try" ts then fail ts "a function-try-block is not in the reference yet" else
         let (_, rest) ← ctorTokens 100000 [] ts
         let ((inits, body), inner) ← ctorBody (ctn.reenter psc) depthLimit ts rest.length
@@ -4785,6 +4831,13 @@ def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st
           let ((ps, nst, psc), ts) ← paramClause nst true (rest.drop 1)
           funTail ts
           if isPunct ";" ts then fail ts "a redeclaration by a qualified name that is not a definition is not in the reference yet" else
+          -- S86: a deleted definition ([dcl.fct.def.delete]/1), which redeclares the function (/4 in semantic analysis)
+          if let some ts ← freeSpecialBody ts then
+            let f : FunDef := { line := line, ret := qt, retConst := topConst qc qt, name := m, params := ps, body := some [], cLinkage := inC,
+                                prior := refOf prior, ns := nsOf sc, nsScope := sc.id, qualified := true, static := stat,
+                                inline := inl, constexpr := cx, deleted := true }
+            topLevel emit (st.after nst) fuel (← emit out (.func f) (st.after nst)) braces ts
+          else
           let (_, ts) ← expect "{" ts
           let (body, inner, ts) ← block (bodyScope nst psc) depthLimit [] ts
           let f : FunDef := { line := line, ret := qt, retConst := topConst qc qt, name := m, params := ps, body := some body, cLinkage := inC,
@@ -4816,7 +4869,13 @@ def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st
           let (cq, rq, ts) ← cvQualifiers ts
           -- [class.mem.general]/9: a redeclaration outside the class is a definition
           if isPunct ";" ts then fail ts "a member function is redeclared outside its class only by its definition" else
-          if isPunct "=" ts then fail ts "a member function defaulted or deleted outside its class is not in the reference yet" else
+          -- S86: explicitly defaulted or deleted here
+          match ← specialBody ts with
+          | some ((dft, del), ts) =>
+            let f : FunDef := { line := line, ret := qt, retConst := topConst qc qt, name := m, params := ps, body := some [],
+                                member := some id, const := cq, refQual := rq, inline := inl, constexpr := cx, defaulted := dft, deleted := del }
+            topLevel emit (st.after ctn) fuel (← emit out (.func f) (st.after ctn)) braces ts
+          | none =>
           if isKw "try" ts then fail ts "a function-try-block is not in the reference yet" else
           let (_, ts) ← expect "{" ts
           let (body, inner, ts) ← block (bodyScope ctn psc) depthLimit [] ts
@@ -4842,7 +4901,13 @@ def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st
         let ((ps, ctn, psc), ts) ← paramClause ctn false rest
         let (cq, rq, ts) ← cvQualifiers ts
         if isPunct ";" ts then fail ts "a member function is redeclared outside its class only by its definition" else
-        if isPunct "=" ts then fail ts "a member function defaulted or deleted outside its class is not in the reference yet" else
+        -- S86: explicitly defaulted or deleted here
+        match ← specialBody ts with
+        | some ((dft, del), ts) =>
+          let f : FunDef := { line := line, ret := qt, retConst := topConst qc qt, name := "operator=", params := ps, body := some [],
+                              member := some id, const := cq, refQual := rq, inline := inl, constexpr := cx, defaulted := dft, deleted := del }
+          topLevel emit (st.after ctn) fuel (← emit out (.func f) (st.after ctn)) braces ts
+        | none =>
         if isKw "try" ts then fail ts "a function-try-block is not in the reference yet" else
         let (_, ts) ← expect "{" ts
         let (body, inner, ts) ← block (bodyScope ctn psc) depthLimit [] ts
@@ -4868,9 +4933,19 @@ def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st
         -- S62: `noexcept` of the implementation's <new> (`implNoexcept`)
         let (nx, ts) := implNoexcept ts
         funTail ts
+        -- [basic.start.main]/3: a program that defines main as deleted is ill-formed (S86)
+        if n == "main" && (nsOf st.innermostNs).isNone && isPunct "=" ts && isKw "delete" (ts.drop 1) then
+          fail ts "'main' is defined as deleted ([basic.start.main]/3)" else
         -- [basic.scope.pdecl]/1: the function's name is declared after its declarator
         let prior := priorRef st n
         let (st, id) := declareId st n .nonType
+        -- S86: a deleted definition ([dcl.fct.def.delete]/1)
+        if let some ts ← freeSpecialBody ts then
+          let f : FunDef := { line := line, ret := t, retConst := topConst dc t, name := n, params := ps, body := some [],
+                              cLinkage := inC, id := some id, prior := prior, ns := nsOf st.innermostNs, nsScope := st.innermostNs.id,
+                              static := stat, inline := inl, constexpr := cx, noexcept := nx, deleted := true }
+          topLevel emit st fuel (← emit out (.func f) st) braces ts
+        else
         if isPunct ";" ts then
           let f : FunDef := { line := line, ret := t, retConst := topConst dc t, name := n, params := ps, body := none,
                               cLinkage := inC, id := some id, prior := prior, ns := nsOf st.innermostNs, nsScope := st.innermostNs.id,

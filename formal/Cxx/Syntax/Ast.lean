@@ -718,6 +718,11 @@ structure FunDef where
   /-- S62: declared with `noexcept` ([except.spec]/2), which only the implementation's headers have (`Parse.implNoexcept`):
   the global allocation and deallocation functions of <new>. -/
   noexcept : Bool := false
+  /-- S86: its function-body is `= default ;` (an explicitly-defaulted definition, [dcl.fct.def.default]/1) or a
+  deleted-function-body (`= delete ;`, `= delete ( unevaluated-string ) ;`, [dcl.fct.def.delete]/1): a definition, with the body
+  `some []` and no block scope. -/
+  defaulted : Bool := false
+  deleted : Bool := false
 
 inductive TopDecl where
   | func : FunDef → TopDecl

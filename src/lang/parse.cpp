@@ -4319,6 +4319,38 @@ struct Parser {
     return true;
   }
 
+  // specialBody in Parser.lean (S86): a function-body `= default ;` or a deleted-function-body after a declarator
+  // ([dcl.fct.def.general]/1): 1 and which it is, 0 if there is none, -1 on an error.
+  int specialBody(bool& dft, bool& del) {
+    dft = del = false;
+    if (!isPunct("=")) return 0;
+    if (isKw("default", pos + 1)) {
+      pos += 2;
+      dft = true;
+      return expect(";") ? 1 : -1;
+    }
+    if (isKw("delete", pos + 1)) {
+      pos += 2;
+      del = true;
+      return deleteReason() && expect(";") ? 1 : -1;
+    }
+    return 0;
+  }
+
+  // freeSpecialBody in Parser.lean (S86): the deleted definition of a function that is not a member; `= default` on one is
+  // ill-formed ([dcl.fct.def.default]/1).
+  int freeSpecialBody() {
+    u32 at = pos;
+    bool dft, del;
+    int r = specialBody(dft, del);
+    if (r == 1 && dft) {
+      pos = at;
+      fail("a function that is not a member is explicitly defaulted: only special member functions, comparison operator functions and postfix increment and decrement operator functions are ([dcl.fct.def.default]/1)");
+      return -1;
+    }
+    return r;
+  }
+
   // deleteReason in Parser.lean (S86): the optional `( unevaluated-string )` of a deleted-function-body after `= delete`
   // ([dcl.fct.def.general]/1), without an encoding-prefix ([lex.string.uneval]/1) and without numeric or conditional escape
   // sequences (/2); the caller expects the `;`.
@@ -5366,6 +5398,9 @@ struct Parser {
         return fail("a default argument in a function declaration at block scope is not in the reference yet") ? 1 : -1;
       }
     if (isPunct("{")) return fail("a function definition at block scope ([dcl.fct.def.general]/2)") ? 1 : -1;
+    // S86: a deleted or explicitly-defaulted definition is a function definition too
+    if (isPunct("=") && (isKw("delete", pos + 1) || isKw("default", pos + 1)))
+      return fail("a function definition at block scope ([dcl.fct.def.general]/2)") ? 1 : -1;
     if (isPunct(",")) return fail("a declaration of a function with other declarators is not in the reference yet") ? 1 : -1;
     if (!expect(";")) return -1;
     f.prior = priorRef(name);
@@ -5959,8 +5994,8 @@ struct Parser {
   // ([basic.link], [dcl.pre], [dcl.fct.def]).
   // What may follow the parameters of the declarator of a function that is not a member, which
   // the subset does not model yet: a noexcept-specifier ([except.spec]), a requires-clause
-  // ([dcl.decl.general]/4), a trailing return type ([dcl.fct]/2), `= delete`
-  // ([dcl.fct.def.delete]), an attribute. Mirrors funTail in Parser.lean.
+  // ([dcl.decl.general]/4), a trailing return type ([dcl.fct]/2), an attribute (S86: `= delete` is a
+  // deleted definition, specialBody). Mirrors funTail in Parser.lean.
   bool funTail() {
     // [except.pre]/1
     if (isKw("try")) return fail("a function-try-block is not in the reference yet");
@@ -5970,7 +6005,6 @@ struct Parser {
     for (const char* k : kws)
       if (isKw(k)) return fail("this specifier after a function declarator is not in the reference yet");
     if (isPunct("->")) return fail("a trailing return type is not in the reference yet");
-    if (isPunct("=") && isKw("delete", pos + 1)) return fail("a deleted function that is not a member is not in the reference yet");
     if (isPunct("[") && isPunct("[", pos + 1)) return fail("an attribute is not in the reference yet");
     return true;
   }
@@ -6187,7 +6221,14 @@ struct Parser {
         f.id = declareId(name);
         f.ns = nsOf(lk.innermostNs());
         f.nsScope = lk.innermostNs().id.v;
-        if (isPunct("{")) {
+        // S86: a deleted definition ([dcl.fct.def.delete]/1)
+        int sb = freeSpecialBody();
+        if (sb < 0) return false;
+        if (sb == 1) {
+          f.hasBody = true;
+          f.deleted = true;
+          f.bodyFrom = f.bodyN = 0;
+        } else if (isPunct("{")) {
           // [dcl.link]/2: the declaration of a linkage-specification is a function definition too
           pos++;
           if (!body(psc, f.bodyFrom, f.bodyN)) return false;
@@ -6411,11 +6452,15 @@ struct Parser {
           f.dtor = true;
           f.paramsFrom = ast.params.n;
           pos = rest + 4;
-          if (isPunct("=")) return fail("a destructor defaulted outside its class is not in the reference yet");
-          if (isKw("try")) return fail("a function-try-block is not in the reference yet");
+          // S86: explicitly defaulted ([dcl.fct.def.default]/1) or deleted ([dcl.fct.def.delete]/1) here, a definition without
+          // a compound-statement, so without a block scope
+          int sb = specialBody(f.defaulted, f.deleted);
+          if (sb < 0) return false;
+          if (sb == 0 && isKw("try")) return fail("a function-try-block is not in the reference yet");
           lookup::Mark mark = lk.mark();
           lk.inClass(id);
-          if (!expect("{") || !body(NONE, f.bodyFrom, f.bodyN)) return false;
+          if (sb == 1) f.bodyFrom = f.bodyN = 0;
+          else if (!expect("{") || !body(NONE, f.bodyFrom, f.bodyN)) return false;
           lk.after(mark);
           f.hasBody = true;
           ast.funs.push(f);
@@ -6439,7 +6484,18 @@ struct Parser {
           lk.inClass(id);
           MethodDef m{};
           if (!params(f.paramsFrom, f.paramsN, false, &m.paramScope)) return false;
-          if (isPunct("=")) return fail("a constructor defaulted or deleted outside its class is not in the reference yet");
+          // S86: explicitly defaulted or deleted here
+          int sb = specialBody(f.defaulted, f.deleted);
+          if (sb < 0) return false;
+          if (sb == 1) {
+            lk.after(mark);
+            f.hasBody = true;
+            f.bodyFrom = f.bodyN = 0;
+            f.memInitsFrom = f.memInitsN = 0;
+            ast.funs.push(f);
+            ast.top.push(TopDecl{true, ln, ast.funs.n - 1, 0, 0});
+            continue;
+          }
           if (isKw("try")) return fail("a function-try-block is not in the reference yet");
           m.paramsFrom = f.paramsFrom;
           m.paramsN = f.paramsN;
@@ -6520,7 +6576,15 @@ struct Parser {
         u32 psc;
         if (!params(f.paramsFrom, f.paramsN, true, &psc) || !funTail()) return false;
         if (isPunct(";")) return fail("a redeclaration by a qualified name that is not a definition is not in the reference yet");
-        if (!expect("{") || !body(psc, f.bodyFrom, f.bodyN)) return false;
+        // S86: a deleted definition ([dcl.fct.def.delete]/1), which redeclares the function (/4 in semantic analysis)
+        int sb = freeSpecialBody();
+        if (sb < 0) return false;
+        if (sb == 1) {
+          f.deleted = true;
+          f.bodyFrom = f.bodyN = 0;
+        } else if (!expect("{") || !body(psc, f.bodyFrom, f.bodyN)) {
+          return false;
+        }
         lk.after(mark);
         f.hasBody = true;
         f.prior = refOf(prior, m);
@@ -6596,9 +6660,12 @@ struct Parser {
         if (!params(f.paramsFrom, f.paramsN, false, &psc) || !cvQualifiers(f.c, f.rq)) return false;
         // [class.mem.general]/9: a redeclaration outside the class is a definition
         if (isPunct(";")) return fail("a member function is redeclared outside its class only by its definition");
-        if (isPunct("=")) return fail("a member function defaulted or deleted outside its class is not in the reference yet");
-        if (isKw("try")) return fail("a function-try-block is not in the reference yet");
-        if (!expect("{") || !body(psc, f.bodyFrom, f.bodyN)) return false;
+        // S86: explicitly defaulted or deleted here
+        int sb = specialBody(f.defaulted, f.deleted);
+        if (sb < 0) return false;
+        if (sb == 0 && isKw("try")) return fail("a function-try-block is not in the reference yet");
+        if (sb == 1) f.bodyFrom = f.bodyN = 0;
+        else if (!expect("{") || !body(psc, f.bodyFrom, f.bodyN)) return false;
         lk.after(mark);
         f.hasBody = true;
         f.isInline = inl;
@@ -6631,6 +6698,9 @@ struct Parser {
         // S62: `noexcept` of the implementation's <new> (implNoexcept)
         f.noexcept_ = implNoexcept();
         if (!funTail()) return false;
+        // [basic.start.main]/3: a program that defines main as deleted is ill-formed (S86)
+        if (name == Str("main") && nsOf(lk.innermostNs()).v == NONE && isPunct("=") && isKw("delete", pos + 1))
+          return fail("'main' is defined as deleted ([basic.start.main]/3)");
         // [basic.scope.pdecl]/1: the function's name is declared after its declarator
         f.prior = priorRef(name);
         f.id = declareId(name);
@@ -6638,7 +6708,14 @@ struct Parser {
         f.nsScope = lk.innermostNs().id.v;
         f.isStatic = stat;
         f.isInline = inl;
-        if (isPunct(";")) {
+        // S86: a deleted definition ([dcl.fct.def.delete]/1)
+        int sb = freeSpecialBody();
+        if (sb < 0) return false;
+        if (sb == 1) {
+          f.hasBody = true;
+          f.deleted = true;
+          f.bodyFrom = f.bodyN = 0;
+        } else if (isPunct(";")) {
           pos++;
         } else {
           // the body is in the function parameter scope

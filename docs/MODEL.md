@@ -972,6 +972,28 @@ a class before the operator-function-id finds nothing (ill-formed, [basic.lookup
 is used only as the postfix-expression of a call (its address and references to it stop). No event, read or schema field: every
 log of a program without such a call is unchanged.
 
+**[D]** (S86) Special member functions explicitly defaulted after their first declaration, and deleted definitions
+([dcl.fct.def.default]/5, [dcl.fct.def.delete]/4). A definition `S::S() = default;`, `S::S(const S&) = default;`, `S& S::operator=(const
+S&) = default;`, `S::~S() = default;` (also `S(S&)`, `S& operator=(S&)`, `constexpr` on both declarations) is a `FunDef` with `body :=
+some []` and `defaulted` (`deleted` for `= delete`; C++ `FunDef::defaulted`, `::deleted`), parsed where the `{}` body would be, without a
+block scope (so its log is the declarator's events only: the function parameter scope of its parameter-declaration-clause); it names
+the function its declaration in the class is (`elabMethod`'s key lookup by `Fun.same`'s correspondence, as a `{}` definition's), no new
+`FunId`. Whether it is user-provided is a property of the first declaration, decided at the class's closing brace
+(`CtorInfo.user`, `AssignInfo.user`, `ClassInfo.userDtor`, so triviality, aggregates, implicit-lifetime, the value-initialization marks
+of S83, S65's `Env.userInit` and vacuous initialization are what the declaration gives). The definition is the implicit one, at its
+point ([dcl.fct.def.default]/5): a default constructor and a destructor as user-written ones with empty bodies ([class.default.ctor]/4,
+[class.dtor]/13; `elabMethod`'s normal path with no mem-initializers and no statements), a copy constructor and a copy assignment
+operator by `copyCtorDef` and `assignDef`, the definitions `elabClass` gives implicitly declared and in-class defaulted ones (moved out of
+`elabClass` unchanged; C++ `synthCopyCtor`, `synthAssign`), their parameter the variable `param(fn, 0)` as theirs (the definition binds
+no names). Ill-formed where that definition would be deleted (the class's `outDefaultDeleted`, `outDtorDeleted`, `outCopyDeleted`,
+`outAssignDeleted`, computed at the closing brace by the rules of [class.default.ctor]/2, [class.dtor]/7, [class.copy.ctor]/10 and
+[class.copy.assign]/7 with S60's variant-member rules, those for `X&` only where the class declares such a function), where the parameter
+is `const X&` and the implicitly declared one's `X&` ([dcl.fct.def.default]/2's last bullet; `copyConst`, `assignConst`), for a function
+that is not a special member (/1) and for a copy assignment operator of another type (/2); `Env.defined` gets it at the end of the
+definition. A deleted definition of a member function outside its class is never its first declaration (ill-formed, /4); one of a
+function that is not a member is the first declaration or ill-formed (`FunSig.deleted`, kept by its redeclarations, implicitly inline;
+a later definition is [basic.def.odr]/1's redefinition). No event, read or schema field.
+
 ## 4. Types and expressions: three relations
 
 ```
@@ -4268,6 +4290,14 @@ S75 [D] on objects created within the evaluation: one outside its lifetime there
 (`NotConstant.operation`); an object whose lifetime did not begin within the evaluation is within it ([expr.const.core]/9's specific
 instance).
 
+**[I]** (S86; docs/UNCLEAR.md's [dcl.fct.def.default]/3, [class.dtor]/9 entry) A special member function explicitly defaulted after its
+first declaration is constexpr only if declared `constexpr`, every declaration then saying so ([dcl.fct.def.default]/3 and its note,
+CWG2570's intent; [dcl.constexpr]/1), not by [class.dtor]/9's "A defaulted destructor is a constexpr destructor" or [class.default.ctor]/4's
+and [class.copy.ctor]/13's "The implicitly-defined ... constructor is constexpr": `CtorInfo.constexpr`, `AssignInfo.constexpr` and
+`ClassInfo.dtorConstexpr` are the class's declaration's, so `Env.callWhy` calls one without the specifier not constexpr, such a
+destructor keeps the class out of `Env.literal` and in `Consts.userDtors` (Clang and GCC agree). Declared `constexpr`, the constant mode
+runs it as any constexpr special member (`constCtor`, `constDtor`, `constMember`: the implicit definition at its point, `Env.defined`).
+
 **[D]** (S85) The constant mode's result object of a class prvalue (`Eval.constEvalObj`; C++ `lang::constEvalObj`) begins with the
 padding state of the storage the folded initialization runs in at run time (`Eval.resultPad`): zero for a variable with static storage
 duration (`run`'s allocations: namespace scope, static data members, block variables declared `static`; [basic.start.static]/2 with 9.1's
@@ -6362,6 +6392,27 @@ Destructors and the end of lifetimes (`destroyObj`, `fullExprD` and `destroyAll`
   missed one; since S81), and in the reference a default member initializer `A a{};` with S65's mark (an internal stop; since S65).
   No event, read or schema field; every earlier outcome, message, layout and log unchanged (the snapshot of both tools compared after
   each step). No compiler deviation found.
+- **[D]** (S86) Special member functions explicitly defaulted after their first declaration and deleted definitions that are not
+  members ([dcl.fct.def.default], [dcl.fct.def.delete]; 3's and 9.2's S86 [D] and [I]). What runs: `S::S() = default;` (the draft's
+  `nontrivial1`), `S::S(const S&) = default;`, `S::S(S&) = default;` (/4's example), `S& S::operator=(const S&) = default;` (and `S&`),
+  `S::~S() = default;`, each with `constexpr` on both declarations in constant expressions and constant destruction; their consequences as
+  user-provided functions (no zero-initialization in value-initialization, `eb-out-default-value-init*.cpp`; a jump past an automatic
+  variable ill-formed; not trivially copyable, a union with such a member has a deleted copy constructor; an aggregate whose destructor is
+  so defaulted is not an implicit-lifetime class, `ub-out-default-aggregate-dtor-implicit-lifetime.cpp`); a function that is not a member
+  defined as deleted at namespace scope, by a qualified name, in a linkage-specification, `static`, with `= delete ( unevaluated-string )`
+  (S86's first commit: the in-class form too, a false ill-formed report before), in overload sets where it is not selected; a call that
+  selects it is ill-formed ([dcl.fct.def.delete]/2, also through argument-dependent lookup, a using-declaration, a block-scope
+  declaration and in an unevaluated operand). What is ill-formed, with the rule in the message: [dcl.fct.def.default]/1, /2, /5 (the
+  implicit definition deleted), [dcl.fct.def.delete]/4 (members outside their class, `void f(); void f() = delete;`, `void N::f() =
+  delete;`), [dcl.fct.def.general]/2 (a deleted or defaulted definition in a block), [basic.start.main]/3 (`main` deleted), and
+  [dcl.constexpr]/1's agreement. What stops: a defaulted assignment operator with a ref-qualifier (`later-out-default-assign-ref-qualifier.cpp`,
+  as in the class), the address of a deleted function (pointers to functions stop). The check of [class.dtor]/13, /14 on a user-provided
+  destructor's definition (a subobject whose destructor is deleted or inaccessible) moved from the class's closing brace to the definition
+  (`ClassInfo.dtorDestroysUnusable`), where the draft's invocations are; a destructor declared and never defined is still called ill-formed
+  at the end ("declared but not defined", an earlier simplification of [basic.def.odr]/12, MODEL's Next). No event, read or schema field;
+  every earlier outcome, message, layout and log unchanged (no earlier test reached the four stops; the snapshot of both tools compared
+  after each step). Catalogue: `deleted-definition-not-first-declaration` (GCC, 6 probes), `deleted-definition-block-scope` (GCC), probe 3
+  of `unevaluated-string-numeric-escape` (GCC).
 - **[D]** (S85) The padding of folded forms ([dcl.constexpr]/4, [basic.indet]/1, [basic.start.static]/2, [dcl.init.general]/5, /8;
   9.1's and 9.2's S85 [D]s and [I]s). What runs: a read through `unsigned char` of a padding byte of an object initialized through the
   constant mode: an automatic constexpr object (zero after a value-initialization the constant evaluation performed, `return S();`,

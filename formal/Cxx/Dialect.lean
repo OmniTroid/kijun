@@ -1244,6 +1244,16 @@ def catalogue : List Entry := [
     behavior := "GCC 16 rejects both, calling the conversion from `int` to `unsigned char:3` narrowing (it does not for the same member of a class that is not a union); Clang accepts them, the bit-field holding 1."
     switch := none
     clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "deleted-definition-not-first-declaration", kind := .extension, rules := ["[dcl.fct.def.delete]/4", "[class.mem.general]/9"]
+    standard := "A deleted definition of a function shall be its first declaration; a member function's first declaration is in its class, so a deleted definition outside it is ill-formed: /4's example `sometype::sometype() = delete;` (probe 1), `void S::f() = delete;` (2), `S::~S() = delete;` (3), `S& S::operator=(const S&) = delete;` (4); so are `void f(); void f() = delete;` (5) and `namespace N { void f(); } void N::f() = delete;` (6) (S86)."
+    behavior := "GCC 16 accepts them all; Clang rejects them (\"deleted definition must be first declaration\")."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "deleted-definition-block-scope", kind := .extension, rules := ["[dcl.fct.def.general]/2", "[dcl.fct.def.delete]/1"]
+    standard := "A function shall be defined only in namespace or class scope, and a deleted definition is a function definition: `void g() = delete;` in a block is ill-formed (S86)."
+    behavior := "GCC 16 accepts it; Clang rejects it."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
   { id := "unevaluated-string-numeric-escape", kind := .extension, rules := ["[lex.string.uneval]/2", "[dcl.pre]/12"]
     standard := "An unevaluated-string that contains a numeric-escape-sequence or a conditional-escape-sequence is ill-formed; a static_assert-message that is a string-literal without an encoding-prefix is one: `static_assert(true, \"\\x41\");` (probe 1) and `static_assert(true, \"\\101\");` (probe 2) are ill-formed; so is the unevaluated-string of a deleted-function-body ([dcl.fct.def.general]/1), `S() = delete(\"\\x41\");` (probe 3, S86)."
     behavior := "GCC 16 accepts them; Clang rejects them."

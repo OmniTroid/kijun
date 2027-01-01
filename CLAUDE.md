@@ -176,7 +176,8 @@ DESIGN.md, build order).
   padding, with objects of class types created over bytes with values (S81, below); and bit-fields wider than their type (S82, below); and
   the padding of value-initialized objects, every such zero-initialization marked by semantic analysis (S83, below); and the padding of
   objects created over bytes, with S82's after-store stop named (S84, below); and the padding of folded forms, with the bytes of records
-  of the dynamic type opaque (S85, below).
+  of the dynamic type opaque (S85, below); and special member functions defaulted outside their class, with deleted functions that are
+  not members (S86, below).
   `tests/run/run.py` checks each
   program's result against its expectation and against binaries built by the
   compilers.
@@ -2661,21 +2662,59 @@ DESIGN.md, build order).
   object's padding) and [class.copy.elision]/1 with [class.copy.ctor]/14 (a copy from a local in a constant evaluation); updated, the
   [basic.indet]/1 initialized-padding and [class.copy.assign]/12 entries; rechecked 2027-01-01 (revision 121c, issues up to CWG3270, no
   change, compilers unchanged): the ended-storage and partly reused entries, CWG3024, [expr.add]/6 (CWG1701), [expr.assign]/2 (P1839).
-- Next: first what stays of object representations: pointer arithmetic through `char*` and `unsigned char*` into an object's representation if the draft settles
+- Special member functions defaulted outside their class, and deleted functions that are not members (S86, MODEL.md 3, 9.2 and 14,
+  DESIGN.md step 5). Step 1's bug (its own commit, both tools): a deleted-function-body with an unevaluated-string in a class, `void f()
+  = delete("no");` (also of constructors, destructors and assignment operators), was called ill-formed ("expected ';'"); now
+  `Parse.deleteReason` (C++ `deleteReason`), the unevaluated-string without an encoding-prefix ([lex.string.uneval]/1) and without numeric
+  or conditional escape sequences (/2). Both parsers take `= default ;` and the deleted-function-body after the declarator of a
+  constructor, destructor, `operator=` and other member function defined outside its class, and the deleted-function-body after a
+  function that is not a member at namespace scope, by a qualified name and in a linkage-specification (`Parse.specialBody`,
+  `freeSpecialBody`; S62's four stops gone): `FunDef.defaulted`, `.deleted` (C++ the same), `body := some []`, no block scope, no event,
+  read or schema field; ill-formed with the rule in the message: a deleted or defaulted definition in a block ([dcl.fct.def.general]/2),
+  `= default` on a function that is not a member ([dcl.fct.def.default]/1), `main` deleted ([basic.start.main]/3). Semantic analysis: the
+  definition names its declaration's function (`Env.methodKey`, factored out of `elabMethod`; no new `FunId`); user-provided is the first
+  declaration's, decided at the closing brace, so triviality, aggregates, implicit-lifetime, S83's marks, S65's `Env.userInit` and vacuous
+  initialization are unchanged; the implicit definition at the point ([dcl.fct.def.default]/5): a default constructor and a destructor as
+  user-written ones with empty bodies ([class.default.ctor]/4, [class.dtor]/13), a copy constructor and a copy assignment operator by
+  `copyCtorDef` and `assignDef` (the definitions of implicitly declared ones, moved out of `elabClass` unchanged; C++ `synthCopyCtor`,
+  `synthAssign`), ill-formed where deleted (`ClassInfo.outDefaultDeleted`, `outDtorDeleted`, `outCopyDeleted`, `outAssignDeleted`: the
+  rules of [class.default.ctor]/2, [class.dtor]/7, [class.copy.ctor]/10, [class.copy.assign]/7 with S60's variant-member rules, computed
+  at the closing brace, those for `X&` only where the class declares such a function), for /2's `const X&` where the implicit one takes
+  `X&` (`copyConst`, `assignConst`), for a function that is not special (/1) and for another type (/2); `Env.defined` from its end.
+  [dcl.fct.def.delete]/4: a member's deleted definition outside its class, `void f(); void f() = delete;` and `void N::f() = delete;`
+  ill-formed; `FunSig.deleted` (C++ the same), decided by the first declaration, kept by redeclarations, implicitly inline; a later
+  definition a redefinition ([basic.def.odr]/1); a call selecting one ill-formed ([dcl.fct.def.delete]/2, `Env.selectedOk`: through
+  argument-dependent lookup, a using-declaration, a block-scope declaration, in an unevaluated operand), an overload set with one not
+  selected fine. [class.dtor]/13, /14's check on a user-provided destructor's subobjects moved from the closing brace to its definition
+  (`ClassInfo.dtorDestroysUnusable`). [I] (docs/UNCLEAR.md's [dcl.fct.def.default]/3, [class.dtor]/9 entry; CWG2570's note) such a
+  special member is constexpr only if declared `constexpr` (Clang and GCC agree), not by [class.dtor]/9, [class.default.ctor]/4,
+  [class.copy.ctor]/13; declared so, the constant mode runs it (`static_assert`, constant destruction). The machine needed nothing new.
+  Every earlier outcome, message, layout and log of both tools is unchanged (no earlier test reached the stops; the snapshot compared after
+  each step). Tests: 20 run (`out-default-*.cpp`, `deleted-free-*.cpp`, `deleted-reason-member.cpp`; Clang 21.1.8 and GCC 16.2.0 agree at
+  -O0 and -O2, no sanitizer report), 3 eb-, 1 ub-, 41 ill-, 1 later- (`later-out-default-assign-ref-qualifier.cpp`).
+  `Formal/OutDefault.lean` (`specialBody_nil`, `specialBody_other`, `freeSpecialBody_other`, `deleteReason_other`, `funDef_plain`,
+  `methodKey_flags`, `methodKey_ctor`, `methodKey_dtor`, `selectedOk_deleted`, `selectedOk_plain`, `redeclared_deleted`,
+  `copyCtorDef_classes`, `assignDef_classes`) proves the cheap properties; `constInit_mono` and every other proof hold. Catalogue:
+  `deleted-definition-not-first-declaration` (GCC, 6 probes), `deleted-definition-block-scope` (GCC), probe 3 of
+  `unevaluated-string-numeric-escape` (GCC). docs/UNCLEAR.md: new, [dcl.fct.def.default]/3 with [class.dtor]/9; rechecked 2027-01-01
+  (revision 121c, issues up to CWG3270, no change, compilers unchanged): the ended-storage and partly reused entries, CWG3024,
+  [expr.add]/6 (CWG1701), [expr.assign]/2 (P1839), CWG1634.
+- Next: first what stays of object representations, beginning with the one item the draft does not block: a union's padding after
+  the machine's own steps (its members' initialization from `{}` in an aggregate initialization, and a union's bytes after its active
+  member changes, `later-repr-read-padding-folded-union-active-member-changed.cpp`); then pointer arithmetic through `char*` and
+  `unsigned char*` into an object's representation if the draft settles
   [expr.add]/6 (CWG1701; `later-repr-arithmetic-into-int.cpp`, and with it the bytes of a union beyond its active member and a padding
   byte after byte 0, which only arithmetic reaches), modifications through `char` and `unsigned char` of another type if P1839 lands
   ([expr.assign]/2; `later-repr-write-int.cpp`), the bytes of pointers (provenance, byte-level memory: `later-repr-read-pointer.cpp`,
   `later-operator-new-non-allocating-class-padding-over-pointer.cpp`), the storage of an object whose lifetime ended and padding in
   storage a placement new-expression reused if the draft gives them values
   (`later-operator-new-non-allocating-after-pseudo-destructor-read.cpp`, `later-operator-new-non-allocating-class-over-ended-storage.cpp`,
-  `later-operator-new-non-allocating-class-padding-over-ended-object.cpp`, `later-repr-read-padding-reused-storage.cpp`), a union's padding
-  after the machine's own steps (its members' initialization from `{}` in an aggregate initialization); S82's stops: the extra bits of a
+  `later-operator-new-non-allocating-class-padding-over-ended-object.cpp`, `later-repr-read-padding-reused-storage.cpp`); S82's stops: the extra bits of a
   bit-field wider than its type after a store if the draft gives them a value (`later-bit-field-wide-repr-extra-bits-after-store.cpp`,
   `-after-copy.cpp`), and widths of 128 or more (`later-bit-field-wide-128.cpp`) if a policy entry for the 128-bit T' and a 128-bit
-  integer type enter the subset; a constructor defaulted outside its class (user-provided, so no zero-initialization: a stop today); the
+  integer type enter the subset; the
   padding of a temporary a reference extends where no step set it, if the draft settles its storage duration (CWG1634:
-  `later-repr-read-padding-folded-reference-temporary-user-constructor.cpp`), and a union's bytes after its active member changes
-  (`later-repr-read-padding-folded-union-active-member-changed.cpp`); the bytes of records of the dynamic type with pointers' bytes
+  `later-repr-read-padding-folded-reference-temporary-user-constructor.cpp`); the bytes of records of the dynamic type with pointers' bytes
   (`later-repr-read-record-*.cpp`, `later-repr-read-padding-folded-polymorphic.cpp`); and, if another stop needs it, a reason on each
   not-known padding range (S84 gave one to the wide bit-field's); then
   what of S70's stops S76 leaves: an object the maximal array would end beyond its first element and unions among the objects a creation ends

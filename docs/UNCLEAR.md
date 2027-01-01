@@ -817,7 +817,7 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
   still revision 121c, issues up to CWG3270, no issue on partial reuse; compilers unchanged (21.1.8, 16.2.0), probes not rerun; kijun
   keeps its stops.
   partly (`tests/run/ub-operator-new-non-allocating-subobject-other-type-block-exit.cpp`), and `p.a` then stops as after the placement;
-  kijun keeps the stop. Rechecked in S85 (2027-01-01): still revision 121c (issues up to CWG3270), no issue on it, still not decided; compilers unchanged (Clang 21.1.8, GCC 16.2.0), probes not rerun.
+  kijun keeps the stop. Rechecked in S85 (2027-01-01): still revision 121c (issues up to CWG3270), no issue on it, still not decided; compilers unchanged (Clang 21.1.8, GCC 16.2.0), probes not rerun. Rechecked in S86 (2027-01-01): still revision 121c (issues up to CWG3270), no change; compilers unchanged (21.1.8, 16.2.0), probes not rerun.
 
 ### [basic.life]/2, [intro.object]/8: does a reuse of storage at the address of a base class subobject of zero size end its lifetime?
 
@@ -950,7 +950,7 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
   sequence can be indexed, as `memcpy` needs) is the open question. kijun keeps the stop (since S80 also
   `tests/run/later-repr-arithmetic-into-int.cpp`); reads of byte 0 now run (the entry on char access above). Rechecked in S81
   (2026-12-31): still no P1839 wording, the CWG list unchanged (revision 121c, issues up to CWG3270, CWG1701 open); kijun keeps the
-  stop; compilers unchanged, probes not rerun. Rechecked in S82 (2027-01-01): still revision 121c (issues up to CWG3270), CWG1701 still open, no P1839 wording in the tracked draft; compilers unchanged (21.1.8, 16.2.0), probes not rerun; kijun keeps its reading. Rechecked in S83 (2027-01-01): still revision 121c (issues up to CWG3270), CWG1701 still open, no P1839 wording; compilers unchanged, probes not rerun. Rechecked in S84 (2027-01-01): still revision 121c (issues up to CWG3270), CWG1701 still open, no P1839 wording; compilers unchanged, probes not rerun. Probes: `tests/unclear/expr-add-6-char-arithmetic.{1,2}.cpp`. Rechecked in S85 (2027-01-01): still revision 121c (issues up to CWG3270), CWG1701 still open; compilers unchanged (Clang 21.1.8, GCC 16.2.0), probes not rerun.
+  stop; compilers unchanged, probes not rerun. Rechecked in S82 (2027-01-01): still revision 121c (issues up to CWG3270), CWG1701 still open, no P1839 wording in the tracked draft; compilers unchanged (21.1.8, 16.2.0), probes not rerun; kijun keeps its reading. Rechecked in S83 (2027-01-01): still revision 121c (issues up to CWG3270), CWG1701 still open, no P1839 wording; compilers unchanged, probes not rerun. Rechecked in S84 (2027-01-01): still revision 121c (issues up to CWG3270), CWG1701 still open, no P1839 wording; compilers unchanged, probes not rerun. Probes: `tests/unclear/expr-add-6-char-arithmetic.{1,2}.cpp`. Rechecked in S85 (2027-01-01): still revision 121c (issues up to CWG3270), CWG1701 still open; compilers unchanged (Clang 21.1.8, GCC 16.2.0), probes not rerun. Rechecked in S86 (2027-01-01): still revision 121c (issues up to CWG3270), no change; compilers unchanged (21.1.8, 16.2.0), probes not rerun.
 
 ### [intro.object]/14, [new.delete.placement]/2: what is "the returned region of storage" of the non-allocating form, and what does it return when it creates no object?
 
@@ -1358,7 +1358,7 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
   probes not rerun; kijun keeps its stop. Rechecked in S80 (2026-12-31): still revision 121c (issues up to
   CWG3270), CWG3024 still open; compilers unchanged (21.1.8, 16.2.0), probes not rerun; kijun keeps its stop. Rechecked in S81
   (2026-12-31): still revision 121c (issues up to CWG3270), CWG3024 still open, compilers unchanged, probes not rerun; kijun keeps
-  its stop. Rechecked in S82 (2027-01-01): still revision 121c (issues up to CWG3270), CWG3024 still open; compilers unchanged (21.1.8, 16.2.0), probes not rerun; kijun keeps its reading. Rechecked in S83 (2027-01-01): still revision 121c (issues up to CWG3270), CWG3024 still open; compilers unchanged, probes not rerun. Rechecked in S84 (2027-01-01): still revision 121c (issues up to CWG3270), CWG3024 still open; compilers unchanged, probes not rerun. Probes: `tests/unclear/dcl-align-1-reference.{1,2}.cpp`. Rechecked in S85 (2027-01-01): still revision 121c (issues up to CWG3270), CWG3024 still open; compilers unchanged (Clang 21.1.8, GCC 16.2.0), probes not rerun.
+  its stop. Rechecked in S82 (2027-01-01): still revision 121c (issues up to CWG3270), CWG3024 still open; compilers unchanged (21.1.8, 16.2.0), probes not rerun; kijun keeps its reading. Rechecked in S83 (2027-01-01): still revision 121c (issues up to CWG3270), CWG3024 still open; compilers unchanged, probes not rerun. Rechecked in S84 (2027-01-01): still revision 121c (issues up to CWG3270), CWG3024 still open; compilers unchanged, probes not rerun. Probes: `tests/unclear/dcl-align-1-reference.{1,2}.cpp`. Rechecked in S85 (2027-01-01): still revision 121c (issues up to CWG3270), CWG3024 still open; compilers unchanged (Clang 21.1.8, GCC 16.2.0), probes not rerun. Rechecked in S86 (2027-01-01): still revision 121c (issues up to CWG3270), no change; compilers unchanged (21.1.8, 16.2.0), probes not rerun.
 
 ### [dcl.align]/4, /6: does a declaration whose only alignment-specifier is `alignas(0)` "have an alignment-specifier" for /6?
 
@@ -1508,7 +1508,7 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
   wording, CWG list unchanged.
 - **Status**: candidate Core issue (the congruence bullets of CWG2901, CD7, applied to char access; P1839 not adopted). CWG list read
   2026-12-31 (revision 121c, dated 2026-12-10, issues up to CWG3270): no issue on it; related CWG350 (open, signed char and object
-  representations), CWG1701 (open, "Array vs sequence in object representation"). Rechecked in S82 (2027-01-01): still revision 121c (issues up to CWG3270), no issue on char access, no P1839 wording for [expr.assign]/2 (CWG350, CWG1701 open); compilers unchanged (21.1.8, 16.2.0), probes not rerun; kijun keeps its reading. Rechecked in S83 (2027-01-01): still revision 121c (issues up to CWG3270), no P1839 wording for [expr.assign]/2; compilers unchanged, probes not rerun. Rechecked in S84 (2027-01-01): still revision 121c (issues up to CWG3270), no P1839 wording for [expr.assign]/2; compilers unchanged, probes not rerun. Probes: `tests/unclear/conv-lval-3-char-access.{1,2,3}.cpp`. Rechecked in S85 (2027-01-01): still revision 121c (issues up to CWG3270), no P1839 wording in the tracked draft; compilers unchanged (Clang 21.1.8, GCC 16.2.0), probes not rerun.
+  representations), CWG1701 (open, "Array vs sequence in object representation"). Rechecked in S82 (2027-01-01): still revision 121c (issues up to CWG3270), no issue on char access, no P1839 wording for [expr.assign]/2 (CWG350, CWG1701 open); compilers unchanged (21.1.8, 16.2.0), probes not rerun; kijun keeps its reading. Rechecked in S83 (2027-01-01): still revision 121c (issues up to CWG3270), no P1839 wording for [expr.assign]/2; compilers unchanged, probes not rerun. Rechecked in S84 (2027-01-01): still revision 121c (issues up to CWG3270), no P1839 wording for [expr.assign]/2; compilers unchanged, probes not rerun. Probes: `tests/unclear/conv-lval-3-char-access.{1,2,3}.cpp`. Rechecked in S85 (2027-01-01): still revision 121c (issues up to CWG3270), no P1839 wording in the tracked draft; compilers unchanged (Clang 21.1.8, GCC 16.2.0), probes not rerun. Rechecked in S86 (2027-01-01): still revision 121c (issues up to CWG3270), no change; compilers unchanged (21.1.8, 16.2.0), probes not rerun.
 
 ### [basic.life]/2, [intro.object]/3, /4: do the elements of an array of unsigned char providing storage for an object end their lifetimes, and may they be read then?
 
@@ -1552,7 +1552,7 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
   still revision 121c (dated 2026-12-10), issues up to CWG3270, no issue on it (CWG2821, review, "Lifetime, zero-initialization, and
   dynamic initialization", is about when a statically zero-initialized variable's lifetime begins); kijun keeps the stop.
 - **Status**: candidate Core issue. CWG list read 2026-12-31 (revision 121c): no issue; related CWG3219 (open, acquiring value representations
-  and indeterminate values), CWG2960 (open, discontiguous object lifetime). Rechecked in S82 (2027-01-01): still revision 121c (issues up to CWG3270), no issue on the bytes of ended storage or padding in reused storage (CWG3219, CWG2960 open); not decided; compilers unchanged (21.1.8, 16.2.0), probes not rerun; kijun keeps its reading. Rechecked in S83 (2027-01-01): still revision 121c (issues up to CWG3270), CWG3219 and CWG2960 still open; not decided; compilers unchanged, probes not rerun. Rechecked in S84 (2027-01-01): still revision 121c (issues up to CWG3270), CWG3219 and CWG2960 still open; not decided. S84 probed it again for the padding of a created class: an S created where an S whose lifetime an explicit destructor call ended is (S76's exact object), then an unsigned char over its padding byte (`tests/run/later-operator-new-non-allocating-class-padding-over-ended-object.cpp`): Clang 21.1.8 and GCC 16.2.0 exit 7 at -O0 and -O2 (the byte read 0, the old padding), no sanitizer report; kijun stops (the root's padding state not known after the end of a lifetime, `padKnown`). Probes: `tests/unclear/basic-life-2-ended-storage-bytes.{1,2}.cpp`. Rechecked in S85 (2027-01-01): still revision 121c (issues up to CWG3270), no issue on the bytes of ended storage or padding in reused storage, still not decided; compilers unchanged (Clang 21.1.8, GCC 16.2.0), probes not rerun.
+  and indeterminate values), CWG2960 (open, discontiguous object lifetime). Rechecked in S82 (2027-01-01): still revision 121c (issues up to CWG3270), no issue on the bytes of ended storage or padding in reused storage (CWG3219, CWG2960 open); not decided; compilers unchanged (21.1.8, 16.2.0), probes not rerun; kijun keeps its reading. Rechecked in S83 (2027-01-01): still revision 121c (issues up to CWG3270), CWG3219 and CWG2960 still open; not decided; compilers unchanged, probes not rerun. Rechecked in S84 (2027-01-01): still revision 121c (issues up to CWG3270), CWG3219 and CWG2960 still open; not decided. S84 probed it again for the padding of a created class: an S created where an S whose lifetime an explicit destructor call ended is (S76's exact object), then an unsigned char over its padding byte (`tests/run/later-operator-new-non-allocating-class-padding-over-ended-object.cpp`): Clang 21.1.8 and GCC 16.2.0 exit 7 at -O0 and -O2 (the byte read 0, the old padding), no sanitizer report; kijun stops (the root's padding state not known after the end of a lifetime, `padKnown`). Probes: `tests/unclear/basic-life-2-ended-storage-bytes.{1,2}.cpp`. Rechecked in S85 (2027-01-01): still revision 121c (issues up to CWG3270), no issue on the bytes of ended storage or padding in reused storage, still not decided; compilers unchanged (Clang 21.1.8, GCC 16.2.0), probes not rerun. Rechecked in S86 (2027-01-01): still revision 121c (issues up to CWG3270), no change; compilers unchanged (21.1.8, 16.2.0), probes not rerun.
 
 ### [basic.start.static]/2, [basic.indet]/1: what are the padding bits of a constant-initialized object with static storage duration?
 
@@ -1928,3 +1928,36 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
 - **Status**: candidate Core issue (small). CWG list read 2027-01-01 (revision 121c): no issue; related CWG2485 (CD7, "Bit-fields in
   integral promotions"), CWG2950 (open, value preservation in enumeration vs. integer bit-fields). Probe:
   `tests/unclear/conv-prom-5-wide-bit-field.1.cpp`.
+
+### [dcl.fct.def.default]/3, [class.dtor]/9, [class.default.ctor]/4, [class.copy.ctor]/13: is a special member function explicitly defaulted after its first declaration constexpr?
+
+- **Wording**: [dcl.fct.def.default]/3: "A function explicitly defaulted on its first declaration is implicitly inline, and is
+  implicitly constexpr if it is constexpr-suitable. [Note: Other defaulted functions are not implicitly constexpr.]" (the note
+  is CWG2570's). /5: "A user-provided explicitly-defaulted function (i.e., explicitly defaulted after its first declaration) is
+  implicitly defined at the point where it is explicitly defaulted". Against that, [class.dtor]/9: "A defaulted destructor is a
+  constexpr destructor."; [class.default.ctor]/4: "The implicitly-defined default constructor is constexpr."; [class.copy.ctor]/13:
+  "The implicitly-defined constructor is constexpr."; and [class.copy.assign]'s counterpart; each says so of every defaulted (or
+  implicitly-defined) function, those defaulted after their first declaration included. Readings: (a) /3 and its note: such a
+  function is constexpr only if declared `constexpr`, and then every declaration says so ([dcl.constexpr]/1); (b) the special
+  members' paragraphs: it is constexpr whatever its declarations say, so `struct S { ~S(); }; S::~S() = default;` has a literal
+  type and `S::S() = default;` can be called in constant expressions.
+- **kijun**: (a), by CWG2570's intent (MODEL.md 9.2's S86 [I]): `CtorInfo.constexpr`, `AssignInfo.constexpr` and
+  `ClassInfo.dtorConstexpr` are the declaration's in the class, the explicitly-defaulted definition only checked against it
+  (`elabMethod`, [dcl.constexpr]/1); so `Env.callWhy` calls such a function not constexpr, `Env.literal` does not count such a
+  destructor, and `Consts.userDtors` holds the class (`tests/run/ill-out-default-not-constexpr-*.cpp`). Declared `constexpr` on
+  both declarations, they are constexpr (`tests/run/out-default-constexpr-*.cpp`).
+- **Clang** (clang version 21.1.8, `-std=c++2c -pedantic-errors`): probe 1 (a default constructor in a static_assert) rejected,
+  `error: static assertion expression is not an integral constant expression` (note: "non-constexpr constructor 'S' cannot be
+  used in a constant expression"); probe 2 (a destructor in a constant evaluation) rejected, the same error (note:
+  "non-constexpr function '~S' cannot be used in a constant expression"); probe 3 (a constexpr variable) rejected, `error:
+  constexpr variable cannot have non-literal type 'const S'` (note: "'S' is not literal because its destructor is not
+  constexpr"); probe 4 (a copy constructor) rejected, `error: constexpr variable 'b' must be initialized by a constant
+  expression`; probe 5 (a copy assignment operator) rejected, `error: static assertion expression is not an integral constant
+  expression`.
+- **GCC** (g++ (GCC) 16.2.0, same flags): probes 1, 2 and 5 rejected, `error: non-constant condition for static assertion`
+  (probe 2: "call to non-'constexpr' function 'S::~S()'"); probe 3 rejected, `error: the type 'const S' of 'constexpr' variable
+  'g' is not literal`; probe 4 rejected, `error: call to non-'constexpr' function 'S::S(const S&)'`.
+- Clang and GCC agree with each other and with kijun's reading (a).
+- **Status**: CWG2570 (CD7) added /3's note with intent (a), but left [class.dtor]/9, [class.default.ctor]/4, [class.copy.ctor]/13
+  and [class.copy.assign] saying (b): candidate Core issue (the CWG list, revision 121c with issues up to CWG3270, has none on it;
+  checked 2027-01-01). Probes: `tests/unclear/dcl-fct-def-default-3-out-of-class-constexpr.{1,...,5}.cpp`.

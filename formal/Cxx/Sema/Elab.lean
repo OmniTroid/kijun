@@ -1548,6 +1548,25 @@ structure ClassInfo where
   defaultBlocked : List Nat := []
   defaultBlockedV : List ClassId := []
   dtorBlocked : Bool := false
+  /-- [class.dtor]/13, /14: a user-provided destructor's definition calls the destructor of a subobject that is deleted or
+  inaccessible (the direct non-variant members other than anonymous unions and the base class subobjects), which makes the
+  program ill-formed where the destructor is defined (S86; before, at the closing brace, also for a destructor never defined,
+  a false ill-formed report). -/
+  dtorDestroysUnusable : Bool := false
+  /-- S86: what an explicitly-defaulted definition of a special member function the class declares in its
+  member-specification would be, where it is explicitly defaulted after its first declaration ([dcl.fct.def.default]/5: it is
+  implicitly defined there, and ill-formed if that definition is deleted): its default constructor deleted
+  ([class.default.ctor]/2), its destructor deleted ([class.dtor]/7), its copy constructor deleted with a parameter `const X&`
+  and with `X&` ([class.copy.ctor]/10; the latter computed only if the class declares a copy constructor taking `X&`), the
+  implicitly declared copy constructor's parameter `const X&` (/7; `[dcl.fct.def.default]/2`'s last bullet), the implicitly
+  declared copy assignment operator's too ([class.copy.assign]/2) and its copy assignment operator deleted with a parameter
+  `const X&` and with `X&` (/7; each computed only where the class declares one). -/
+  outDefaultDeleted : Bool := false
+  outDtorDeleted : Bool := false
+  outCopyDeleted : Bool × Bool := (false, false)
+  copyConst : Bool := true
+  assignConst : Bool := true
+  outAssignDeleted : Bool × Bool := (false, false)
   /-- It has a user-declared constructor ([dcl.init.aggr]/1), and a user-provided default
   constructor, so value-initialization does not zero it ([dcl.init.general]/9). -/
   userCtors : Bool := false
@@ -1662,6 +1681,9 @@ structure FunSig where
   /-- Declared `constexpr` ([dcl.constexpr]/2): a constexpr function, as its first declaration says, and every
   declaration of it must (/1; S51). -/
   constexpr : Bool := false
+  /-- S86: defined as deleted ([dcl.fct.def.delete]/1), which only its first declaration can be (/4): a construct that
+  designates it, other than to declare it, is ill-formed (/2); kept by its redeclarations (`FunSig.redeclared`). -/
+  deleted : Bool := false
 
 /-- [dcl.link]/5: the language linkage a declaration in a linkage-specification (`inSpec`) gives a
 function: C language linkage only if its name has external linkage (`internal` false). -/
@@ -2193,6 +2215,11 @@ structure R where
   bit : Option Nat := none
 
 def err {α : Type} (env : Env) (msg : String) : Except Err α := .error s!"line {env.line}: {msg}"
+
+/-- S86: [dcl.fct.def.delete]/2: a call that selects a deleted function that is not a member is ill-formed (in an unevaluated operand
+too, its note); one that selects another is not affected, whatever else the overload set holds. -/
+def Env.selectedOk (env : Env) (sig : FunSig) (n : String) : Except Err Unit :=
+  if sig.deleted then err env s!"the function '{n}' is deleted" else pure ()
 
 /-- [expr.type]/2: the const of a prvalue whose type is initially `const t` (`c`): kept for a class type,
 dropped for the other types (non-class, non-array; the subset has no prvalue of array type). -/
@@ -7879,7 +7906,9 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
         | some i =>
           match viable[i]? with
           | none => err env "internal: the selected function"
-          | some (sig, _) =>
+          | some (sig, _) => do
+          -- [dcl.fct.def.delete]/2: the function selected is deleted (S86; in an unevaluated operand too, its note)
+          env.selectedOk sig n
           -- [expr.call]/15: a prvalue result has a complete type
           if !(match sig.ret with | .classT _ => env.complete sig.ret | _ => true) then
             err env s!"'{n}' returns an incomplete class type"
@@ -10184,6 +10213,115 @@ def Env.variantCopyNontrivial (env : Env) (isUnion : Bool) (ms : List MemberInfo
     | .classT id => !(((env.cls? id).map (·.trivialCopy)).getD true)
     | _ => false
 
+/-- A copy constructor that is not trivial and not deleted, implicitly declared or defaulted, copies member by member
+([class.copy.ctor]/15): the definition of `c` of the complete class `info`, whose subobjects are copied in the contexts `senv`
+gives; S86: out of `elabClass`, for a copy constructor defaulted outside its class too ([dcl.fct.def.default]/5: implicitly
+defined at the point where it is explicitly defaulted). -/
+def copyCtorDef (senv : MemberInfo → ClassId → Env) (info : ClassInfo) (abstract : Bool) (line : Nat) (env : Env) (c : CtorInfo) :
+    Except Err Env := do
+  let cty : Ty := .classT info.id
+  let vinit := info.vinit
+  let layout := info.layout
+  -- the parameter, `X&` or `const X&`, names the object copied from ([class.copy.ctor]/15): a
+  -- variable no event declares, keyed by its function and position
+  let (env, pid) := env.declareVar (.param c.fn 0)
+  let pc := match c.params with | [Ty.ref k _] => k | _ => true
+  let src : TExpr := .refGlv (.load (.ptr pc cty) (.var (.var pid) false))
+  let rec copyElem (cenv : Env) (fuel : Nat) (t : Ty) (x : TExpr) (path : List Nat) : Except Err Inits :=
+    match fuel with
+    | 0 => err env "objects nested too deeply"
+    | fuel + 1 =>
+      match t with
+      | .ref c rt => pure [(path, .load (.ptr c rt) x)]
+      | .classT m => do pure [(path, ← copyFrom cenv m { e := x, ty := t, cat := .lvalue, const := pc } true)]
+      | .array _ et n => (List.range n).flatMapM fun i => do
+          -- [except.ctor]/3: each element, once copied, is known to be initialized
+          pure ((← copyElem cenv fuel et (.deref (.index et false (.decay t x) (.intLit .long (Int.ofNat i)))) (path ++ [i])) ++
+            env.doneAt (path ++ [i]) et)
+      -- S72: an unsigned char member is initialized by the value ([basic.indet]/2)
+      | t => pure [(path, carryIf env.target t (.load t x))]
+  -- in the context of the class, which copies its base class subobject; a base class subobject as
+  -- one, without its virtual base class subobjects
+  let parts ← info.members.zipIdx.mapM fun (m, k) =>
+    if m.virt then pure [] else do
+    let is ← copyElem (senv m (match scalarOf m.ty with | .classT id => id | _ => info.id)) 100 m.ty (.member info.id k src) [k]
+    -- [except.ctor]/3: each subobject, once copied, is known to be initialized
+    pure ((match m.baseCls.bind env.cls? with
+      | some bci => if m.base then asBaseInits bci [k] is else is
+      | none => is) ++ env.memberDone info [] k)
+  -- /15: the virtual base class subobjects first, once, each from the corresponding one of the
+  -- parameter, which only the most derived object's constructor initializes ([class.base.init]/7),
+  -- never an abstract class's ([special]/7)
+  let vparts ← (if abstract then [] else vinit).flatMapM fun v => do
+    let some vci := env.cls? v | err env "internal: a virtual base class"
+    let some p := env.view.virtualPath? info.id v | err env "internal: the path to a virtual base class"
+    let is ← copyElem (senv { name := "", ty := .classT v, const := false, access := .pub, base := true } v) 100
+      (.classT v) (env.toBase info.id p src) (info.vbasePath v)
+    pure (asBaseInits vci (info.vbasePath v) is ++ env.doneAt (info.vbasePath v) (.classT v) false)
+  let vinits := if layout.dynamic && !vinit.isEmpty then
+      ([], TExpr.setDynamic info.id .started (info.owners ++ info.vowners)) :: vparts
+    else vparts
+  let vinits := if vinit.isEmpty then vinits else startSteps [] vparts ++ vinits
+  let inits := withStates info [] parts
+  let tf : TFun := { fn := c.fn, ret := .basic .void, params := [(pid, .ref pc cty)],
+                     body := [], line := line, inits := inits, vinits := vinits, finish := finishSteps }
+  pure { env with methods := tf :: env.methods, defined := tf.fn :: env.defined }
+
+/-- A copy or move assignment operator that is not trivial and not deleted, implicitly declared or defaulted, assigns member by
+member in declaration order, each subobject as its type does: by the member's selected operator for a class, element by element
+for an array, by the built-in operator for a scalar; it returns `*this` ([class.copy.assign]/12, /13): the definition of `a` of
+the complete class `info`, in the context of the class (`acc`: the access of the classes it is nested in too); S86: out of
+`elabClass`, for one defaulted outside its class too ([dcl.fct.def.default]/5). -/
+def assignDef (acc : List ClassId) (info : ClassInfo) (line : Nat) (env : Env) (a : AssignInfo) : Except Err Env := do
+  let cty : Ty := .classT info.id
+  let vinit := info.vinit
+  -- its parameter, keyed by its function and position ([class.copy.assign]/12)
+  let (env, pid) := env.declareVar (.param a.fn 0)
+  let pc := match a.param with | .ref c _ => c | _ => false
+  let src : TExpr := .refGlv (.load (.ptr pc cty) (.var (.var pid) false))
+  let self : TExpr := .deref .thisPtr
+  let rec elemAssign (aenv : Env) (fuel : Nat) (t : Ty) (dst sx : TExpr) (dc sc : Bool) : Except Err (List TExpr) :=
+    match fuel with
+    | 0 => err env "objects nested too deeply"
+    | fuel + 1 =>
+      match t with
+      | .classT mid => match env.cls? mid with
+        | none => err env "internal: the class of a member"
+        | some mci => do
+          match ← selectAssign aenv mci { e := dst, ty := t, cat := .lvalue, const := dc }
+              (Arg.ofR aenv { e := sx, ty := t, cat := if a.move then .xvalue else .lvalue, const := sc }) with
+          | .ok (_, r) => pure [r.e]
+          | .error e => err env e
+      | .array _ et n => (List.range n).flatMapM fun i =>
+          let atI (x : TExpr) := TExpr.deref (.index et false (.decay t x) (.intLit .long (Int.ofNat i)))
+          elemAssign aenv fuel et (atI dst) (atI sx) dc sc
+      -- S72: assigned the value ([basic.indet]/2)
+      | t => pure [.assign t dst (carryIf env.target t (.load t sx))]
+  -- policy ([class.copy.assign]/12, unspecified; `VBaseAssign`): with `once`, a class with a virtual
+  -- base class assigns its virtual base class subobjects once, first, for the object assigned only,
+  -- and its direct non-virtual base class subobjects as base class subobjects, which do not
+  let once := env.policy.vbaseAssign == .once && !vinit.isEmpty
+  let asSub (b : Option ClassId) (es : List TExpr) : List TExpr :=
+    if once && (b.bind env.cls?).any (!·.vinit.isEmpty) then es.map fun e => match e with
+      | .refGlv c@(.mcall ..) => .refGlv (.asBase c)
+      | e => .asBase e
+    else es
+  -- in the context of the class, which assigns its base class subobject
+  let es ← info.members.zipIdx.flatMapM fun (m, k) =>
+    if once && m.virt then pure [] else do
+    let mc := m.const
+    let aenv := { env with access := info.id :: acc, this? := some (info.id, false),
+                           subobject := m.baseCls.map (·, info.id) }
+    pure (asSub m.baseCls (← elemAssign aenv 100 m.ty (.member info.id k self) (.member info.id k src) mc (mc || pc)))
+  let ves ← if !once then pure [] else vinit.flatMapM fun v => do
+    let some p := env.view.virtualPath? info.id v | err env "internal: the path to a virtual base class"
+    let aenv := { env with access := info.id :: acc, this? := some (info.id, false), subobject := some (v, info.id) }
+    pure (asSub (some v) (← elemAssign aenv 100 (.classT v) (env.toBase info.id p self) (env.toBase info.id p src) false pc))
+  let tf : TFun := { fn := a.fn, ret := .ref false cty, params := [(pid, .ref pc cty)],
+                     body := es.map (TStmt.expr line ·) ++ [.ret line (some .thisPtr)], line := line,
+                     vbody := ves.map (TStmt.expr line ·) }
+  pure { env with methods := tf :: env.methods, defined := tf.fn :: env.defined }
+
 mutual
 /-- A class-specifier ([class.pre], [class.mem.general]) up to its closing brace: the members,
 its nested classes and enumerations, the layout, and the properties of the class that later
@@ -10581,13 +10719,15 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
   -- initializer of a class type whose destructor is not trivial (or an array of one), and through an anonymous union
   -- member, whose own variant members are the union's ([class.union.anon]/4), that member's deleted destructor
   let dtorDeleted := (dtorDefs.any (·.deleted)) || (!userDtor && (subDtorUnusable || env.unionDtorDeleted d.isUnion ms))
-  if userDtor && destroyedUnusable then
-    return ← err env "the destructor of the class destroys a subobject whose destructor is deleted or inaccessible"
   -- [class.virtual]/17: a deleted destructor does not override one that is not, nor the reverse
   if (baseVirtuals.filter (·.name == "~")).any (·.deleted != dtorDeleted) then
     return ← err env "the destructor and the destructor it overrides are not both deleted"
   let membersTrivial := ms.all (memberTrivial ·.ty)
   let userCopy := userDefs.find? fun m => isCopyParams (m.params.map (·.ty))
+  -- S86: for an explicitly-defaulted definition outside the class of a copy constructor the class declares taking `X&`:
+  -- deleted ([class.copy.ctor]/10), computed only where the class declares one
+  let outCopyN ← if userDefs.any (fun m => !m.defaulted && !m.deleted && m.params.map (·.ty) == [.ref false cty]) then
+      (!·) <$> copyOkFor false else pure false
   -- [class.copy.ctor]/12: and no virtual functions or virtual base classes
   let trivialCopy := !poly && vinit.isEmpty && membersTrivial && (userCopy.map (·.defaulted)).getD true
   -- assignment operators ([over.assign], [class.copy.assign]): those the class declares
@@ -10662,6 +10802,14 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
     pure (rs.any (·.isNone) || (d.isUnion && rs.any (· == some false)), !poly && vinit.isEmpty && rs.all (· == some true))
   let (copyDel, copyTriv) ← defaultedOp false constForm
   let (moveDel, moveTriv) ← defaultedOp true false
+  -- S86: for an explicitly-defaulted definition outside the class of a copy assignment operator the class declares, taking
+  -- `const X&` (`true`) or `X&` (`false`): deleted ([class.copy.assign]/7); computed only where the class declares one
+  let declaresAssign (pc : Bool) : Bool := asgDefs.any fun m => !m.defaulted && !m.deleted && match m.params with
+    | [p] => p.ty == .ref pc cty
+    | _ => false
+  -- (taking `const X&` where the implicit one takes `X&` is ill-formed by [dcl.fct.def.default]/2 first)
+  let outAssignC := constForm && copyDel
+  let outAssignN ← if !constForm then pure copyDel else if declaresAssign false then (·.1) <$> defaultedOp false false else pure false
   let userAssigns ← (withFn.filter (·.1.name == "operator=")).mapM fun (m, f) => do
     let pt := (m.params.head?.map (·.ty)).getD cty
     if m.defaulted then do
@@ -10770,6 +10918,13 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
       defaultBlocked := defaultBlocked
       defaultBlockedV := defaultBlockedV
       dtorBlocked := subDtorUnusable
+      dtorDestroysUnusable := destroyedUnusable
+      outDefaultDeleted := implicitDefaultDeleted
+      outDtorDeleted := subDtorUnusable || env.unionDtorDeleted d.isUnion ms
+      outCopyDeleted := (!membersCopyOk, outCopyN)
+      copyConst := copyConst
+      assignConst := constForm
+      outAssignDeleted := (outAssignC, outAssignN)
       defaultDeleted := defaultDeleted
       -- [dcl.init.general]/7: default-initialization calls a user-provided constructor, or
       -- each member has a default member initializer or a const-default-constructible type;
@@ -10847,103 +11002,13 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
     if ci.id == info.id then { ci with layout := { ci.layout with implicitLifetime := ci.implicitLifetime, aggregate := ci.aggregate } } else ci }
   -- a copy constructor that is not trivial and not deleted, implicitly declared or defaulted,
   -- copies member by member ([class.copy.ctor]/15): each such function has a definition of its own
-  let copyDef (env : Env) (c : CtorInfo) : Except Err Env := do
-    -- the parameter, `X&` or `const X&`, names the object copied from ([class.copy.ctor]/15): a
-    -- variable no event declares, keyed by its function and position
-    let (env, pid) := env.declareVar (.param c.fn 0)
-    let pc := match c.params with | [Ty.ref k _] => k | _ => true
-    let src : TExpr := .refGlv (.load (.ptr pc cty) (.var (.var pid) false))
-    let rec copyElem (cenv : Env) (fuel : Nat) (t : Ty) (x : TExpr) (path : List Nat) : Except Err Inits :=
-      match fuel with
-      | 0 => err env "objects nested too deeply"
-      | fuel + 1 =>
-        match t with
-        | .ref c rt => pure [(path, .load (.ptr c rt) x)]
-        | .classT m => do pure [(path, ← copyFrom cenv m { e := x, ty := t, cat := .lvalue, const := pc } true)]
-        | .array _ et n => (List.range n).flatMapM fun i => do
-            -- [except.ctor]/3: each element, once copied, is known to be initialized
-            pure ((← copyElem cenv fuel et (.deref (.index et false (.decay t x) (.intLit .long (Int.ofNat i)))) (path ++ [i])) ++
-              env.doneAt (path ++ [i]) et)
-        -- S72: an unsigned char member is initialized by the value ([basic.indet]/2)
-        | t => pure [(path, carryIf env.target t (.load t x))]
-    -- in the context of the class, which copies its base class subobject; a base class subobject as
-    -- one, without its virtual base class subobjects
-    let parts ← ms.zipIdx.mapM fun (m, k) =>
-      if m.virt then pure [] else do
-      let is ← copyElem (senv m (match scalarOf m.ty with | .classT id => id | _ => d.id)) 100 m.ty (.member d.id k src) [k]
-      -- [except.ctor]/3: each subobject, once copied, is known to be initialized
-      pure ((match m.baseCls.bind env.cls? with
-        | some bci => if m.base then asBaseInits bci [k] is else is
-        | none => is) ++ env.memberDone info [] k)
-    -- /15: the virtual base class subobjects first, once, each from the corresponding one of the
-    -- parameter, which only the most derived object's constructor initializes ([class.base.init]/7),
-    -- never an abstract class's ([special]/7)
-    let vparts ← (if abstract then [] else vinit).flatMapM fun v => do
-      let some vci := env.cls? v | err env "internal: a virtual base class"
-      let some p := env.view.virtualPath? d.id v | err env "internal: the path to a virtual base class"
-      let is ← copyElem (senv { name := "", ty := .classT v, const := false, access := .pub, base := true } v) 100
-        (.classT v) (env.toBase d.id p src) (info.vbasePath v)
-      pure (asBaseInits vci (info.vbasePath v) is ++ env.doneAt (info.vbasePath v) (.classT v) false)
-    let vinits := if layout.dynamic && !vinit.isEmpty then
-        ([], TExpr.setDynamic d.id .started (info.owners ++ info.vowners)) :: vparts
-      else vparts
-    let vinits := if vinit.isEmpty then vinits else startSteps [] vparts ++ vinits
-    let inits := withStates info [] parts
-    let tf : TFun := { fn := c.fn, ret := .basic .void, params := [(pid, .ref pc cty)],
-                       body := [], line := d.line, inits := inits, vinits := vinits, finish := finishSteps }
-    pure { env with methods := tf :: env.methods, defined := tf.fn :: env.defined }
+  let copyDef := copyCtorDef senv info abstract d.line
   let env ← (ctors.filter fun c => !c.user && !c.inlined && !c.deleted).foldlM copyDef env
   -- a copy or move assignment operator that is not trivial and not deleted, implicitly
   -- declared or defaulted, assigns member by member in declaration order, each subobject as its
   -- type does: by the member's selected operator for a class, element by element for an
   -- array, by the built-in operator for a scalar; it returns `*this` ([class.copy.assign]/12, /13)
-  let synth (env : Env) (a : AssignInfo) : Except Err Env := do
-    -- its parameter, keyed by its function and position ([class.copy.assign]/12)
-    let (env, pid) := env.declareVar (.param a.fn 0)
-    let pc := match a.param with | .ref c _ => c | _ => false
-    let src : TExpr := .refGlv (.load (.ptr pc cty) (.var (.var pid) false))
-    let self : TExpr := .deref .thisPtr
-    let rec elemAssign (aenv : Env) (fuel : Nat) (t : Ty) (dst sx : TExpr) (dc sc : Bool) : Except Err (List TExpr) :=
-      match fuel with
-      | 0 => err env "objects nested too deeply"
-      | fuel + 1 =>
-        match t with
-        | .classT mid => match env.cls? mid with
-          | none => err env "internal: the class of a member"
-          | some mci => do
-            match ← selectAssign aenv mci { e := dst, ty := t, cat := .lvalue, const := dc }
-                (Arg.ofR aenv { e := sx, ty := t, cat := if a.move then .xvalue else .lvalue, const := sc }) with
-            | .ok (_, r) => pure [r.e]
-            | .error e => err env e
-        | .array _ et n => (List.range n).flatMapM fun i =>
-            let atI (x : TExpr) := TExpr.deref (.index et false (.decay t x) (.intLit .long (Int.ofNat i)))
-            elemAssign aenv fuel et (atI dst) (atI sx) dc sc
-        -- S72: assigned the value ([basic.indet]/2)
-        | t => pure [.assign t dst (carryIf env.target t (.load t sx))]
-    -- policy ([class.copy.assign]/12, unspecified; `VBaseAssign`): with `once`, a class with a virtual
-    -- base class assigns its virtual base class subobjects once, first, for the object assigned only,
-    -- and its direct non-virtual base class subobjects as base class subobjects, which do not
-    let once := env.policy.vbaseAssign == .once && !vinit.isEmpty
-    let asSub (b : Option ClassId) (es : List TExpr) : List TExpr :=
-      if once && (b.bind env.cls?).any (!·.vinit.isEmpty) then es.map fun e => match e with
-        | .refGlv c@(.mcall ..) => .refGlv (.asBase c)
-        | e => .asBase e
-      else es
-    -- in the context of the class, which assigns its base class subobject
-    let es ← d.members.zipIdx.flatMapM fun (m, k) =>
-      if once && m.virt then pure [] else do
-      let mc := m.const || arrayConst m.ty
-      let aenv := { env with access := d.id :: env.access, this? := some (d.id, false),
-                             subobject := (declBase m).map (·, d.id) }
-      pure (asSub (declBase m) (← elemAssign aenv 100 m.ty (.member d.id k self) (.member d.id k src) mc (mc || pc)))
-    let ves ← if !once then pure [] else vinit.flatMapM fun v => do
-      let some p := env.view.virtualPath? d.id v | err env "internal: the path to a virtual base class"
-      let aenv := { env with access := d.id :: env.access, this? := some (d.id, false), subobject := some (v, d.id) }
-      pure (asSub (some v) (← elemAssign aenv 100 (.classT v) (env.toBase d.id p self) (env.toBase d.id p src) false pc))
-    let tf : TFun := { fn := a.fn, ret := .ref false cty, params := [(pid, .ref pc cty)],
-                       body := es.map (TStmt.expr d.line ·) ++ [.ret d.line (some .thisPtr)], line := d.line,
-                       vbody := ves.map (TStmt.expr d.line ·) }
-    pure { env with methods := tf :: env.methods, defined := tf.fn :: env.defined }
+  let synth := assignDef env.access info d.line
   (assigns.filter fun a => !a.user && !a.deleted && !a.inlined).foldlM synth env
 
 /-- A static data member as names denote it: the variable it is ([class.static.general]/1). -/
@@ -11550,6 +11615,31 @@ def Env.condValue (env : Env) : Cond → Except Err (Env × List TStmt × TExpr)
       if isNotYet e then .error e
       else err env "the decision variable of the condition is not contextually converted to bool ([stmt.pre]/6)"
 
+/-- The function an out-of-class definition `m` of a member function of the complete class `ci` defines: the one the class
+declares with its key ([dcl.meaning.general]/3, [basic.link]/8), with whether its declaration in the class is declared `constexpr`.
+S86: factored out of `elabMethod`; it reads neither `m.defaulted` nor `m.deleted`, so an explicitly-defaulted or deleted definition
+names the function a `{}` definition names (`Formal/OutDefault.lean`'s `methodKey_body`). -/
+def Env.methodKey (env : Env) (ci : ClassInfo) (m : MethodDef) : Except Err (Lookup.FunId × Bool) :=
+  if m.dtor then
+    if ci.userDtor then pure (ci.dtor, ci.dtorConstexpr)
+    else err env "no destructor is declared in the class"                              -- [dcl.meaning.general]/3
+  else if m.ctor then
+    match ci.ctors.find? (fun c => c.params == m.params.map (·.ty) && c.user) with
+    | some c => pure (c.fn, c.constexpr)
+    | none => err env "no constructor with these parameters is declared in the class"   -- [dcl.meaning.general]/3
+  else if m.name == "operator=" then
+    match ci.assigns.find? (fun a => a.user && [a.param] == m.params.map (·.ty) && a.const == m.const && a.refQual == m.refQual) with
+    | some a =>
+      if a.ret == m.ret && a.retConst == m.retConst then pure (a.fn, a.constexpr)
+      else err env "the definition of 'operator=' does not match its declaration"
+    | none => err env "no assignment operator with these parameters is declared in the class"   -- [dcl.meaning.general]/3
+  else
+    -- [basic.scope.scope]/4: the overload with this parameter-type-list and these qualifiers
+    match ci.methods.find? (fun o => o.name == m.name && o.params == m.params.map (·.ty) && o.const == m.const &&
+        o.refQual == m.refQual && o.static == m.static) with
+    | some o => pure (o.fn, o.constexpr)
+    | none => err env s!"no member function '{m.name}' with these parameters is declared in the class"   -- [dcl.meaning.general]/3
+
 mutual
 def elabStmt (fuel : Nat) (env : Env) : Stmt → Except Err (Env × TStmt)
   | s =>
@@ -11925,33 +12015,65 @@ def elabMethod (fuel : Nat) (env : Env) (cls : ClassId) (m : MethodDef) (body : 
     if env.abstract m.ret || m.params.any (env.abstract ·.ty) then
       return ← err env s!"'{m.name}' is defined with a parameter or return type of abstract class type"
     -- the function it defines: the one the class declares with its key ([dcl.meaning.general]/3,
-    -- [basic.link]/8)
-    -- with whether its declaration in the class is declared `constexpr`
-    let (key, cx) ← if m.dtor then
-        if ci.userDtor then pure (ci.dtor, ci.dtorConstexpr)
-        else err env "no destructor is declared in the class"                              -- [dcl.meaning.general]/3
-      else if m.ctor then
-        match ci.ctors.find? (fun c => c.params == m.params.map (·.ty) && c.user) with
-        | some c => pure (c.fn, c.constexpr)
-        | none => err env "no constructor with these parameters is declared in the class"   -- [dcl.meaning.general]/3
-      else if m.name == "operator=" then
-        match ci.assigns.find? (fun a => a.user && [a.param] == m.params.map (·.ty) && a.const == m.const && a.refQual == m.refQual) with
-        | some a =>
-          if a.ret == m.ret && a.retConst == m.retConst then pure (a.fn, a.constexpr)
-          else err env "the definition of 'operator=' does not match its declaration"
-        | none => err env "no assignment operator with these parameters is declared in the class"   -- [dcl.meaning.general]/3
-      else
-        -- [basic.scope.scope]/4: the overload with this parameter-type-list and these qualifiers
-        match ci.methods.find? (fun o => o.name == m.name && o.params == m.params.map (·.ty) && o.const == m.const &&
-            o.refQual == m.refQual && o.static == m.static) with
-        | some o => pure (o.fn, o.constexpr)
-        | none => err env s!"no member function '{m.name}' with these parameters is declared in the class"   -- [dcl.meaning.general]/3
+    -- [basic.link]/8), with whether its declaration in the class is declared `constexpr` (`Env.methodKey`)
+    let (key, cx) ← env.methodKey ci m
     -- [basic.def.odr]/2: one definition
     if env.defined.contains key then return ← err env s!"redefinition of '{m.name}'"
     -- [dcl.constexpr]/1: a definition outside the class contains `constexpr` if and only if the declaration in it does
     -- (S51)
     if cx != m.constexpr then return ← err env s!"every declaration of '{m.name}' contains the constexpr specifier if one does ([dcl.constexpr]/1)"
     let cenv := env.inClass cls
+    -- S86: a deleted definition outside the class is not the first declaration of the member function, which is in the class
+    -- ([class.mem.general]/9)
+    if m.deleted then
+      return ← err env s!"the deleted definition of '{m.name}' is not the first declaration of the function ([dcl.fct.def.delete]/4)"
+    -- S86: explicitly defaulted after its first declaration, so user-provided (decided by the declaration in the class,
+    -- [dcl.fct.def.default]/5) and implicitly defined here, ill-formed if that definition is deleted; a default constructor and
+    -- a destructor as user-written ones with empty bodies ([class.default.ctor]/4, [class.dtor]/13), below; a copy constructor
+    -- and a copy assignment operator by the definitions implicitly declared ones have (`copyCtorDef`, `assignDef`)
+    let cty : Ty := .classT cls
+    let notSpecial := s!"'{m.name}' is not a special member function and cannot be explicitly defaulted ([dcl.fct.def.default]/1)"
+    let asDeleted (what rule : String) : String :=
+      s!"the {what} of '{ci.name}' explicitly defaulted after its first declaration is implicitly defined as deleted ([dcl.fct.def.default]/5, {rule})"
+    let constMismatch (what : String) : String :=
+      s!"the {what} of '{ci.name}' explicitly defaulted after its first declaration takes 'const {ci.name}&' where the implicitly declared one would take '{ci.name}&' ([dcl.fct.def.default]/2)"
+    if m.defaulted then
+      if m.dtor then
+        if ci.outDtorDeleted then return ← err env (asDeleted "destructor" "[class.dtor]/7")
+      else if m.ctor then
+        match m.params.map (·.ty) with
+        | [] => if ci.outDefaultDeleted then return ← err env (asDeleted "default constructor" "[class.default.ctor]/2")
+        | [Ty.ref pc t] =>
+          if t != cty then return ← err env notSpecial
+          if pc && !ci.copyConst then return ← err env (constMismatch "copy constructor")
+          if (if pc then ci.outCopyDeleted.1 else ci.outCopyDeleted.2) then return ← err env (asDeleted "copy constructor" "[class.copy.ctor]/10")
+          let some c := ci.ctors.find? (·.fn == key) | return ← err env "internal: the copy constructor defaulted outside its class"
+          -- in the context of the class, which copies its base class subobject ([class.access.base]/5)
+          let senv (mi : MemberInfo) (mid : ClassId) : Env :=
+            { env with access := cenv.access, subobject := if mi.base then some (mid, cls) else none }
+          let env' ← copyCtorDef senv ci (env.abstract cty) m.line env c
+          return { env' with nsHere := outerNs }
+        | _ => return ← err env notSpecial
+      else if m.name == "operator=" then
+        match m.params.map (·.ty) with
+        | [p] =>
+          if !(p == cty || p == .ref true cty || p == .ref false cty) then return ← err env notSpecial
+          if m.refQual.isSome then return ← err env "a defaulted assignment operator with a ref-qualifier is not in the reference yet"
+          if !(m.ret == .ref false cty && !m.const && (p == .ref true cty || p == .ref false cty)) then
+            return ← err env "a defaulted assignment operator does not have the type of the implicitly declared one ([dcl.fct.def.default]/2)"
+          let pc := p == .ref true cty
+          if pc && !ci.assignConst then return ← err env (constMismatch "copy assignment operator")
+          if (if pc then ci.outAssignDeleted.1 else ci.outAssignDeleted.2) then
+            return ← err env (asDeleted "copy assignment operator" "[class.copy.assign]/7")
+          let some a := ci.assigns.find? (·.fn == key) | return ← err env "internal: the assignment operator defaulted outside its class"
+          let env' ← assignDef (cenv.access.drop 1) ci m.line env a
+          return { env' with nsHere := outerNs }
+        | _ => return ← err env notSpecial
+      else return ← err env notSpecial
+    -- [class.dtor]/13, /14: the definition of a user-provided destructor invokes the destructors of the subobjects it destroys
+    -- (S86: checked here, where it is defined)
+    if m.dtor && ci.dtorDestroysUnusable then
+      return ← err env "the destructor of the class destroys a subobject whose destructor is deleted or inaccessible"
     -- a body parsed once the class is complete is analyzed at the point where it was parsed
     -- (MODEL.md 2.4); one defined outside the class where it is
     let fenv := { env with depth := env.depth + 1, retTy := m.ret, loops := 0, breakable := 0,
@@ -12103,18 +12225,20 @@ def elabDecl1 (env : Env) (prog : Program) : TopDecl → Except Err (Env × Prog
       | some ci =>
         if f.dtor then do
           let md : MethodDef := { name := f.name, ret := .basic .void, params := [], const := false,
-                                  access := .pub, body := none, line := f.line, dtor := true, constexpr := f.constexpr }
+                                  access := .pub, body := none, line := f.line, dtor := true, constexpr := f.constexpr,
+                                  defaulted := f.defaulted, deleted := f.deleted }
           let env ← elabMethod 100000 env cls md (f.body.getD [])
           pure (env, prog)
         else if f.ctor then do
           let md : MethodDef := { name := ci.name, ret := .basic .void, params := f.params, const := false,
                                   access := .pub, body := none, line := f.line, ctor := true, memInits := f.memInits,
-                                  constexpr := f.constexpr }
+                                  constexpr := f.constexpr, defaulted := f.defaulted, deleted := f.deleted }
           let env ← elabMethod 100000 env cls md (f.body.getD [])
           pure (env, prog)
         else if f.name == "operator=" then do
           let md : MethodDef := { name := f.name, ret := f.ret, retConst := f.retConst, params := f.params, const := f.const,
-                                  access := .pub, body := none, line := f.line, refQual := f.refQual, constexpr := f.constexpr }
+                                  access := .pub, body := none, line := f.line, refQual := f.refQual, constexpr := f.constexpr,
+                                  defaulted := f.defaulted, deleted := f.deleted }
           let env ← elabMethod 100000 env cls md (f.body.getD [])
           pure (env, prog)
         else
@@ -12131,7 +12255,7 @@ def elabDecl1 (env : Env) (prog : Program) : TopDecl → Except Err (Env × Prog
           else do
             let md : MethodDef := { name := f.name, ret := f.ret, retConst := f.retConst, params := f.params, const := f.const,
                                     access := m.access, body := none, line := f.line, static := m.static, refQual := f.refQual,
-                                    constexpr := f.constexpr }
+                                    constexpr := f.constexpr, defaulted := f.defaulted, deleted := f.deleted }
             let env ← elabMethod 100000 env cls md (f.body.getD [])
             pure (env, prog)
     | none => do
@@ -12233,6 +12357,9 @@ def elabDecl1 (env : Env) (prog : Program) : TopDecl → Except Err (Env × Prog
           else if !old.linkageOk f.static then
             err env s!"'{f.name}' is declared static after a declaration that gives its name external linkage ([dcl.stc]/6)"
           else if old.defined && (f.body.isSome || modelled) then err env s!"redefinition of '{f.name}'"   -- [basic.def.odr]/2
+          -- [dcl.fct.def.delete]/4: a deleted definition is the first declaration of the function (S86)
+          else if f.deleted then
+            err env s!"the deleted definition of '{f.name}' is not the first declaration of the function ([dcl.fct.def.delete]/4)"
           -- [dcl.constexpr]/1: all its declarations contain `constexpr` if any does (S51; /5's example `bar` is a
           -- redefinition first)
           else if old.constexpr != f.constexpr then err env s!"every declaration of '{f.name}' contains the constexpr specifier if one does ([dcl.constexpr]/1)"
@@ -12263,14 +12390,20 @@ def elabDecl1 (env : Env) (prog : Program) : TopDecl → Except Err (Env × Prog
                                                internal := f.static || env.internalNs 1000 f.ns,
                                                cSpec := inCSpec && (f.static || env.internalNs 1000 f.ns),
                                                -- [dcl.constexpr]/1: declared constexpr on its first declaration, it
-                                               -- is implicitly inline (S51)
-                                               inline := f.inline || f.constexpr, constexpr := f.constexpr }) :: env.funs }
+                                               -- is implicitly inline (S51); [dcl.fct.def.delete]/4: a deleted function too (S86)
+                                               inline := f.inline || f.constexpr || f.deleted, constexpr := f.constexpr,
+                                               deleted := f.deleted }) :: env.funs }
       -- [dcl.fct.default]/4: in a declaration, each parameter after one with a default argument has
       -- one, supplied by it or an earlier declaration
       let sig := ((env.funs.find? fun (_, s) => s.fn == fid).map (·.2)).getD
         { ret := f.ret, params := ps, defined := false }
       if (sig.defaults.dropWhile (·.isNone)).any (·.isNone) then
         return ← err env s!"a parameter of '{f.name}' after one with a default argument has none"
+      match f.body with
+      | none => pure (env, prog)
+      -- S86: a deleted definition has no body to run; [dcl.fct.def.general]/2's complete and non-abstract types do not
+      -- apply to it
+      | some _ => if f.deleted then pure (env, prog) else
       match f.body with
       | none => pure (env, prog)
       | some body => do

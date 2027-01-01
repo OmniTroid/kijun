@@ -74,3 +74,4 @@ import Formal.WideBits
 import Formal.PadZero
 import Formal.CreatedPad
 import Formal.FoldPad
+import Formal.OutDefault

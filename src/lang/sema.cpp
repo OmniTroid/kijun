@@ -623,6 +623,8 @@ struct FunSig {
   // Declared `constexpr` ([dcl.constexpr]/2), as its first declaration says and every declaration must (/1;
   // FunSig.constexpr, S51).
   bool isConstexpr = false;
+  // S86: defined as deleted ([dcl.fct.def.delete]/1) by its first declaration (/4), kept by its redeclarations (FunSig.deleted)
+  bool deleted = false;
 };
 // What a function's body declares that has a name relative to the function (<local-name>, Itanium C++
 // ABI 5.1.7; [class.local]/1, [stmt.dcl]/3): a class or an enumeration whose declaration inhabits one of
@@ -892,6 +894,15 @@ struct ClassInfo {
   // that do (Sema::blockedVData), and whether a destructor does (ClassInfo.defaultBlocked in Elab.lean)
   u32 blockedFrom = 0, blockedN = 0, blockedVFrom = 0, blockedVN = 0;
   bool dtorBlocked = false;
+  // [class.dtor]/13, /14: a user-provided destructor's definition destroys a subobject whose destructor is deleted or
+  // inaccessible (ClassInfo.dtorDestroysUnusable in Elab.lean; S86)
+  bool dtorDestroysUnusable = false;
+  // S86: what an explicitly-defaulted definition outside the class of a special member function it declares would be
+  // (ClassInfo.outDefaultDeleted and the others in Elab.lean): deleted for the default constructor, the destructor, the
+  // copy constructor taking `const X&` and `X&`, the copy assignment operator taking `const X&` and `X&`; the implicitly
+  // declared copy constructor's and copy assignment operator's parameters refer to const
+  bool outDefaultDeleted = false, outDtorDeleted = false, outCopyDeletedC = false, outCopyDeletedN = false;
+  bool copyConst = true, assignConst = true, outAssignDeletedC = false, outAssignDeletedN = false;
   // It has a user-declared constructor ([dcl.init.aggr]/1), and a user-provided default
   // constructor, so value-initialization does not zero it ([dcl.init.general]/9).
   bool userCtors = false, userDefault = false;
@@ -8545,10 +8556,13 @@ struct Sema {
     }
     ci.dtorDeleted = dtorDeclDeleted || (!userDtor && (subDtorUnusable || unionDtorDeleted));
     ci.dtorAccess = dtorAccess;
-    if (userDtor && destroyedUnusable) {
-      line = d.line;
-      return err("the destructor of the class destroys a subobject whose destructor is deleted or inaccessible");
-    }
+    // [class.dtor]/13, /14: checked where a user-provided destructor is defined (S86; ClassInfo.dtorDestroysUnusable)
+    ci.dtorDestroysUnusable = destroyedUnusable;
+    // S86: for explicitly-defaulted definitions outside the class ([dcl.fct.def.default]/5)
+    ci.outDefaultDeleted = implicitDefaultDeleted;
+    ci.outDtorDeleted = subDtorUnusable || unionDtorDeleted;
+    ci.outCopyDeletedC = !membersCopyOk;
+    ci.copyConst = copyConst;
     // [class.virtual]/17: a deleted destructor does not override one that is not, nor the reverse
     for (u32 i = 0; i < bvN; i++)
       if (baseV[i].dtor && baseV[i].deleted != ci.dtorDeleted) return err("the destructor and the destructor it overrides are not both deleted");
@@ -8556,6 +8570,17 @@ struct Sema {
     for (u32 k = 0; k < d.methodsN; k++) {
       const MethodDef& m = ast.methods[d.methodsFrom + k];
       if (m.ctor && isCopyParams(m)) userCopy = &m;
+    }
+    // S86: for an explicitly-defaulted definition outside the class of a copy constructor the class declares taking `X&`:
+    // deleted ([class.copy.ctor]/10), computed only where the class declares one
+    for (u32 k = 0; k < d.methodsN; k++) {
+      const MethodDef& m = ast.methods[d.methodsFrom + k];
+      if (m.ctor && !m.defaulted && !m.deleted && m.paramsN == 1 && ast.params[m.paramsFrom].ty == types.ref(false, cty)) {
+        bool ok;
+        if (!copyOkFor(false, ok)) return false;
+        ci.outCopyDeletedN = !ok;
+        break;
+      }
     }
     // [class.copy.ctor]/12: and no virtual functions or virtual base classes
     ci.trivialCopy = !poly && vinitN == 0 && membersTrivial && (!userCopy || userCopy->defaulted);
@@ -8615,6 +8640,25 @@ struct Sema {
       access.n--;
       return false;
     }
+    // S86: for an explicitly-defaulted definition outside the class of a copy assignment operator the class declares, taking
+    // `const X&` or `X&`: deleted ([class.copy.assign]/7); `X&` computed only where the class declares one (taking `const X&`
+    // where the implicit one takes `X&` is ill-formed by [dcl.fct.def.default]/2 first)
+    ci.assignConst = constForm;
+    ci.outAssignDeletedC = constForm && copyDel;
+    ci.outAssignDeletedN = !constForm && copyDel;
+    if (constForm)
+      for (u32 k = 0; k < d.methodsN; k++) {
+        const MethodDef& m = ast.methods[d.methodsFrom + k];
+        if (m.name == Str("operator=") && !m.defaulted && !m.deleted && m.paramsN == 1 && ast.params[m.paramsFrom].ty == types.ref(false, cty)) {
+          bool del, triv;
+          if (!defaultedAssign(d.id, d.isUnion, ms, false, false, del, triv)) {
+            access.n--;
+            return false;
+          }
+          ci.outAssignDeletedN = del;
+          break;
+        }
+      }
     // [class.copy.assign]/9: trivial only without virtual functions and virtual base classes
     if (poly || vinitN > 0) copyTriv = moveTriv = false;
     ci.aFrom = assignInfos.n;
@@ -12251,7 +12295,8 @@ struct Sema {
   // class's members ([class.access.general]/1).
   bool elabMethod(ClassId cls, Str name, TypeId ret, u32 paramsFrom, u32 paramsN, bool c, u32 bodyFrom, u32 bodyN,
                   u32 ln, bool ctor = false, u32 memInitsFrom = 0, u32 memInitsN = 0, bool dtor = false,
-                  bool isStatic = false, int rq = -1, u32 bodyPoint = 0, bool retConst = false, bool cx = false) {
+                  bool isStatic = false, int rq = -1, u32 bodyPoint = 0, bool retConst = false, bool cx = false,
+                  bool dft = false, bool del = false) {
     line = ln;
     const ClassInfo* found = nullptr;
     for (u32 i = 0; i < classes.n; i++)
@@ -12326,6 +12371,90 @@ struct Sema {
     // [dcl.constexpr]/1: a definition outside the class contains `constexpr` if and only if the declaration in it does
     // (S51)
     if (cx != declCx) return err(kConstexprMismatch);
+    // S86: a deleted definition outside the class is not the first declaration of the member function, which is in the class
+    // ([class.mem.general]/9); explicitly defaulted after its first declaration, implicitly defined here
+    // ([dcl.fct.def.default]/5; elabMethod in Elab.lean)
+    char mname[300];
+    snprintf(mname, sizeof mname, "%s%.*s", dtor ? "~" : "", (int)name.n, name.p);
+    char msg[800];
+    if (del) {
+      snprintf(msg, sizeof msg, "the deleted definition of '%s' is not the first declaration of the function ([dcl.fct.def.delete]/4)", mname);
+      return err(msg);
+    }
+    TypeId cty = types.classT(cls);
+    auto notSpecial = [&] {
+      snprintf(msg, sizeof msg, "'%s' is not a special member function and cannot be explicitly defaulted ([dcl.fct.def.default]/1)", mname);
+      return err(msg);
+    };
+    auto asDeleted = [&](const char* what, const char* rule) {
+      snprintf(msg, sizeof msg,
+               "the %s of '%.*s' explicitly defaulted after its first declaration is implicitly defined as deleted ([dcl.fct.def.default]/5, %s)",
+               what, (int)ci.name.n, ci.name.p, rule);
+      return err(msg);
+    };
+    auto constMismatch = [&](const char* what) {
+      snprintf(msg, sizeof msg,
+               "the %s of '%.*s' explicitly defaulted after its first declaration takes 'const %.*s&' where the implicitly declared one would take '%.*s&' ([dcl.fct.def.default]/2)",
+               what, (int)ci.name.n, ci.name.p, (int)ci.name.n, ci.name.p, (int)ci.name.n, ci.name.p);
+      return err(msg);
+    };
+    if (dft) {
+      if (dtor) {
+        if (ci.outDtorDeleted) return asDeleted("destructor", "[class.dtor]/7");
+      } else if (ctor) {
+        if (paramsN == 0) {
+          if (ci.outDefaultDeleted) return asDeleted("default constructor", "[class.default.ctor]/2");
+        } else if (paramsN == 1 && types[ast.params[paramsFrom].ty].kind == TyKind::Ref &&
+                   types[ast.params[paramsFrom].ty].inner == cty) {
+          bool pc = types[ast.params[paramsFrom].ty].c;
+          if (pc && !ci.copyConst) return constMismatch("copy constructor");
+          if (pc ? ci.outCopyDeletedC : ci.outCopyDeletedN) return asDeleted("copy constructor", "[class.copy.ctor]/10");
+          const ClassDef* cd = nullptr;
+          for (u32 i = 0; i < ast.classes.n && !cd; i++)
+            if (ast.classes[i].id == cls) cd = &ast.classes[i];
+          if (!cd) return err("internal: the copy constructor defaulted outside its class");
+          u32 savedAccess = access.n, savedScope = scope;
+          pushInClass(cls);
+          bool ok = synthCopyCtor(*cd, ci, fn, pc);
+          access.n = savedAccess;
+          scope = savedScope;
+          return ok;
+        } else {
+          return notSpecial();
+        }
+      } else if (name == Str("operator=")) {
+        if (paramsN != 1) return notSpecial();
+        TypeId p = ast.params[paramsFrom].ty;
+        if (!(p == cty || p == types.ref(true, cty) || p == types.ref(false, cty))) return notSpecial();
+        if (rq >= 0) return err("a defaulted assignment operator with a ref-qualifier is not in the reference yet");
+        if (!(ret == types.ref(false, cty) && !c && (p == types.ref(true, cty) || p == types.ref(false, cty))))
+          return err("a defaulted assignment operator does not have the type of the implicitly declared one ([dcl.fct.def.default]/2)");
+        bool pc = p == types.ref(true, cty);
+        if (pc && !ci.assignConst) return constMismatch("copy assignment operator");
+        if (pc ? ci.outAssignDeletedC : ci.outAssignDeletedN) return asDeleted("copy assignment operator", "[class.copy.assign]/7");
+        const ClassDef* cd = nullptr;
+        for (u32 i = 0; i < ast.classes.n && !cd; i++)
+          if (ast.classes[i].id == cls) cd = &ast.classes[i];
+        const AssignInfo* a = nullptr;
+        for (u32 k = 0; k < ci.aN && !a; k++)
+          if (assignInfos[ci.aFrom + k].fn == fn) a = &assignInfos[ci.aFrom + k];
+        if (!cd || !a) return err("internal: the assignment operator defaulted outside its class");
+        const AssignInfo ac = *a;
+        u32 savedAccess = access.n, savedScope = scope;
+        pushInClass(cls);
+        access.n--;   // assignDef's acc: the classes the class is nested in; synthAssign pushes the class itself
+        bool ok = synthAssign(*cd, ci, ac);
+        access.n = savedAccess;
+        scope = savedScope;
+        return ok;
+      } else {
+        return notSpecial();
+      }
+    }
+    // [class.dtor]/13, /14: the definition of a user-provided destructor invokes the destructors of the subobjects it destroys
+    // (S86: checked here, where it is defined)
+    if (dtor && ci.dtorDestroysUnusable)
+      return err("the destructor of the class destroys a subobject whose destructor is deleted or inaccessible");
     u32 savedScope = scope, savedLoops = loops, savedBreakable = breakable, savedInit = initSinceSwitch;
     u32 savedAccess = access.n, savedLevel = level;
     lookup::VarId savedIncomplete = incomplete;
@@ -13808,6 +13937,12 @@ struct Sema {
     }
     u32 fi = viable[w];
     TypeId ret = funs[fi].ret;
+    // [dcl.fct.def.delete]/2: the function selected is deleted (S86; in an unevaluated operand too, its note)
+    if (funs[fi].deleted) {
+      char dm[300];
+      snprintf(dm, sizeof dm, "the function '%.*s' is deleted", (int)funs[fi].name.n, funs[fi].name.p);
+      return done(err(dm));
+    }
     // [expr.call]/15: a prvalue result has a complete type
     if (isClass(ret) && !complete(ret)) return done(err("the function returns an incomplete class type"));
     // [expr.call]/7: no parameter of abstract class type; [basic.lval]/9: nor a prvalue result
@@ -17061,13 +17196,13 @@ struct Sema {
         if (!ci) return err("a member function of an incomplete class");
         if (f.ctor || f.dtor) {
           if (!elabMethod(f.member, f.name, f.ret, f.paramsFrom, f.paramsN, false, f.bodyFrom, f.bodyN, f.line, f.ctor,
-                          f.memInitsFrom, f.memInitsN, f.dtor, false, -1, 0, false, f.isConstexpr))
+                          f.memInitsFrom, f.memInitsN, f.dtor, false, -1, 0, false, f.isConstexpr, f.defaulted, f.deleted))
             return false;
           continue;
         }
         if (f.name == Str("operator=")) {
           if (!elabMethod(f.member, f.name, f.ret, f.paramsFrom, f.paramsN, f.c, f.bodyFrom, f.bodyN, f.line, false, 0, 0,
-                          false, false, f.rq, 0, f.retConst, f.isConstexpr))
+                          false, false, f.rq, 0, f.retConst, f.isConstexpr, f.defaulted, f.deleted))
             return false;
           continue;
         }
@@ -17087,7 +17222,7 @@ struct Sema {
         if (!(m->ret == f.ret && m->retConst == f.retConst && m->c == f.c && m->rq == f.rq))
           return err("the definition of a member function does not match its declaration");
         if (!elabMethod(f.member, f.name, f.ret, f.paramsFrom, f.paramsN, f.c, f.bodyFrom, f.bodyN, f.line, false, 0, 0,
-                        false, m->isStatic, f.rq, 0, false, f.isConstexpr))
+                        false, m->isStatic, f.rq, 0, false, f.isConstexpr, f.defaulted, f.deleted))
           return false;
         continue;
       }
@@ -17274,6 +17409,14 @@ struct Sema {
           return err(m);
         }
         if (old->defined && (f.hasBody || modelled)) { free(ds.p); return err("redefinition of a function"); }  // [basic.def.odr]/2
+        // [dcl.fct.def.delete]/4: a deleted definition is the first declaration of the function (S86)
+        if (f.deleted) {
+          free(ds.p);
+          char m[300];
+          snprintf(m, sizeof m, "the deleted definition of '%.*s' is not the first declaration of the function ([dcl.fct.def.delete]/4)",
+                   (int)f.name.n, f.name.p);
+          return err(m);
+        }
         // [dcl.constexpr]/1: all its declarations contain `constexpr` if any does (S51)
         if (old->isConstexpr != f.isConstexpr) { free(ds.p); return err(kConstexprMismatch); }
         // [dcl.inline]/4: no definition is reachable at the first declaration as inline
@@ -17310,9 +17453,11 @@ struct Sema {
         if (f.id != NONE) s.ids.push(f.id);
         s.internal = f.isStatic || internalNs(f.ns);
         s.cSpec = inCSpec && s.internal;
-        // [dcl.constexpr]/1: declared constexpr on its first declaration, it is implicitly inline (S51)
-        s.isInline = f.isInline || f.isConstexpr;
+        // [dcl.constexpr]/1: declared constexpr on its first declaration, it is implicitly inline (S51); [dcl.fct.def.delete]/4:
+        // a deleted function too (S86)
+        s.isInline = f.isInline || f.isConstexpr || f.deleted;
         s.isConstexpr = f.isConstexpr;
+        s.deleted = f.deleted;
         // [except.spec]/2: `noexcept` (only the implementation's <new> has it on a function that is not a member, S62)
         if (f.noexcept_ && !isNothrow(fid)) nothrowFns.push(fid);
         funs.push(s);
@@ -17327,6 +17472,8 @@ struct Sema {
         }
       }
       if (!f.hasBody) continue;
+      // S86: a deleted definition has no body to run; [dcl.fct.def.general]/2's complete and non-abstract types do not apply
+      if (f.deleted) continue;
       // [basic.start.main]/2
       if (f.name == Str("main") && f.ns.v == NONE && (!types.isBasic(f.ret, Basic::Int) || f.retConst || f.paramsN != 0))
         return err("a 'main' other than 'int main()' is not in the reference yet");

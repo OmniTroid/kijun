@@ -1668,7 +1668,9 @@ Where the work actually stands, and what was deliberately done out of order:
   objects of class types created over bytes with values (S81), and bit-fields wider than their type, their layout, values, constant
   evaluation and bytes (S82), and the padding of value-initialized objects, every such zero-initialization marked by semantic analysis
   (S83), and the padding of objects created over bytes, with S82's after-store stop named (S84), and the padding of folded forms
-  (S85), and so is
+  (S85), and special member functions explicitly defaulted after their first declaration, implicitly defined where they are
+  defaulted by the definitions implicitly declared ones have, with deleted definitions of functions that are not members and
+  `= delete ( unevaluated-string )` (S86), and so is
   overloading of functions, member functions,
   constructors and assignment operators (S3, S4); templates are not.
 - Step 1 is built for what the subset uses (S6):
