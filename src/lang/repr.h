@@ -140,13 +140,29 @@ inline void regionBytes(const Target& t, const Types& types, const Layouts& L, c
 // least significant bit, little-endian across bytes; its value's base-2 representation modulo 2^width.
 // Bit (Repr.Bit): a known 0 or 1, indeterminate, erroneous, opaque.
 enum class BitK : u8 { Zero, One, Indet, Err, Opaque };
-// Pad (Repr.Pad): the state of padding bits.
-enum class Pad : u8 { Zero, Err, Indet, Opaque };
-inline BitK padBit(Pad p) {
-  switch (p) {
-  case Pad::Zero: return BitK::Zero;
-  case Pad::Err: return BitK::Err;
-  case Pad::Indet: return BitK::Indet;
+// Pad (Repr.Pad): the state of padding bits; S84: also Byte, the bits of the byte `v` (1 to 255; 0 is Zero, Pad::ofByte), and
+// WideStore, not known as Opaque, the extra bits of a bit-field wider than its type after a store to it (MODEL.md 9.1's S84 [D]).
+enum class PadK : u8 { Zero, Err, Indet, Opaque, Byte, WideStore };
+struct Pad {
+  PadK k = PadK::Opaque;
+  u8 v = 0;
+  static const Pad Zero, Err, Indet, Opaque, WideStore;
+  static constexpr Pad ofByte(u64 b) { return (b & 255) == 0 ? Pad{PadK::Zero, 0} : Pad{PadK::Byte, static_cast<u8>(b & 255)}; }
+  bool operator==(const Pad& o) const { return k == o.k && v == o.v; }
+  bool operator!=(const Pad& o) const { return !(*this == o); }
+};
+inline constexpr Pad Pad::Zero{PadK::Zero, 0};
+inline constexpr Pad Pad::Err{PadK::Err, 0};
+inline constexpr Pad Pad::Indet{PadK::Indet, 0};
+inline constexpr Pad Pad::Opaque{PadK::Opaque, 0};
+inline constexpr Pad Pad::WideStore{PadK::WideStore, 0};
+// Pad.bit: the state of padding bit j (0 the least significant of its byte).
+inline BitK padBit(Pad p, u32 j) {
+  switch (p.k) {
+  case PadK::Zero: return BitK::Zero;
+  case PadK::Err: return BitK::Err;
+  case PadK::Indet: return BitK::Indet;
+  case PadK::Byte: return ((p.v >> j) & 1) ? BitK::One : BitK::Zero;
   default: return BitK::Opaque;
   }
 }
@@ -266,7 +282,7 @@ inline void regionBytesP(const Target& t, const Types& types, const Layouts& L, 
     BitK bs[8];
     Pad p = pad(x);
     for (u32 j = 0; j < 8; j++) {
-      bs[j] = padBit(p);
+      bs[j] = padBit(p, j);
       for (u32 i = 0; i < nl; i++) {
         BitK b;
         if (leafBit(t, types, L, leaves[i], 8 * x + j, b)) {
@@ -300,7 +316,7 @@ inline void regionBits(const Target& t, const Types& types, const Layouts& L, co
       }
     }
     if (done) continue;
-    out[j] = padBit(pad(x));
+    out[j] = padBit(pad(x), static_cast<u32>(b % 8));
     for (u32 k = 0; k < nl; k++) {
       BitK v;
       if (leafBit(t, types, L, leaves[k], b, v)) {

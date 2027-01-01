@@ -73,6 +73,9 @@ struct Cell {
   // form created over bytes whose values it does not know (with values, from which the created object's value would come by
   // one reading of [intro.object]/13, MODEL.md 9.1's S76 [I]); every write replaces the cell, ending the mark.
   bool repr = false;
+  // S84 (Alloc.reprWide in Machine.lean): with `repr`, the bytes held the extra bits of a bit-field wider than its type after a
+  // store to it (repr::Pad::WideStore) when implicit object creation created it, so that a read names the case (reprStop).
+  bool reprWide = false;
 };
 struct Alloc {
   TypeId ty;
@@ -3335,6 +3338,163 @@ struct Machine {
     }
     free(lv.p);
   }
+  // S84 (valueBits in Machine.lean): the bit ranges [lo, hi), from the start of an object of type T implicit object creation
+  // creates, of the value representations of its scalar subobjects (scalarParts): a scalar's bytes, a bit-field's value bits; every
+  // other bit a padding bit ([basic.types.general]/2).
+  struct BitRange { u64 lo, hi; };
+  void valueBitsOf(TypeId ty, u64 off, Vec<BitRange>& out, u32 fuel) {
+    if (fuel == 0) return;
+    const Type& x = types[ty];
+    if (x.kind == TyKind::Array) {
+      u64 es = sizeOf(x.inner);
+      for (u32 k = 0; k < x.bound; k++) valueBitsOf(x.inner, off + k * es, out, fuel - 1);
+      return;
+    }
+    if (x.kind == TyKind::Class) {
+      const ClassLayout* c = L.cls(x.cls);
+      if (!c || c->isUnion) return;
+      Vec<Kid> kids;
+      classKids(*c, false, off, kids);
+      for (u32 i = 0; i < kids.n; i++) {
+        if (kids[i].part.k == PartK::Bits) {
+          u64 st = 8 * kids[i].off + kids[i].part.sh;
+          out.push(BitRange{st, st + L.valueWidth(t, types, kids[i].ty, kids[i].part.w)});
+        } else
+          valueBitsOf(kids[i].ty, kids[i].off, out, fuel - 1);
+      }
+      free(kids.p);
+      return;
+    }
+    if (x.kind == TyKind::Ref) return;
+    out.push(BitRange{8 * off, 8 * (off + sizeOf(ty))});
+  }
+  // S84 (padOfBits in Machine.lean): the padding state of a byte's padding bits (`isPad`) from the states `bs` the storage's bits
+  // had before the creation, by [basic.indet]/1's order, else their values (repr::Pad::ofByte); false without a padding bit.
+  static bool padOfBits(const bool* isPad, const repr::BitK* bs, repr::Pad& out) {
+    bool any = false, indet = false, opaque = false, err = false;
+    u64 v = 0;
+    for (u32 j = 0; j < 8; j++) {
+      if (!isPad[j]) continue;
+      any = true;
+      switch (bs[j]) {
+      case repr::BitK::Indet: indet = true; break;
+      case repr::BitK::Opaque: opaque = true; break;
+      case repr::BitK::Err: err = true; break;
+      case repr::BitK::One: v += u64(1) << j; break;
+      default: break;
+      }
+    }
+    if (!any) return false;
+    out = indet ? repr::Pad::Indet : opaque ? repr::Pad::Opaque : err ? repr::Pad::Err : repr::Pad::ofByte(v);
+    return true;
+  }
+  // S84 (createdPads in Machine.lean): the padding states of the padding bytes of `cnt` objects of type T implicit object creation
+  // creates from byte `s` of the storage root `r` (family `fam`) on, over the objects `all` before the reuse, by their own offsets
+  // from `off0`, in ranges (coalescePads): MODEL.md 9.4's S84 [I], reading (a) extended to the created objects' padding bits.
+  struct PadRun { u64 lo, hi; repr::Pad p; };
+  void createdPadsOf(TypeId T, const Vec<RegionObj>& all, const Vec<FamPart>& parts, const Vec<u32>& fam, u32 r, u64 s, u64 off0,
+                     u64 cnt, Vec<PadRun>& out) {
+    Vec<BitRange> vb;
+    valueBitsOf(T, 0, vb, 1000);
+    u64 sz = sizeOf(T);
+    Vec<u8> masks;   // 8 per byte of T: 1 for a padding bit
+    bool anyPad = false;
+    for (u64 b = 0; b < sz; b++)
+      for (u32 j = 0; j < 8; j++) {
+        u64 i = 8 * b + j;
+        bool val = false;
+        for (u32 k = 0; k < vb.n && !val; k++) val = vb[k].lo <= i && i < vb[k].hi;
+        masks.push(val ? 0 : 1);
+        anyPad = anyPad || !val;
+      }
+    free(vb.p);
+    if (anyPad) {
+      Vec<repr::Leaf> lv;
+      regionLeavesOf(all, parts, lv);
+      const Alloc root = allocs[r];
+      auto pad = [&](u64 x) { return familyPadAt(root, fam, x); };
+      for (u64 k = 0; k < cnt; k++)
+        for (u64 b = 0; b < sz; b++) {
+          bool isPad[8];
+          bool some = false;
+          for (u32 j = 0; j < 8; j++) {
+            isPad[j] = masks[b * 8 + j] != 0;
+            some = some || isPad[j];
+          }
+          if (!some) continue;
+          repr::BitK bs[8];
+          repr::regionBits(t, types, L, lv.p, lv.n, pad, 8 * (s + k * sz + b), 8, bs);
+          repr::Pad p;
+          if (!padOfBits(isPad, bs, p)) continue;
+          u64 x = off0 + k * sz + b;
+          if (out.n > 0 && out[out.n - 1].hi == x && out[out.n - 1].p == p) out[out.n - 1].hi = x + 1;
+          else out.push(PadRun{x, x + 1, p});
+        }
+      free(lv.p);
+    }
+    free(masks.p);
+  }
+  // S84 (createdWide, markWide in Machine.lean): of the cells `made` of `cnt` objects of type T created from byte `s` on, those not
+  // known whose scalar's bytes hold a byte whose padding state is WideStore, marked Cell::reprWide.
+  void markWideOf(TypeId T, const Vec<u32>& fam, u32 r, u64 s, u64 cnt, Vec<Cell>& made) {
+    bool anyWide = false;
+    for (u32 i = 0; i < fam.n && !anyWide; i++)
+      for (u32 e = allocs[fam[i]].pads; e != NONE && !anyWide; e = padEntries[e].next)
+        anyWide = padEntries[e].p == repr::Pad::WideStore;
+    if (!anyWide) return;
+    const Alloc root = allocs[r];
+    auto wideIn = [&](u64 lo, u64 hi) {
+      for (u64 x = lo; x < hi; x++)
+        if (familyPadAt(root, fam, x) == repr::Pad::WideStore) return true;
+      return false;
+    };
+    u64 sz = sizeOf(T);
+    auto mark = [&](u64 i) {
+      if (i < made.n && made[i].repr) made[i].reprWide = true;
+    };
+    if (types[T].kind != TyKind::Class) {
+      for (u64 k = 0; k < cnt; k++)
+        if (wideIn(s + k * sz, s + (k + 1) * sz)) mark(k);
+      return;
+    }
+    u32 n = L.cellCount(types, T);
+    for (u64 k = 0; k < cnt; k++) {
+      u32 path[kMaxPath];
+      wideParts(T, path, 0, T, 0, s + k * sz, k * n, wideIn, mark, 1000);
+    }
+  }
+  template <class WideIn, class Mark>
+  void wideParts(TypeId T, u32* path, u32 pn, TypeId ty, u64 off, u64 base, u64 from, WideIn& wideIn, Mark& mark, u32 fuel) {
+    if (fuel == 0 || pn >= kMaxPath) return;
+    const Type& x = types[ty];
+    if (x.kind == TyKind::Array) {
+      u64 es = sizeOf(x.inner);
+      for (u32 k = 0; k < x.bound; k++) {
+        path[pn] = k;
+        wideParts(T, path, pn + 1, x.inner, off + k * es, base, from, wideIn, mark, fuel - 1);
+      }
+      return;
+    }
+    if (x.kind == TyKind::Class) {
+      const ClassLayout* c = L.cls(x.cls);
+      if (!c || c->isUnion) return;
+      Vec<Kid> kids;
+      classKids(*c, false, off, kids);
+      for (u32 i = 0; i < kids.n; i++) {
+        path[pn] = kids[i].k;
+        if (kids[i].part.k == PartK::Bits) {
+          u64 st = 8 * (base + kids[i].off) + kids[i].part.sh;
+          if (wideIn(st / 8, (st + L.valueWidth(t, types, kids[i].ty, kids[i].part.w) + 7) / 8))
+            mark(from + cellIndex(T, path, pn + 1));
+        } else
+          wideParts(T, path, pn + 1, kids[i].ty, kids[i].off, base, from, wideIn, mark, fuel - 1);
+      }
+      free(kids.p);
+      return;
+    }
+    if (x.kind == TyKind::Ref) return;
+    if (wideIn(base + off, base + off + sizeOf(ty))) mark(from + cellIndex(T, path, pn));
+  }
   // S76 (bytesState in Machine.lean): 0 every byte of [s, e) one of a scalar object within its lifetime (no bit-field or reference)
   // whose value is indeterminate, 1 every one of such an object whose value is erroneous, 2 otherwise.
   int bytesState(const Vec<RegionObj>& all, const Vec<FamPart>& parts, u64 s, u64 e) const {
@@ -3448,10 +3608,15 @@ struct Machine {
     return found;
   }
   // S76 (reprStop in Machine.lean): a read of a value implicit object creation by a call of a non-allocating form did not know.
-  bool reprStop(bool copy) {
+  // S84 (reprStopMsg): `wide`, the bytes held the extra bits of a bit-field wider than its type after a store (Cell::reprWide).
+  bool reprStop(bool copy, bool wide = false) {
     char m[700];
-    snprintf(m, sizeof m, "a read of %s that implicit object creation by a call of a non-allocating form created over bytes whose values the machine does not know (padding, the bytes of a pointer or a bit-field, storage of an object whose lifetime ended, or an object of a class type), with no value written since, is not in the reference yet",
-             copy ? "an object of class type with a subobject" : "an object");
+    if (wide)
+      snprintf(m, sizeof m, "a read of %s that implicit object creation by a call of a non-allocating form created over the extra bits of a bit-field wider than its type after a store to it, which the draft gives no value (Clang writes zero bits, GCC keeps them), with no value written since, is not in the reference yet",
+               copy ? "an object of class type with a subobject" : "an object");
+    else
+      snprintf(m, sizeof m, "a read of %s that implicit object creation by a call of a non-allocating form created over bytes whose values the machine does not know (padding, the bytes of a pointer or a bit-field, storage of an object whose lifetime ended, or an object of a class type), with no value written since, is not in the reference yet",
+               copy ? "an object of class type with a subobject" : "an object");
     return stop("not in the reference yet", m);
   }
   bool viewNope(const char* what) {
@@ -3722,9 +3887,19 @@ struct Machine {
       Vec<Cell> made;
       repr::Basic_ rb;
       bool decodes = st == 2 && (repr::reprBasic(types, L, T, rb.b) || types[T].kind == TyKind::Class);
-      if (decodes) createdOf(T, all, parts, fam, r, s, keep ? 1 : cnt, made);
+      if (decodes) {
+        createdOf(T, all, parts, fam, r, s, keep ? 1 : cnt, made);
+        // S84: the cells over the extra bits of a wide bit-field after a store (markWideOf, Cell::reprWide)
+        markWideOf(T, fam, r, s, keep ? 1 : cnt, made);
+      }
+      // S84: the created objects' padding states from the storage's bits before the creation (createdPadsOf; before S84 not known)
+      Vec<PadRun> runs;
+      u64 plo = 0, phi = 0;
+      if (keep) subRange(kl, plo, phi);
+      createdPadsOf(T, all, parts, fam, r, s, plo, keep ? 1 : cnt, runs);
       if (!endOverlapping(r, s, e, keep ? &kl : nullptr, nest, ns, ne)) {
         free(made.p);
+        free(runs.p);
         break;
       }
       if (keep) {
@@ -3748,12 +3923,11 @@ struct Machine {
         out = addrOf(kl);
         allocs[a].viewPtr = out;
         allocs[a].viewDone = true;
-        {
-          // S81: the created object's padding, its storage's contents, which the machine does not keep: not known
-          u64 plo, phi;
-          subRange(kl, plo, phi);
-          setPads(kl.alloc, plo, phi, repr::Pad::Opaque);
-        }
+        // S81: the created object's padding, its storage's contents, which the machine does not keep: not known; S84: each padding
+        // byte's state from the storage's bits before the creation (createdPadsOf), the others not known
+        setPads(kl.alloc, plo, phi, repr::Pad::Opaque);
+        for (u32 i = 0; i < runs.n; i++) setPads(kl.alloc, runs[i].lo, runs[i].hi, runs[i].p);
+        free(runs.p);
         res = 1;
         break;
       }
@@ -3772,6 +3946,9 @@ struct Machine {
       x.noObj = false;
       x.implicit = true;
       x.view = false;
+      // S84: the created objects' padding states, by `a`'s own offsets (a region allocation's, padKnown; before S84 not known)
+      for (u32 i = 0; i < runs.n; i++) setPads(a, runs[i].lo, runs[i].hi, runs[i].p);
+      free(runs.p);
       res = 0;
     } while (false);
     free(fam.p);
@@ -4029,13 +4206,21 @@ struct Machine {
           return stop("not in the reference yet", "a copy of an object of class type part of whose storage a placement new-expression reused for another object is not in the reference yet");
         }
       }
-      // S76: a member whose value implicit object creation did not know (Alloc.repr in Machine.lean)
-      for (u32 k = 0; k < tys.n; k++) {
-        const Cell& c = cells[allocs[l.alloc].cellFrom + idx + k];
-        if (c.indet && c.repr) {
+      // S76: a member whose value implicit object creation did not know (Alloc.repr in Machine.lean); S84: naming the extra bits
+      // of a wide bit-field after a store where one such member's bytes held them (Cell::reprWide)
+      {
+        bool anyRepr = false, anyWide = false;
+        for (u32 k = 0; k < tys.n; k++) {
+          const Cell& c = cells[allocs[l.alloc].cellFrom + idx + k];
+          if (c.indet && c.repr) {
+            anyRepr = true;
+            anyWide = anyWide || c.reprWide;
+          }
+        }
+        if (anyRepr) {
           free(variant.p);
           free(tys.p);
-          return reprStop(true);
+          return reprStop(true, anyWide);
         }
       }
       // S72: indeterminate values (Alloc.indet) are copied memberwise too (copyCells in Machine.lean; S62 to S71 stopped):
@@ -4070,7 +4255,7 @@ struct Machine {
     reads.push(key(l.alloc, idx));
     const Cell& c = cells[a.cellFrom + idx];
     // S76: a value implicit object creation did not know (Alloc.repr in Machine.lean)
-    if (c.indet && c.repr) return reprStop(false);
+    if (c.indet && c.repr) return reprStop(false, c.reprWide);
     // S62: an indeterminate value of an object a placement new-expression created (Alloc.indet), also where a
     // zero-initialization before its initialization wrote the cell
     if (c.indet) {
@@ -4113,7 +4298,7 @@ struct Machine {
     u32 idx = cellIndex(a.ty, l.path, l.pathN);
     reads.push(key(l.alloc, idx));
     const Cell& c = cells[a.cellFrom + idx];
-    if (c.indet && c.repr) return reprStop(false);   // S76
+    if (c.indet && c.repr) return reprStop(false, c.reprWide);   // S76
     v = Val();
     if (c.indet) {   // [basic.indet]/1: dynamic storage duration, also where a zero-initialization wrote the cell first
       v.kind = VK::Unset;
@@ -4173,7 +4358,8 @@ struct Machine {
             u32 w = L.width(*c, m), vw = L.valueWidth(t, types, L.member(*c, m), w);
             if (vw < w) {
               u64 st = 8 * L.offsetOf(t, types, a.ty, l.path, l.pathN) + L.shift(*c, m);
-              setPads(l.alloc, (st + vw) / 8, (st + w + 7) / 8, repr::Pad::Opaque);
+              // S84: WideStore, not known, naming the case (before S84 Opaque)
+              setPads(l.alloc, (st + vw) / 8, (st + w + 7) / 8, repr::Pad::WideStore);
             }
           }
         }
@@ -4187,15 +4373,45 @@ struct Machine {
       bool any = false;
       for (u32 i = 0; i < var.n; i++) any = any || var[i];
       free(var.p);
-      // S82: and a copy of a class with a bit-field wider than its type, whose extra bits a store may or may not write
+      // S82: and a copy of a class with a bit-field wider than its type, whose extra bits a store may or may not write; S84: those
+      // extra bits WideStore, so that a read of an object created over them names the case
+      bool variant = any;
       if (!any) any = hasWideField(vt);
       if (any) {
         u64 lo, hi;
         subRange(l, lo, hi);
         setPads(l.alloc, lo, hi, repr::Pad::Opaque);
+        if (!variant) wideExtras(l.alloc, vt, lo, 1000);
       }
     }
     return true;
+  }
+  // S84 (storeVal's walk by scalarParts in Machine.lean): the extra bits of each bit-field wider than its type among the subobjects
+  // of the object of type `ty` at byte `off` of allocation `x` (not within a union) WideStore.
+  void wideExtras(u32 x, TypeId ty, u64 off, u32 fuel) {
+    if (fuel == 0) return;
+    const Type& tt = types[ty];
+    if (tt.kind == TyKind::Array) {
+      u64 es = sizeOf(tt.inner);
+      for (u32 k = 0; k < tt.bound; k++) wideExtras(x, tt.inner, off + k * es, fuel - 1);
+      return;
+    }
+    if (tt.kind != TyKind::Class) return;
+    const ClassLayout* c = L.cls(tt.cls);
+    if (!c || c->isUnion) return;
+    Vec<Kid> kids;
+    classKids(*c, false, off, kids);
+    for (u32 i = 0; i < kids.n; i++) {
+      if (kids[i].part.k == PartK::Bits) {
+        u32 w = kids[i].part.w, vw = L.valueWidth(t, types, kids[i].ty, w);
+        if (vw < w) {
+          u64 st = 8 * kids[i].off + kids[i].part.sh;
+          setPads(x, (st + vw) / 8, (st + w + 7) / 8, repr::Pad::WideStore);
+        }
+      } else
+        wideExtras(x, kids[i].ty, kids[i].off, fuel - 1);
+    }
+    free(kids.p);
   }
   bool storeValRaw(const Loc& l, const Val& v) {
     if (!live(l.alloc)) return false;

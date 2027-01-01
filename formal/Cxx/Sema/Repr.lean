@@ -184,20 +184,35 @@ inductive Bit where
 /-- S81: the state of padding bits, which no scalar object's value representation holds ([basic.types.general]/2): zero (static
 storage duration, [basic.start.static]/2, and zero-initialization, [dcl.init.general]/5: "its padding bits are initialized to zero
 bits"), erroneous (automatic storage duration, [basic.indet]/1), indeterminate (dynamic storage duration), or not known to the
-machine. -/
+machine. S84: also padding bits with the values of a byte's bits, and a not-known state that says why. -/
 inductive Pad where
   | zero
   | err
   | indet
   | opaque
+  /-- S84 (MODEL.md 9.1's S84 [D]): padding bits whose values are the bits of `v` (1 to 255; a byte of value 0 is `zero`,
+  `Pad.ofByte`) at their positions within the byte, which an object implicit object creation created has where the storage held a
+  byte with a value ([obj.lifetime]/5: "The object representation of a is the contents of the storage prior to the call"; MODEL.md
+  9.4's S84 [I]). Bit `j` of the byte is `v`'s bit `j`, a value bit of an object there its own (`leafBit`). -/
+  | byte : Nat → Pad
+  /-- S84: not known, as `opaque`, because they are the extra bits of a bit-field wider than its type after a store to it
+  ([class.bit]/1, S82's `storeVal`), which the draft gives no value (MODEL.md 9.1's S82 [I]); kept apart so that a read of an object
+  implicit object creation created over them names the case (`Eval.reprStop`). -/
+  | wideStore
   deriving DecidableEq, Repr, Inhabited
 
-/-- S81: the state of a padding bit in the padding state `p`. -/
-def Pad.bit : Pad → Bit
-  | .zero => .val false
-  | .err => .err
-  | .indet => .indet
-  | .opaque => .opaque
+/-- S81: the state of padding bit `j` (0 the least significant of its byte) in the padding state `p`; S84: `.byte v`'s `v`'s bit `j`
+(before S84 the state did not depend on the bit's position: `Formal/CreatedPad.lean`'s `bit_old`). -/
+def Pad.bit : Pad → Nat → Bit
+  | .zero, _ => .val false
+  | .err, _ => .err
+  | .indet, _ => .indet
+  | .opaque, _ => .opaque
+  | .byte v, j => .val (v.testBit j)
+  | .wideStore, _ => .opaque
+
+/-- S84: the padding state of padding bits with the values of the byte `v`'s bits: `zero` for 0, else `byte v`. -/
+def Pad.ofByte (v : Nat) : Pad := if v % 256 == 0 then .zero else .byte (v % 256)
 
 /-- S81: bit `k` (0 the least significant) of a byte. -/
 def Byte.bitAt : Byte → Nat → Bit
@@ -282,7 +297,7 @@ def regionBytesP (t : Target) (L : Layouts) (leaves : List Leaf) (pad : Nat → 
     let x := s + k
     match leaves.find? (fun lf => lf.field.isNone && lf.off ≤ x && x < lf.off + size t L lf.ty) with
     | some lf => if lf.plain then (encode t L lf.ty lf.val).getD (x - lf.off) .opaque else .opaque
-    | none => ofBits ((List.range 8).map fun j => ((leaves.findSome? (leafBit t L · (8 * x + j))).getD (pad x).bit))
+    | none => ofBits ((List.range 8).map fun j => ((leaves.findSome? (leafBit t L · (8 * x + j))).getD ((pad x).bit j)))
 
 /-- S81: the bits from bit `i` on, `n` of them, of a region (as `regionBytesP` computes them), for a bit-field implicit object
 creation creates over them (`Eval.createdCells`). -/
@@ -291,6 +306,6 @@ def regionBits (t : Target) (L : Layouts) (leaves : List Leaf) (pad : Nat → Pa
     let b := i + j
     match leaves.find? (fun lf => lf.field.isNone && lf.off ≤ b / 8 && b / 8 < lf.off + size t L lf.ty) with
     | some lf => (if lf.plain then (encode t L lf.ty lf.val).getD (b / 8 - lf.off) .opaque else .opaque).bitAt (b % 8)
-    | none => (leaves.findSome? (leafBit t L · b)).getD (pad (b / 8)).bit
+    | none => (leaves.findSome? (leafBit t L · b)).getD ((pad (b / 8)).bit (b % 8))
 
 end Cxx.Repr

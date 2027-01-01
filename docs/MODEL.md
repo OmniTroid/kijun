@@ -2878,8 +2878,8 @@ read through `char` or `unsigned char` (S80's byte-0 [I]), so byte 0 of an autom
 `Alloc::pad`, `Alloc::pads`, `Machine::padEntries`): the state of its storage's padding bits when obtained, by storage duration (zero for
 static, [basic.start.static]/2 and the note of [basic.indet]/1; erroneous for a variable, a parameter or a handler's variable with
 automatic storage duration and indeterminate for a new-expression's or an allocation function call's storage, [basic.indet]/1; not known
-for every other allocation: temporaries, whose storage duration CWG1634 leaves open, the exception object, region allocations, the
-constant mode's), and the byte ranges changed since, the latest first: zero where a zero-initialization zeroed them
+for every other allocation: temporaries, whose storage duration CWG1634 leaves open, the exception object, region allocations (S84:
+with a padding state of their own from then on, the S84 [D] below), the constant mode's), and the byte ranges changed since, the latest first: zero where a zero-initialization zeroed them
 ([dcl.init.general]/5: "its padding bits are initialized to zero bits"), not known where the machine cannot tell what replaced them. A
 byte is padding to a read when no scalar of the object within its lifetime holds it (an empty class's byte, a union's bytes beyond its
 active member, a union without one, an unnamed bit-field's bits), and its state is known only while no object of the allocation ended its
@@ -2933,6 +2933,33 @@ first step of a `build` extended to every position, which a mem-initializer's li
 leaves every zero step as it was, so removing the marks gives the tree without them (`Formal/PadZero.lean`'s `markZero_unmark`), and the
 snapshot of both tools was unchanged with the marks written and not read. S83 also fixed `m()` of an array member, which zeroed the array
 and initialized no element by its constructor (since the first commit; `Env.valueInitSub`).
+
+**[D]** (S84) Region allocations have a padding state of their own, by their own offsets (`padKnown` no longer excludes `Alloc.region`;
+C++ the same): not known when made (`Alloc.pad` opaque, `Formal/CreatedPad.lean`'s `padAt_fresh`), known per range where the machine
+sets it (a value-initialization's zero padding, `padMark`; the padding implicit object creation gives the objects it creates,
+`viewChoose`; S82's and S81's not-known ranges); `byteAt` reads a region allocation's own state (before S84 not known). What stays
+excluded from `padKnown` and why: ended objects, vacant places and reuses (`Alloc.ended`, `vacant`, `reused`, `partly`, `unbegun`: the
+ended-storage question, docs/UNCLEAR.md, not decided), S68's reuse of an allocation function call's storage (`reuses`, `reusedBy`), S71's
+arrays around an object at such storage's start (`around`, `aroundOf`: one allocation's cells seen as two), and views until implicit object
+creation chose (`viewOf`). The padding state of a byte of a storage root is read from the allocation of its family that holds it
+(`familyPadAt`; C++ `Machine::familyPadAt`): the newest region allocation whose storage holds the byte and whose state is known, else the
+root's (`padAt`), so nested creations read the padding of the region that holds the byte; without region allocations the root's
+(`familyPadAt_root`). Step 2 of S84, its own commit, changed no outcome (no region allocation's padding was read before step 3).
+
+**[D]** (S84) Padding bits with the values of a byte: `Repr.Pad.byte v` (C++ `repr::Pad` became a struct of a `PadK` and the byte
+`v`), the bits of `v` at the padding positions of their byte (`Pad.bit` takes the bit's index; `Pad.ofByte v` is `zero` for 0, so
+`padAllZero` and `padMaybeZero` are unchanged for every earlier state: `Formal/CreatedPad.lean`'s `bit_old`, `ofByte_zero`,
+`ofBits_byte`). Written only by implicit object creation (9.4's S84 [I]): a created object's padding byte over a byte the storage held
+with a value (`later-operator-new-non-allocating-class-padding-over-nonzero-byte.cpp` of S83, now running: 5, as Clang and GCC read).
+Considered: (b) keeping such a byte not known, a stop naming the case; (a) stays within the padding state's functions (`regionBytesP`,
+`regionBits`, `padAllZero`, `padMaybeZero`, `termCopy` unchanged but for the bit's index) and never reaches a value representation:
+the class's members are read from their cells, never from padding, and a memberwise copy ([class.copy.ctor]/14) leaves the
+destination's padding its own (S81's [D]); a union's copy makes it not known. **[D]** (S84) `Repr.Pad.wideStore`, not known as `opaque`,
+for the extra bits of a bit-field wider than its type after a store to it or a copy of a class with one (`storeVal`; S82's [I] kept):
+a created object's cell whose bytes hold such a byte is marked (`Alloc.reprWide`, C++ `Cell::reprWide`, `createdWide`, `markWide`), so
+`reprStop` names the case ("... created over the extra bits of a bit-field wider than its type after a store to it, which the draft gives
+no value ..."); every other not-known cell keeps S76's message (`reprStopMsg`, `reprStop_kind`: the same stop, another message).
+Considered: a reason on every not-known range (after a union copy, ended storage, a pointer's byte), which no other stop needs yet.
 
 **[I]** (S82, docs/UNCLEAR.md's [class.bit]/1, [basic.types.general]/2 entry on the extra bits after a store) The extra bits of a
 bit-field wider than its type are padding bits of the bit-field object ([class.bit]/1, [basic.types.general]/2): no leaf holds them
@@ -4508,15 +4535,26 @@ indeterminate, the read undefined), was rejected: [obj.lifetime]/5's `E` denotes
 and both compilers follow (a). Objects of class types are created too (`createdObjCells`, `scalarParts`; before S81 S76's mark): each
 scalar subobject gets `decode` of its bytes, a bit-field `decodeField` of its bits (`Formal/PadBits.lean`'s `createdObjCells_part`), a
 `bool` member over a byte other than 0 and 1 is undefined when read, the cells of a union and of reference members stay S76's marks
-(implicit object creation begins no union member's lifetime, S69's [I]; S71's unbegun subobjects stop before). **[D]** A created class's
-own padding is not known (its storage's contents, which the machine does not keep per byte, `setPads` in the exact-object case; a region
-allocation's padding not known anyway): [bit.cast]/2 makes a result's padding unspecified, and a read stops rather than take one value.
-S83 (kept, first in CLAUDE.md's Next): [obj.lifetime]/5's "The object representation of a is the contents of the storage prior to the
-call" with reading (a) settles it (Clang and GCC keep the bytes: docs/UNCLEAR.md's [obj.lifetime]/5 entry, probes
-`tests/unclear/obj-lifetime-5-created-padding.{1,2}.cpp`), but saying it needs the padding state of a region allocation known (padKnown
-excludes regions) and the nested creations' padding read per allocation of the storage root's family, not the root's alone; what stays
-not known then: a byte with a value other than 0 (the vocabulary has no value), an opaque byte, ended storage (`later-operator-new-non-allocating-class-padding-over-*.cpp`).
-Lemma A1's direction as S80's: each value is the one every member of `K` with that object gives.
+(implicit object creation begins no union member's lifetime, S69's [I]; S71's unbegun subobjects stop before). S81's [D] that a created class's own
+padding is not known is replaced by S84's [I] below. Lemma A1's direction as S80's: each value is the one every member of `K` with that
+object gives.
+
+**[I]** (S84, docs/UNCLEAR.md's [obj.lifetime]/5, [bit.cast]/3 entry on a created object's padding bits; S83's probes) A created object's
+own padding bits are reading (a)'s too, [obj.lifetime]/5's "The object representation of a is the contents of the storage prior to the
+call": each byte of an object of a class type implicit object creation creates by a call of a non-allocating form that has a padding bit
+(a bit of no scalar subobject's value representation, `valueBits`: padding, the bytes of a union no member of which is active, S69's
+[I], an empty member's byte, a wide bit-field's extra bits) takes the state of the storage's bits at its padding positions before the
+creation (`createdPads`, `padOfBits`, in both branches of `viewChoose`, the exact object's allocation and the region allocation; C++
+`createdPadsOf`): by [basic.indet]/1's order, an indeterminate bit indeterminate, else one not known not known, else an erroneous bit
+erroneous, else their values (zero over a byte of value 0, 9.1's S84 [D] `Repr.Pad.byte` over another), per bit within a byte a
+bit-field partly holds (exact for every read of the byte, whose `ofBits` takes the same order). The storage's bits are S81's
+(`Repr.regionBits` over the old objects' leaves, with the padding state of the allocation of the root's family holding each byte,
+`familyPadAt`), so nested creations read the padding of the region a creation before them made. [bit.cast]/3's "Padding bits of the
+result are unspecified" (reading (b)) was not applied: the rule of [obj.lifetime]/5 for the object representation comes first and
+`bit_cast`'s is cited for values only, and both compilers keep the storage's bytes (docs/UNCLEAR.md's probes). What stays not known: a
+pointer's bytes (no provenance), the storage of an ended object (the ended-storage entry, not decided), the extra bits after a store
+(S82's [I]), padding the root's state does not know (reused storage). Lemma A1's direction as S80's: every member of `K` with the object
+of `T` at the region's start has that object with those bytes, its object representation the storage's.
 
 ### 9.5 What the reference executor establishes
 
@@ -6279,6 +6317,24 @@ Destructors and the end of lifetimes (`destroyObj`, `fullExprD` and `destroyAll`
   missed one; since S81), and in the reference a default member initializer `A a{};` with S65's mark (an internal stop; since S65).
   No event, read or schema field; every earlier outcome, message, layout and log unchanged (the snapshot of both tools compared after
   each step). No compiler deviation found.
+- **[D]** (S84) The padding of objects created over bytes ([obj.lifetime]/5, [intro.object]/13, [basic.indet]/1,
+  [basic.types.general]/2, [class.bit]/1; 9.1's S84 [D]s, 9.4's S84 [I]). What runs: a read through `unsigned char` of a padding byte of
+  an object of a class type a call of a non-allocating form created, directly (byte 0 of its object representation) or through an
+  object created over it: zero over zero bytes or zero padding (static storage duration, value-initialized objects), the value of a byte
+  over one, erroneous and indeterminate over such bytes, the padding bits within a byte a bit-field partly holds, a union's bytes, an
+  empty member's byte, a wide bit-field's extra bits before any store; the exact object's padding (S76's transparent replacement) and
+  nested creations'. What stops: a created object's padding over a pointer's byte, over the storage of an ended object, over the extra
+  bits of a wide bit-field after a store (with its own message now: `later-bit-field-wide-repr-extra-bits-after-store.cpp`, `-after-copy.cpp`).
+  **[I]** (docs/UNCLEAR.md's [expr.static.cast]/12 entry) a member of a union that is not its active member is no "object b" a pointer
+  converted from `void*` points to ([expr.static.cast]/12, [intro.object]/1): `activeAlong` in `fromVoid` and `resolveAt0`, so the
+  pointer keeps pointing to the union or the class enclosing it (GCC's constant evaluator points to the member, reading (b)). Bugs of
+  earlier steps found and fixed, in both tools: a read through `unsigned char` or `char` of the object representation of a class or
+  union whose union member is not active, at the start of storage an allocation function returned (since S68, S70) or after a
+  conversion from `void*` (since the conversion entered the subset), called undefined ([basic.life]/8): the member was taken for the
+  object read (`implicit-object-union-no-active-repr-read.cpp`, `union-void-pointer-inactive-member.cpp`). No event, read or schema field;
+  every earlier outcome, message, layout and log unchanged but those of the `later-` programs lifted and the message of S82's
+  after-store stop (the snapshot of both tools compared after each step). No compiler deviation found beyond the catalogue's
+  `constexpr-void-pointer-interconvertible-member` (GCC, S70).
 - **[D]** (S82) Bit-fields wider than their type ([class.bit]/1, /4, [basic.types.general]/2, [conv.prom]/5, [expr.assign]/4; 9.1's S82
   [I], 10's S82 [D], the bit-field entries of 14 above). What runs: their declarations (both tools' `elabItems` stop gone), their layout
   by the Itanium ABI's `sizeof(T)*8 < n` case, in classes, unions and base classes, their values (their type's) at run time and in

@@ -147,7 +147,7 @@ theorem ofBits_err (bs : List Bit) (h : Bit.err ∈ bs) (hi : Bit.indet ∉ bs) 
 
 /-- The padding state of static storage duration and of zero-initialization gives zero bits ([basic.start.static]/2,
 [dcl.init.general]/5). -/
-theorem pad_zero_bit : Pad.zero.bit = .val false := rfl
+theorem pad_zero_bit (j : Nat) : Pad.zero.bit j = .val false := rfl
 
 theorem ofBits_opaque8 : ofBits ((List.range 8).map fun _ => Bit.opaque) = .opaque := by decide
 
@@ -191,7 +191,7 @@ theorem regionBytesP_old (t : Target) (L : Layouts) (leaves : List Leaf) (s e : 
     rw [List.find?_eq_none] at hnone
     have hn : ∀ lf ∈ leaves, ¬ (lf.off ≤ s + k ∧ s + k < lf.off + size t L lf.ty) := by
       intro lf hlf h; have := hnone lf hlf; simp_all
-    have : ((List.range 8).map fun j => ((leaves.findSome? (leafBit t L · (8 * (s + k) + j))).getD (Pad.opaque).bit)) =
+    have : ((List.range 8).map fun j => ((leaves.findSome? (leafBit t L · (8 * (s + k) + j))).getD ((Pad.opaque).bit j))) =
         (List.range 8).map fun _ => Bit.opaque := by
       apply List.map_congr_left
       intro j hj

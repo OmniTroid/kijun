@@ -171,6 +171,10 @@ structure Alloc where
   that ends a cell's indeterminate value ends this mark as well, and one that makes a cell's value indeterminate again removes the
   mark (`storeVal`, `reusedAlloc`). A read of such a cell stops (`readAt`, `readCarry`, `reprStop`). -/
   repr : List Nat := []
+  /-- S84: of the cells in `repr`, those whose bytes held the extra bits of a bit-field wider than its type after a store to it
+  (`Repr.Pad.wideStore`) when implicit object creation created them (`createdWide`), so that a read of one names the case
+  (`reprStop`); every write ends the mark (`writeRepr`). -/
+  reprWide : List Nat := []
   /-- S71: the places among `ended`, by their canonical paths, of the subobjects of objects implicit object creation created
   that are not of implicit-lifetime types ([intro.object]/13's note: "Such operations do not start the lifetimes of subobjects of
   such objects that are not themselves of implicit-lifetime types"; MODEL.md 9.1's S71 [D]): their lifetime has not begun (no
@@ -1279,7 +1283,7 @@ def reusedAlloc (a : Alloc) (p : List Nat) (i n : Nat) : Alloc :=
   let below (q : List Nat) : Bool := p.isPrefixOf q
   let indet := (List.range n).map (i + ·) ++ a.indet.filter fun j => !(i ≤ j && j < i + n)
   { a with cells := cells, states := a.states.filter (!below ·.1), ended := a.ended.filter (!below ·),
-           vacant := a.vacant.filter (!below ·), indet := indet, repr := writeRepr a.repr i n,
+           vacant := a.vacant.filter (!below ·), indet := indet, repr := writeRepr a.repr i n, reprWide := writeRepr a.reprWide i n,
            reused := a.reused.filter (!below ·), partly := a.partly.filter (!below ·),
            unbegun := a.unbegun.filter (!below ·),
            const := if p == [] then false else a.const, constNew := if p == [] then false else a.constNew }
@@ -1836,6 +1840,76 @@ def applyCreated (al : Alloc) (base : Nat) (cs : List (Option Val × Bool × Boo
   let rep := (cs.zipIdx.filter fun (c, _) => c.2.2).map fun (_, k) => base + k
   { al with cells := cells, indet := ind ++ al.indet.filter (!rng.contains ·), repr := rep ++ al.repr.filter (!rng.contains ·) }
 
+/-- S84: the bit ranges `[lo, hi)`, from the start of an object of type `T` implicit object creation creates, of the value
+representations of its scalar subobjects (`scalarParts`): a scalar's bytes, a bit-field's value bits (`Layouts.valueWidth`). Every
+other bit of it is a padding bit ([basic.types.general]/2): padding, the bytes of a union, no member of which implicit object creation
+makes active (MODEL.md 9.4's S69 [I]), an empty class's byte, the extra bits of a bit-field wider than its type ([class.bit]/1). -/
+def valueBits (t : Target) (L : Layouts) (T : Ty) : List (Nat × Nat) :=
+  (scalarParts t L 1000 [] T 0).map fun (_, ty, off, fld) => match fld with
+    | none => (8 * off, 8 * (off + Repr.size t L ty))
+    | some (sh, w) => (8 * off + sh, 8 * off + sh + L.valueWidth t ty w)
+
+/-- S84: the padding state of the padding bits of one byte of a created object, from the states the storage's bits had before the
+creation (`bs`, the byte's eight bits the least significant first: `some b` for a padding bit, whose state was `b`, `none` for a value
+bit): none without a padding bit; else by [basic.indet]/1's order (as `Repr.bitsState`: an indeterminate bit first, then one the
+machine does not know, then an erroneous one), else their values (`Repr.Pad.ofByte`: `zero` where all are 0). Exact for every read of
+the byte (`Repr.ofBits` of the byte's bits takes the same order: `Formal/CreatedPad.lean`). -/
+def padOfBits (bs : List (Option Repr.Bit)) : Option Repr.Pad :=
+  let ps := bs.filterMap id
+  if ps.isEmpty then none
+  else if ps.any (· == .indet) then some .indet
+  else if ps.any (· == .opaque) then some .opaque
+  else if ps.any (· == .err) then some .err
+  else some (Repr.Pad.ofByte ((bs.zipIdx.filter fun (b, _) => b == some (.val true)).foldl (fun acc (_, j) => acc + 2 ^ j) 0))
+
+/-- S84: byte ranges `(lo, hi, p)` with one padding state, from a list of bytes with their states in increasing order: consecutive
+bytes with the same state joined. -/
+def coalescePads : List (Nat × Repr.Pad) → List (Nat × Nat × Repr.Pad)
+  | [] => []
+  | (x, p) :: rest => match coalescePads rest with
+    | (lo, hi, q) :: more => if lo == x + 1 && q == p then (x, hi, p) :: more else (x, x + 1, p) :: (lo, hi, q) :: more
+    | [] => [(x, x + 1, p)]
+
+/-- S84: the padding states of the padding bytes of `cnt` objects of type `T` implicit object creation creates from byte `s` of the
+storage root on, by their own offsets from `off0` (MODEL.md 9.4's S84 [I]: [obj.lifetime]/5's "The object representation of a is the
+contents of the storage prior to the call", reading (a) extended to the created objects' padding bits): each byte with a padding bit
+(`valueBits`), by `padOfBits` of the bits the storage held before the creation (`bitAt`, the region's bits as `Repr.regionBits`
+gives them, the old objects' value bits and their padding states, `familyPadAt`), in ranges (`coalescePads`). -/
+def createdPads (t : Target) (L : Layouts) (T : Ty) (bitAt : Nat → Repr.Bit) (s off0 cnt : Nat) : List (Nat × Nat × Repr.Pad) :=
+  let sz := Repr.size t L T
+  let vb := valueBits t L T
+  let masks : List (List Bool) := (List.range sz).map fun b =>
+    (List.range 8).map fun j => !(vb.any fun (lo, hi) => lo ≤ 8 * b + j && 8 * b + j < hi)
+  coalescePads ((List.range cnt).flatMap fun k => masks.zipIdx.filterMap fun (m, b) =>
+    if m.any id then
+      (padOfBits (m.zipIdx.map fun (isPad, j) => if isPad then some (bitAt (8 * (s + k * sz + b) + j)) else none)).map
+        fun p => (off0 + k * sz + b, p)
+    else none)
+
+/-- S84: of the cells of `cnt` objects of type `T` implicit object creation creates from byte `s` on (indexed as `createdObjCells`
+and `createdCells` give them), those whose scalar's bytes hold a byte whose padding state is `Repr.Pad.wideStore` (the extra bits of a
+bit-field wider than its type after a store to it), for `reprStop`'s message (`Alloc.reprWide`). -/
+def createdWide (t : Target) (L : Layouts) (T : Ty) (pad : Nat → Repr.Pad) (s cnt : Nat) : List Nat :=
+  let sz := Repr.size t L T
+  let wideIn (lo hi : Nat) : Bool := (List.range (hi - lo)).any fun k => pad (lo + k) == .wideStore
+  match T with
+  | .classT _ =>
+    let parts := scalarParts t L 1000 [] T 0
+    let n := L.cellCount T
+    (List.range cnt).flatMap fun k =>
+      let base := s + k * sz
+      (parts.filter fun (_, ty, off, fld) => match fld with
+        | none => wideIn (base + off) (base + off + Repr.size t L ty)
+        | some (sh, w) =>
+          let st := 8 * (base + off) + sh
+          wideIn (st / 8) ((st + L.valueWidth t ty w + 7) / 8)).map fun (q, _, _, _) => k * n + L.cellIndex T q
+  | _ => (List.range cnt).filter fun k => wideIn (s + k * sz) (s + (k + 1) * sz)
+
+/-- S84: allocation `al` with the marks `Alloc.reprWide` of its `n` cells from `base` on given by `ws` (indices among them). -/
+def markWide (al : Alloc) (base n : Nat) (ws : List Nat) : Alloc :=
+  let rng := (List.range n).map (base + ·)
+  { al with reprWide := ws.map (base + ·) ++ al.reprWide.filter (!rng.contains ·) }
+
 /-- S70: implicit object creation's choice in the region of a non-allocating call (`Alloc.viewOf`, the allocation `a`), at the
 first operation through type `ty` (`arith`: pointer arithmetic on a pointer to `ty`) on the pointer to its start (MODEL.md 9.1's
 S70 and S76 [D]s, 9.4's S70 and S76 [I]s). The empty set where it gives the operation defined behavior (`viewTarget`): the pointer
@@ -1982,6 +2056,12 @@ def viewChoose (a : Nat) (ty : Ty) (arith : Bool) : M (Option Ptr) := do
     | .classT _ => createdObjCells t L T leaves pad s k
     | _ => createdCells t L T bytes k
   let decodes := decodesAt L st T
+  -- S84: the created objects' padding states from the storage's bits before the creation (`createdPads`; before S84 not known), and
+  -- the cells over the extra bits of a wide bit-field after a store (`createdWide`, `Alloc.reprWide`)
+  let bitAt : Nat → Repr.Bit := fun i => (Repr.regionBits t L leaves pad i 1).headD .opaque
+  let anyWide := famA.any fun (_, b) => b.pads.any fun (_, _, p) => p == .wideStore
+  let wideOf (cs : List (Option Val × Bool × Bool)) (k : Nat) : List Nat :=
+    if anyWide then (createdWide t L T pad s k).filter fun j => (cs.getD j (none, false, false)).2.2 else []
   endOverlapping r s e keep nest
   match keep with
   | some kl =>
@@ -1992,13 +2072,15 @@ def viewChoose (a : Nat) (ty : Ty) (arith : Bool) : M (Option Ptr) := do
     let rng := (List.range m).map (i + ·)
     let xl' := reusedAlloc xl kl.path i m
     let xl'' : Alloc := if st == 1 then { xl' with indet := xl'.indet.filter (!rng.contains ·) }
-      else if decodes then applyCreated xl' i (created 1)
+      else if decodes then (let cs := created 1; markWide (applyCreated xl' i cs) i cs.length (wideOf cs 1))
       else if st == 2 then { xl' with repr := rng ++ xl'.repr.filter (!rng.contains ·) } else xl'
     let q := ptrTo L xl.ty kl.alloc kl.path
     modify fun st => { st with allocs := st.allocs.set! kl.alloc xl'' }
-    -- S81: the created object's padding, its storage's contents (reading (a)), which the machine does not keep: not known
+    -- S81: the created object's padding, its storage's contents (reading (a)), which the machine does not keep: not known; S84:
+    -- each padding byte's state from the storage's bits before the creation (`createdPads`), the others not known
     let (plo, phi) := subRange t L xl.ty kl.path
     setPads kl.alloc plo phi .opaque
+    for (lo, hi, pp) in createdPads t L T bitAt s plo 1 do setPads kl.alloc lo hi pp
     let al ← getAlloc a
     modify fun st => { st with allocs := st.allocs.set! a { al with viewOf := some (q, true) } }
     return some q
@@ -2009,8 +2091,10 @@ def viewChoose (a : Nat) (ty : Ty) (arith : Bool) : M (Option Ptr) := do
     let al ← getAlloc a
     let al' : Alloc := { al with ty := aty, cells := cells, noObj := false, implicit := true, viewOf := none,
                                  indet := if st == 1 then [] else all, repr := if st == 2 then all else [] }
-    let al' := if decodes then applyCreated al' 0 (created cnt) else al'
+    let al' := if decodes then (let cs := created cnt; markWide (applyCreated al' 0 cs) 0 cs.length (wideOf cs cnt)) else al'
     modify fun st => { st with allocs := st.allocs.set! a al' }
+    -- S84: the created objects' padding states, by `a`'s own offsets (a region allocation's, `padKnown`; before S84 not known)
+    for (lo, hi, pp) in createdPads t L T bitAt s 0 cnt do setPads a lo hi pp
     return none
 
 /-- S70: a location `l` whose allocation is a non-allocating call's region (`Alloc.viewOf`), for an operation through `ty`: where
@@ -2834,13 +2918,20 @@ def stepsTo (l : Loc) (cls : Lookup.ClassId) (ptr : Bool) : List Nat → M Loc
 def indetUCharRead : Stop :=
   .undefined "read of an indeterminate value of unsigned char type where it is none of the uses that may produce one (the initialization of or assignment to an object of that type, an operand of a conditional, comma or cast to that type the use carries, a discarded-value expression): an integral promotion, another conversion, an operand of a built-in operator or a condition [basic.indet]/2"
 
+/-- S76: `reprStop`'s message; S84: `wide`, where the bytes held the extra bits of a bit-field wider than its type after a store to it
+(`Alloc.reprWide`, MODEL.md 9.1's S82 [I]), naming that case. -/
+def reprStopMsg (copy wide : Bool) : String :=
+  let what := if copy then "an object of class type with a subobject" else "an object"
+  if wide then s!"a read of {what} that implicit object creation by a call of a non-allocating form created over the extra bits of a bit-field wider than its type after a store to it, which the draft gives no value (Clang writes zero bits, GCC keeps them), with no value written since, is not in the reference yet"
+  else s!"a read of {what} that implicit object creation by a call of a non-allocating form created over bytes whose values the machine does not know (padding, the bytes of a pointer or a bit-field, storage of an object whose lifetime ended, or an object of a class type), with no value written since, is not in the reference yet"
+
 /-- S76: a read of a value from a cell of an object implicit object creation by a call of a non-allocating form created over bytes
 whose values it does not know (`Alloc.repr`; MODEL.md 9.1's S76 [I], docs/UNCLEAR.md): `copy`, by a copy of an object of class
 type containing it. S80: since the created objects of scalar types get the values of the bytes they are created over
 (`createdCells`), only where some byte is opaque (padding, a pointer's, a bit-field's, storage no object within its lifetime
 occupies, an object of a class type created) or the bytes mix values, indeterminate and erroneous ones. -/
-def reprStop {α : Type} (copy : Bool) : M α :=
-  stop (.notYet s!"a read of {if copy then "an object of class type with a subobject" else "an object"} that implicit object creation by a call of a non-allocating form created over bytes whose values the machine does not know (padding, the bytes of a pointer or a bit-field, storage of an object whose lifetime ended, or an object of a class type), with no value written since, is not in the reference yet")
+def reprStop {α : Type} (copy : Bool) (wide : Bool := false) : M α :=
+  stop (.notYet (reprStopMsg copy wide))
 
 /-- S76: whether cell `i` of allocation `a` holds a value implicit object creation did not know (`Alloc.repr`, within `Alloc.indet`). -/
 def reprCell (a : Alloc) (i : Nat) : Bool := a.indet.contains i && a.repr.contains i
@@ -2950,7 +3041,8 @@ def readAt (l : Loc) (ty : Ty) : M Val := do
     if a.reused.any fun q => l.path.isPrefixOf q && q.length > l.path.length then
       stop (.notYet "a copy of an object of class type part of whose storage a placement new-expression reused for another object is not in the reference yet")
     -- S76: a member whose value implicit object creation did not know (`Alloc.repr`)
-    if (List.range tys.length).any fun k => reprCell a (i + k) then reprStop true
+    if (List.range tys.length).any fun k => reprCell a (i + k) then
+      reprStop true ((List.range tys.length).any fun k => reprCell a (i + k) && a.reprWide.contains (i + k))
     -- S72: indeterminate values (`Alloc.indet`) are copied memberwise too (`copyCells`; S62 to S71 stopped here)
     modify fun s => { s with reads := (List.range tys.length).map (fun k => (l.alloc, location L a.ty (i + k))) ++ s.reads }
     match copyCells (← get).target a.cells a.indet i (tys.zip (L.cellVariant 1000 ty)) 0 [] with
@@ -2963,7 +3055,7 @@ def readAt (l : Loc) (ty : Ty) : M Val := do
     -- S72: of an unsigned ordinary character type too: the uses [basic.indet]/2 allows are marked (`TExpr.ucharValue`,
     -- `readCarry`), so this one is none of them (S71 stopped here for unsigned char)
     -- S76: a value implicit object creation did not know (`Alloc.repr`)
-    if reprCell a i then return ← reprStop false
+    if reprCell a i then return ← reprStop false (a.reprWide.contains i)
     if a.indet.contains i then
       if Elab.ucharLike (← get).target (unqual ty) then return ← stop indetUCharRead
       -- S68: an object implicit object creation created ([basic.indet]/1: dynamic storage duration)
@@ -3017,7 +3109,7 @@ def readCarry (l : Loc) (ty : Ty) : M Val := do
   let i := L.cellIndex a.ty l.path
   modify fun s => { s with reads := (l.alloc, location L a.ty i) :: s.reads }
   -- S76: a value implicit object creation did not know (`Alloc.repr`)
-  if reprCell a i then reprStop false
+  if reprCell a i then reprStop false (a.reprWide.contains i)
   let tg := (← get).target
   match carryCell (a.indet.contains i) a.cells[i]? (match a.ty, l.path with | .ref .., [] => true | _, _ => false)
       (accessValue tg (L.typeAt a.ty l.path) ty) with
@@ -3048,7 +3140,8 @@ def storeValRaw (l : Loc) (v : Val) : M Unit := do
   let indet := (if a.indet.isEmpty then a.indet else a.indet.filter fun j => !(i ≤ j && j < i + n)) ++ indetCells i v
   -- S76: and those an indeterminate value is stored in hold no value implicit object creation did not know (`Alloc.repr`)
   let repr := writeRepr a.repr i n
-  modify fun s => { s with allocs := s.allocs.set! l.alloc { a with cells := place a.cells i v, indet := indet, repr := repr },
+  modify fun s => { s with allocs := s.allocs.set! l.alloc { a with cells := place a.cells i v, indet := indet, repr := repr,
+                                                                     reprWide := writeRepr a.reprWide i n },
                            writes := (List.range n).map (fun k => (l.alloc, location L a.ty (i + k))) ++ s.writes }
 
 /-- S82: whether an object of type `ty` has a bit-field wider than its type among its subobjects (`Layouts.cellBits`, by cell). -/
@@ -3070,10 +3163,19 @@ def storeVal (l : Loc) (v : Val) : M Unit := do
   match v with
   | .obj _ =>
     let ty := L.typeAt a.ty l.path
-    -- S82: and a copy of a class with a bit-field wider than its type, whose extra bits a store may or may not write
-    if (L.cellVariant 1000 ty).any id || hasWideField t L ty then
+    -- S82: and a copy of a class with a bit-field wider than its type, whose extra bits a store may or may not write; S84: those
+    -- extra bits `Repr.Pad.wideStore`, so that a read of an object created over them names the case
+    let variant := (L.cellVariant 1000 ty).any id
+    if variant || hasWideField t L ty then
       let (lo, hi) := subRange t L a.ty l.path
       setPads l.alloc lo hi .opaque
+      if !variant then
+        for (_, pt, off, fld) in scalarParts t L 1000 [] ty lo do
+          if let some (sh, w) := fld then
+            let vw := L.valueWidth t pt w
+            if vw < w then
+              let st := 8 * off + sh
+              setPads l.alloc ((st + vw) / 8) ((st + w + 7) / 8) .wideStore
   | _ =>
     -- S82: the extra bits of a bit-field wider than its type, padding bits ([class.bit]/1), after a store to it: not known
     -- (MODEL.md 9.1's S82 [I]: the draft gives them no value, and Clang writes zero bits where GCC keeps them)
@@ -3082,7 +3184,8 @@ def storeVal (l : Loc) (v : Val) : M Unit := do
       let vw := L.valueWidth t (L.typeAt a.ty l.path) w
       if vw < w then
         let st := 8 * L.offsetOf t a.ty l.path + sh
-        setPads l.alloc ((st + vw) / 8) ((st + w + 7) / 8) .opaque
+        -- S84: `wideStore`, not known, naming the case (before S84 `opaque`)
+        setPads l.alloc ((st + vw) / 8) ((st + w + 7) / 8) .wideStore
     | none => pure ()
 
 /-- Assignment to the object at `l` through a glvalue of type `ty`. -/
@@ -4543,7 +4646,7 @@ its initialization having ended by an exception ([expr.new]/27: the deallocation
 def emptyAgain (a : Nat) : M Unit := do
   let al ← getAlloc a
   modify fun s => { s with allocs := s.allocs.set! a { al with ty := .basic .void, cells := #[], noObj := true, indet := [], repr := [],
-                                                                states := [], ended := [], vacant := [], const := false,
+                                                                reprWide := [], states := [], ended := [], vacant := [], const := false,
                                                                 constNew := false } }
 
 /-- S62: why a placement new-expression's placement argument `p` does not point to an object of the allocated type `ty`
@@ -7549,6 +7652,7 @@ def termCopy (prog : Program) (rt : State) (o : Obj) (self : Nat) (al : Alloc) :
   modify fun s => { s with allocs := s.allocs.set! b { bl with cells := al.cells.map (termCell fun x => (m.lookup x).getD x),
                                                                states := al.states, const := al.const, ended := al.ended,
                                                                vacant := al.vacant, indet := al.indet, repr := al.repr,
+                                                               reprWide := al.reprWide,
                                                                constNew := al.constNew,
                                                                -- S81: the padding state, where the machine knows it (S82:
                                                                -- its changed ranges too, `padKnown`; the constant mode reads

@@ -580,7 +580,10 @@ allocation function call obtained indeterminate; a zero-initialization makes the
 S81 [D]). The erroneous values are not chosen: an erroneous padding bit makes the byte's value erroneous, and its use erroneous behavior.
 S83: every zero-initialization a value-initialization performs zeroes them, as semantic analysis marks it (`TExpr.padding true`); an
 aggregate initialization, a default-initialization and a user-provided default constructor leave them; a folded form (a constant
-mode's result) leaves them zero where they were zero, else not known (MODEL.md 9.1's S83 [D]).
+mode's result) leaves them zero where they were zero, else not known (MODEL.md 9.1's S83 [D]). S84: a region allocation has a state of
+its own, not known when made (MODEL.md 9.1's S84 [D]); the padding bits of an object implicit object creation creates are the storage's
+contents before the creation (MODEL.md 9.4's S84 [I]), including a byte's value (`Repr.Pad.byte`); the extra bits of a wide bit-field
+after a store are not known, with a state of their own that names the case in the stop (`Repr.Pad.wideStore`).
 
 **(S82) The layout of a bit-field wider than its type** ([class.bit]/1, implementation-defined; `fieldStep`, `shiftStep`, `wideAlign`,
 `unionLayout`; MODEL.md 10's S82 [D]): the Itanium C++ ABI 2.4 II's case `sizeof(T)*8 < n`: at the next offset aligned for T', the
@@ -1146,6 +1149,12 @@ constant-evaluated, constant and not.
   stands for an aggregate initialization's subobjects (`trickPad`), and `padMaybeZero` remains for the machine's own union steps and a
   folded form's padding (`TExpr.padding false`). Semantic analysis decides, the machine follows (MODEL.md 9.1's S83 [D]; considered: a node
   `.zeroInit` beside `.zero`, which every walker of the tree would have to know).
+- **[D]** (S84) The padding of created objects in the same machinery: region allocations know their padding state per range from
+  when the machine sets it (`padKnown`), a byte's state is read from the allocation of the storage root's family holding it
+  (`familyPadAt`), and `viewChoose` gives each padding byte of a created object of a class type the state of the storage's bits at its
+  padding positions (`createdPads`), a byte's value among the states (`Repr.Pad.byte`). Considered: keeping a byte with a value not
+  known (a stop), which both compilers contradict; a reason on every not-known range, where only the wide bit-field's after a store
+  needed one (`Repr.Pad.wideStore`, `Alloc.reprWide`).
 - **[D]** (S82) Bit-fields wider than their type in the same machinery: a bit-field's leaf holds its value bits only (`Repr.leafBit`,
   `Layouts.valueWidth`), its extra bits padding read by the allocation's padding state; a store to one, or a copy of a class with one,
   makes the padding state of the bytes of its extra bits not known (`storeVal`, `hasWideField`), the machine's zero steps not; objects
@@ -1648,7 +1657,7 @@ Where the work actually stands, and what was deliberately done out of order:
   `unsigned char`, with the values of objects created over bytes with values (S80), and the bytes of bit-fields and padding, with
   objects of class types created over bytes with values (S81), and bit-fields wider than their type, their layout, values, constant
   evaluation and bytes (S82), and the padding of value-initialized objects, every such zero-initialization marked by semantic analysis
-  (S83), and so is
+  (S83), and the padding of objects created over bytes, with S82's after-store stop named (S84), and so is
   overloading of functions, member functions,
   constructors and assignment operators (S3, S4); templates are not.
 - Step 1 is built for what the subset uses (S6):
@@ -1706,9 +1715,9 @@ origin of each token and lacks the rest: 64-bit locations into a lossless token 
   created over bytes with values; since S81 the bits of bit-fields from their cells and padding from each allocation's padding
   state (component 7's S81 entry), and objects of class types created over bytes; since S82 the value bits and padding bits of
   bit-fields wider than their type; since S83 the padding of every value-initialization's zero-initialization, marked by semantic analysis;
-  byte-level memory itself, with pointers' provenance, the bytes of storage whose objects ended, a
-  created class's padding, the extra bits of a wide bit-field after a store and modifications of another object's bytes, is still
-  deferred. Meanwhile the evaluator must only execute what semantic
+  since S84 a created class's padding from the storage's contents, region allocations' padding states and a byte's value among them;
+  byte-level memory itself, with pointers' provenance, the bytes of storage whose objects ended, the extra bits of a wide bit-field
+  after a store and modifications of another object's bytes, is still deferred. Meanwhile the evaluator must only execute what semantic
   analysis decided, explicit in the typed tree: conversions, the functions chosen, temporaries,
   the order of evaluation and destructor calls. It must never decide semantics itself. The order
   of evaluation is now semantic analysis's (component 1). Where the evaluator still decides

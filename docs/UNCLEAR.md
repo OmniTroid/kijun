@@ -781,7 +781,7 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
   121c (dated 2026-12-10), no new issue (CWG3064, open, "Mishandling of placement-new in lifetime rules", is about pointers used
   before an object's lifetime starts, not partial reuse). Related: CWG1530 (drafting, "Member access in out-of-lifetime objects": what "access a non-static data member"
   means in /7, /8, on which reading (b)'s argument for `p.a` rests), CWG2721 (CD7, "When exactly is storage reused?": when, in a
-  new-expression, not how much), CWG2960 (open, "Introduce discontiguous object lifetime"). Rechecked in S82 (2027-01-01): still revision 121c (issues up to CWG3270), no new issue on partial reuse (CWG1530 drafting, CWG2960 and CWG3064 open); compilers unchanged (21.1.8, 16.2.0), probes not rerun; kijun keeps its reading. Rechecked in S83 (2027-01-01): still revision 121c (issues up to CWG3270), no change; compilers unchanged, probes not rerun. Probes:
+  new-expression, not how much), CWG2960 (open, "Introduce discontiguous object lifetime"). Rechecked in S82 (2027-01-01): still revision 121c (issues up to CWG3270), no new issue on partial reuse (CWG1530 drafting, CWG2960 and CWG3064 open); compilers unchanged (21.1.8, 16.2.0), probes not rerun; kijun keeps its reading. Rechecked in S83 (2027-01-01): still revision 121c (issues up to CWG3270), no change; compilers unchanged, probes not rerun. Rechecked in S84 (2027-01-01): still revision 121c (issues up to CWG3270), no change; compilers unchanged (21.1.8, 16.2.0), probes not rerun. Probes:
   `tests/unclear/basic-life-2-partly-reused.{1,...,8}.cpp`; `tests/run/later-storage-reuse-subobject-not-reused.cpp`,
   `later-storage-reuse-element-not-reused.cpp`, `later-implicit-object-placement-class-element-not-reused.cpp`.
 - **S73**: the same question for the array S71 makes the object of class type placed first at the start of an allocation function
@@ -950,7 +950,7 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
   sequence can be indexed, as `memcpy` needs) is the open question. kijun keeps the stop (since S80 also
   `tests/run/later-repr-arithmetic-into-int.cpp`); reads of byte 0 now run (the entry on char access above). Rechecked in S81
   (2026-12-31): still no P1839 wording, the CWG list unchanged (revision 121c, issues up to CWG3270, CWG1701 open); kijun keeps the
-  stop; compilers unchanged, probes not rerun. Rechecked in S82 (2027-01-01): still revision 121c (issues up to CWG3270), CWG1701 still open, no P1839 wording in the tracked draft; compilers unchanged (21.1.8, 16.2.0), probes not rerun; kijun keeps its reading. Rechecked in S83 (2027-01-01): still revision 121c (issues up to CWG3270), CWG1701 still open, no P1839 wording; compilers unchanged, probes not rerun. Probes: `tests/unclear/expr-add-6-char-arithmetic.{1,2}.cpp`.
+  stop; compilers unchanged, probes not rerun. Rechecked in S82 (2027-01-01): still revision 121c (issues up to CWG3270), CWG1701 still open, no P1839 wording in the tracked draft; compilers unchanged (21.1.8, 16.2.0), probes not rerun; kijun keeps its reading. Rechecked in S83 (2027-01-01): still revision 121c (issues up to CWG3270), CWG1701 still open, no P1839 wording; compilers unchanged, probes not rerun. Rechecked in S84 (2027-01-01): still revision 121c (issues up to CWG3270), CWG1701 still open, no P1839 wording; compilers unchanged, probes not rerun. Probes: `tests/unclear/expr-add-6-char-arithmetic.{1,2}.cpp`.
 
 ### [intro.object]/14, [new.delete.placement]/2: what is "the returned region of storage" of the non-allocating form, and what does it return when it creates no object?
 
@@ -1358,7 +1358,7 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
   probes not rerun; kijun keeps its stop. Rechecked in S80 (2026-12-31): still revision 121c (issues up to
   CWG3270), CWG3024 still open; compilers unchanged (21.1.8, 16.2.0), probes not rerun; kijun keeps its stop. Rechecked in S81
   (2026-12-31): still revision 121c (issues up to CWG3270), CWG3024 still open, compilers unchanged, probes not rerun; kijun keeps
-  its stop. Rechecked in S82 (2027-01-01): still revision 121c (issues up to CWG3270), CWG3024 still open; compilers unchanged (21.1.8, 16.2.0), probes not rerun; kijun keeps its reading. Rechecked in S83 (2027-01-01): still revision 121c (issues up to CWG3270), CWG3024 still open; compilers unchanged, probes not rerun. Probes: `tests/unclear/dcl-align-1-reference.{1,2}.cpp`.
+  its stop. Rechecked in S82 (2027-01-01): still revision 121c (issues up to CWG3270), CWG3024 still open; compilers unchanged (21.1.8, 16.2.0), probes not rerun; kijun keeps its reading. Rechecked in S83 (2027-01-01): still revision 121c (issues up to CWG3270), CWG3024 still open; compilers unchanged, probes not rerun. Rechecked in S84 (2027-01-01): still revision 121c (issues up to CWG3270), CWG3024 still open; compilers unchanged, probes not rerun. Probes: `tests/unclear/dcl-align-1-reference.{1,2}.cpp`.
 
 ### [dcl.align]/4, /6: does a declaration whose only alignment-specifier is `alignas(0)` "have an alignment-specifier" for /6?
 
@@ -1508,7 +1508,7 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
   wording, CWG list unchanged.
 - **Status**: candidate Core issue (the congruence bullets of CWG2901, CD7, applied to char access; P1839 not adopted). CWG list read
   2026-12-31 (revision 121c, dated 2026-12-10, issues up to CWG3270): no issue on it; related CWG350 (open, signed char and object
-  representations), CWG1701 (open, "Array vs sequence in object representation"). Rechecked in S82 (2027-01-01): still revision 121c (issues up to CWG3270), no issue on char access, no P1839 wording for [expr.assign]/2 (CWG350, CWG1701 open); compilers unchanged (21.1.8, 16.2.0), probes not rerun; kijun keeps its reading. Rechecked in S83 (2027-01-01): still revision 121c (issues up to CWG3270), no P1839 wording for [expr.assign]/2; compilers unchanged, probes not rerun. Probes: `tests/unclear/conv-lval-3-char-access.{1,2,3}.cpp`.
+  representations), CWG1701 (open, "Array vs sequence in object representation"). Rechecked in S82 (2027-01-01): still revision 121c (issues up to CWG3270), no issue on char access, no P1839 wording for [expr.assign]/2 (CWG350, CWG1701 open); compilers unchanged (21.1.8, 16.2.0), probes not rerun; kijun keeps its reading. Rechecked in S83 (2027-01-01): still revision 121c (issues up to CWG3270), no P1839 wording for [expr.assign]/2; compilers unchanged, probes not rerun. Rechecked in S84 (2027-01-01): still revision 121c (issues up to CWG3270), no P1839 wording for [expr.assign]/2; compilers unchanged, probes not rerun. Probes: `tests/unclear/conv-lval-3-char-access.{1,2,3}.cpp`.
 
 ### [basic.life]/2, [intro.object]/3, /4: do the elements of an array of unsigned char providing storage for an object end their lifetimes, and may they be read then?
 
@@ -1552,7 +1552,7 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
   still revision 121c (dated 2026-12-10), issues up to CWG3270, no issue on it (CWG2821, review, "Lifetime, zero-initialization, and
   dynamic initialization", is about when a statically zero-initialized variable's lifetime begins); kijun keeps the stop.
 - **Status**: candidate Core issue. CWG list read 2026-12-31 (revision 121c): no issue; related CWG3219 (open, acquiring value representations
-  and indeterminate values), CWG2960 (open, discontiguous object lifetime). Rechecked in S82 (2027-01-01): still revision 121c (issues up to CWG3270), no issue on the bytes of ended storage or padding in reused storage (CWG3219, CWG2960 open); not decided; compilers unchanged (21.1.8, 16.2.0), probes not rerun; kijun keeps its reading. Rechecked in S83 (2027-01-01): still revision 121c (issues up to CWG3270), CWG3219 and CWG2960 still open; not decided; compilers unchanged, probes not rerun. Probes: `tests/unclear/basic-life-2-ended-storage-bytes.{1,2}.cpp`.
+  and indeterminate values), CWG2960 (open, discontiguous object lifetime). Rechecked in S82 (2027-01-01): still revision 121c (issues up to CWG3270), no issue on the bytes of ended storage or padding in reused storage (CWG3219, CWG2960 open); not decided; compilers unchanged (21.1.8, 16.2.0), probes not rerun; kijun keeps its reading. Rechecked in S83 (2027-01-01): still revision 121c (issues up to CWG3270), CWG3219 and CWG2960 still open; not decided; compilers unchanged, probes not rerun. Rechecked in S84 (2027-01-01): still revision 121c (issues up to CWG3270), CWG3219 and CWG2960 still open; not decided. S84 probed it again for the padding of a created class: an S created where an S whose lifetime an explicit destructor call ended is (S76's exact object), then an unsigned char over its padding byte (`tests/run/later-operator-new-non-allocating-class-padding-over-ended-object.cpp`): Clang 21.1.8 and GCC 16.2.0 exit 7 at -O0 and -O2 (the byte read 0, the old padding), no sanitizer report; kijun stops (the root's padding state not known after the end of a lifetime, `padKnown`). Probes: `tests/unclear/basic-life-2-ended-storage-bytes.{1,2}.cpp`.
 
 ### [basic.start.static]/2, [basic.indet]/1: what are the padding bits of a constant-initialized object with static storage duration?
 
@@ -1692,14 +1692,26 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
   (`tests/run/operator-new-non-allocating-int-over-padding.cpp`), over an automatic one erroneous
   (`eb-operator-new-non-allocating-int-over-padding-automatic.cpp`); bit-fields created over bytes get their bits
   (`operator-new-non-allocating-bit-fields-over-bytes.cpp`); objects of class types get each scalar subobject's value
-  (`operator-new-non-allocating-class-over-int.cpp`), their own padding not known (S81 [D]).
-- **S83** (the created class's own padding, [obj.lifetime]/5's "the contents of the storage prior to the call"; not implemented, first
-  in CLAUDE.md's Next): an `S { char a; int b; }` created over an automatic `alignas(S) unsigned char buf[8] = {1, 0, 0, 0, 2, 0, 0, 0}`,
-  then an `unsigned char` over its padding byte 1 (`operator new(1, &q->a + 1)`): Clang 21.1.8 and GCC 16.2.0 exit 7 (the byte 0) at -O0
-  and -O2, no sanitizer report; with `buf[1] = 5` both exit 12 (the byte 5 kept), which the padding state's vocabulary (zero, erroneous,
-  indeterminate, not known) cannot say; over a static `Q { char a; int b; }` (padding zero) and over an automatic `P { char a; char z;
-  short s; int b; }` with `z` 0, 7 everywhere. Reading (a) gives these bytes, kijun stops on each (MODEL.md 9.4's S81 [D], kept):
-  probes `tests/unclear/obj-lifetime-5-created-padding.{1,2}.cpp`.
+  (`operator-new-non-allocating-class-over-int.cpp`); S84: their own padding bits too (MODEL.md 9.4's S84 [I], replacing S81's [D]
+  "not known": `createdPads`, `padOfBits`, `familyPadAt`), each padding byte the storage's before the creation: zero over a byte of
+  value 0 (`operator-new-non-allocating-class-padding-over-zero-byte.cpp`, `-over-padding.cpp`, `-over-static-bytes.cpp`,
+  `-over-value-initialized.cpp`, `-over-new-value-initialized.cpp`, the exact objects of `-exact-member.cpp`, `-exact-element.cpp`, the
+  nested creations of `-nested-region.cpp`, `-nested-created.cpp`, `-nested-padding.cpp`), the value of a byte with another value
+  (`Repr.Pad.byte`, MODEL.md 9.1's S84 [D]: `-over-nonzero-byte.cpp`, 5; `-over-bit-field.cpp`), erroneous over erroneous bytes
+  (`eb-operator-new-non-allocating-class-padding-over-erroneous-bytes.cpp`, `-over-automatic-padding.cpp`,
+  `-exact-element-erroneous.cpp`), indeterminate over indeterminate ones (`ub-operator-new-non-allocating-class-padding-over-new-indeterminate.cpp`,
+  `-char-indeterminate.cpp`), not known over a pointer's bytes and over the storage of an ended object (`later-` programs of the names
+  `-over-pointer`, `-over-ended-object`); padding bits within a byte a bit-field partly holds by bit (the next entry).
+- **S83** (the created class's own padding, [obj.lifetime]/5's "the contents of the storage prior to the call"; implemented in S84): an
+  `S { char a; int b; }` created over an automatic `alignas(S) unsigned char buf[8] = {1, 0, 0, 0, 2, 0, 0, 0}`, then an `unsigned char`
+  over its padding byte 1 (`operator new(1, &q->a + 1)`): Clang 21.1.8 and GCC 16.2.0 exit 7 (the byte 0) at -O0 and -O2, no sanitizer
+  report; with `buf[1] = 5` both exit 12 (the byte 5 kept); over a static `Q { char a; int b; }` (padding zero) and over an automatic
+  `P { char a; char z; short s; int b; }` with `z` 0, 7 everywhere: probes `tests/unclear/obj-lifetime-5-created-padding.{1,2}.cpp`.
+- **S84** (more probes, same commands, 2027-01-01, Clang 21.1.8 and GCC 16.2.0): over a static `Q` exit 7 everywhere (probe 3); over an
+  automatic default-initialized `Q` Clang 8, GCC 7 at -O0 and -O2 (probe 4, the stack's bytes, erroneous values); over `new Q` Clang 7 at
+  -O0 and 8 at -O2, GCC 7 (probe 5, indeterminate); over `new Q()` 7 (probe 6); over a `T` an earlier call created, 7 (probe 7); no
+  sanitizer report in any. Both compilers keep the storage's bytes as the created object's padding, as kijun does now:
+  probes `tests/unclear/obj-lifetime-5-created-padding.{3,4,5,6,7}.cpp`.
 - **Clang** (21.1.8, `-std=c++2c -pedantic-errors`): probe 1 accepted, exit 1 at -O0 and -O2, the sanitizers reporting nothing; probe 2
   (automatic, the stack filled with 0xff first) exit 1 at -O0 and -O2; probe 3 (`std::bit_cast<T>` of a constexpr `S` in a static_assert)
   rejected, "static assertion expression is not an integral constant expression".
@@ -1708,7 +1720,62 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
 - Clang and GCC agree with each other and with reading (a) at run time; in constant evaluation `std::bit_cast` proper (its `from` the old
   object) follows (b), which kijun's constant mode never reaches (the `void*` conversion, [expr.const.core]/2).
 - **Status**: candidate Core issue. CWG list read 2026-12-31 (revision 121c): no issue; related CWG3219 (open), CWG2482 (CD6, "bit_cast and
-  indeterminate values"). Probes: `tests/unclear/obj-lifetime-5-created-over-padding.{1,2,3}.cpp`.
+  indeterminate values"). Rechecked in S84 (2027-01-01): still revision 121c (issues up to CWG3270), no issue. The paragraph this entry's
+  heading cites as [bit.cast]/2 is [bit.cast]/3 in the tracked draft (its /2 is now "Constant When"); kept for its name. Probes:
+  `tests/unclear/obj-lifetime-5-created-over-padding.{1,2,3}.cpp`.
+
+### [obj.lifetime]/5, [bit.cast]/3: are the padding bits of an object implicit object creation creates the storage's contents, or unspecified?
+
+- **Wording**: [obj.lifetime]/5: "The object representation of a is the contents of the storage prior to the call"; the values of the
+  created objects are "determined in the same manner as for a call to bit_cast<U>(E)"; [bit.cast]/3: "Each bit of the value
+  representation of the result is equal to the corresponding bit in the object representation of from. Padding bits of the result are
+  unspecified." [intro.object]/13 (implicit object creation by the non-allocating forms and the other operations) says nothing of the
+  bits. Readings: (a) the object representation, padding bits included, is the storage's contents (the first sentence; bit_cast's rule
+  is for values only); (b) the padding bits are unspecified, as a bit_cast result's (the analogy taken as a whole), so a read through
+  `unsigned char` of one is unspecified, perhaps indeterminate. Within a byte a bit-field partly holds, (a) gives each padding bit the
+  storage's bit there.
+- **kijun**: (a) (MODEL.md 9.4's S84 [I]; `createdPads`, `padOfBits` in `formal/Cxx/Eval/Machine.lean`, comment naming [obj.lifetime]/5):
+  each padding byte of each created object of a class type takes the state of the storage's bits at its padding positions, by
+  [basic.indet]/1's order (indeterminate, not known, erroneous, else their values, `Repr.Pad.byte`): the bits of a byte whose low four
+  bits a bit-field `x : 4` holds (`operator-new-non-allocating-class-padding-bits-of-bit-field.cpp`: byte 0 reads 0x5a), the bytes of a
+  union no member of which is active (`-union-no-active-member.cpp`), an empty member's byte (`-empty-member.cpp`), a wide bit-field's
+  extra bits (`-wide-bit-field-extra-bits.cpp`).
+- **Clang** (21.1.8, `-std=c++2c -pedantic-errors`, -O0 and -O2, `-fsanitize=address,undefined` through asan-run): probe 1 (the
+  bit-field's byte) exit 7, probe 2 (the union's bytes) exit 10, probe 3 (the extra bits) exit 16, probe 4 (the byte 5) exit 12,
+  everywhere, no sanitizer report.
+- **GCC** (16.2.0, same flags): the same results.
+- Clang and GCC agree with each other and with (a). Constant evaluation cannot show it: implicit object creation by the non-allocating
+  forms does not happen during constant evaluation ([intro.object]/16) and `std::bit_cast` is outside the subset.
+- **Status**: candidate Core issue (CWG list read 2027-01-01, revision 121c, issues up to CWG3270: no issue; related CWG2482, CD6, and
+  CWG3219, open). Probes: `tests/unclear/obj-lifetime-5-created-padding-bits.{1,2,3,4}.cpp`.
+
+### [expr.static.cast]/12, [intro.object]/1: is a member of a union that is not its active member "an object b" a pointer converted from `void*` can point to?
+
+- **Wording**: [expr.static.cast]/12: "if the original pointer value points to an object a, and there is an object b of type similar to
+  T that is pointer-interconvertible with a, the result is a pointer to b. Otherwise, the pointer value is unchanged by the conversion";
+  [basic.compound]/5: "one is a union object and the other is a non-static data member of that object"; [intro.object]/1: an object is
+  created "when implicitly changing the active member of a union"; [class.union.general]/2: "At most one of the non-static data members
+  of an object of union type can be active". Readings: (a) a member that is not active is no object b (one never active does not exist
+  as an object; one whose lifetime ended when another became active is not taken either), so the pointer keeps pointing to the union;
+  (b) a member once active is an object outside its lifetime and b, so the result points to it and an access through it is undefined
+  ([basic.life]/8); for a member never active (a) and (b) agree.
+- **kijun**: (a) for every member that is not active (MODEL.md 14's S84 [I]; `activeAlong` in `formal/Cxx/Eval/Machine.lean`, used by
+  `fromVoid` and `resolveAt0`, comment naming [expr.static.cast]/12; before S84 the member was found and the read called undefined):
+  `tests/run/union-void-pointer-inactive-member.cpp` (exit 3), `implicit-object-union-no-active-repr-read.cpp`,
+  `operator-new-non-allocating-class-padding-union-char.cpp`. In constant evaluation the conversion is not constant anyway
+  ([expr.const.core]/2: the union's type is not similar to `char`).
+- **Clang** (21.1.8, `-std=c++2c -pedantic-errors`): probe 1 (`u.i` active, `static_cast<char*>(v)`, `*p`) exit 3 at -O0 and -O2, no
+  sanitizer report; probes 2 and 3 (the same in a `static_assert`, with `i` and with `c` active) rejected, "static assertion expression
+  is not an integral constant expression" (note: "cast from 'void *' is not allowed in a constant expression because the pointed object
+  type 'U' is not similar to the target type 'char'").
+- **GCC** (16.2.0, same flags): probe 1 exit 3; probe 2 rejected, "non-constant condition for static assertion" ("accessing 'U::c'
+  member instead of active 'U::i' member in constant expression": its result points to c, reading (b)); probe 3 accepted (the catalogue's
+  `constexpr-void-pointer-interconvertible-member`, S70).
+- A binary cannot tell (a) from (b) (the byte read is the same); GCC's constant evaluator follows (b) where the draft makes the
+  conversion not constant; Clang and kijun reject it.
+- **Status**: candidate Core issue (CWG list read 2027-01-01, revision 121c, issues up to CWG3270: no issue on it; related CWG2287, CD5,
+  "Pointer-interconvertibility in non-standard-layout unions", and CWG2675, open, "start_lifetime_as, placement-new, and active union
+  members"). Probes: `tests/unclear/expr-static-cast-12-inactive-union-member.{1,2,3}.cpp`.
 
 ### [class.copy.assign]/12, [class.copy.ctor]/14, [basic.indet]/1: does a trivial copy of a non-union class replace the destination's padding bits?
 
@@ -1762,7 +1829,12 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
   S81 [D]); after a store, or a copy of a class with such a bit-field, the machine does not know them and a read of a byte holding them
   stops (MODEL.md 9.1's S82 [I]; `storeVal` and `byteAt` in `formal/Cxx/Eval/Machine.lean`, comment naming [class.bit]/1):
   `tests/run/bit-field-wide-repr-extra-bits.cpp` (zero, no store), `eb-bit-field-wide-repr-extra-bits-automatic.cpp`,
-  `ub-bit-field-wide-repr-extra-bits-new.cpp`, `later-bit-field-wide-repr-extra-bits-after-store.cpp`.
+  `ub-bit-field-wide-repr-extra-bits-new.cpp`, `later-bit-field-wide-repr-extra-bits-after-store.cpp`. S84: the stop for an object
+  implicit object creation created over them names the case ("... created over the extra bits of a bit-field wider than its type after
+  a store to it, which the draft gives no value (Clang writes zero bits, GCC keeps them) ..."; the padding state `Repr.Pad.wideStore`
+  that `storeVal` writes, `Alloc.reprWide`, `reprStopMsg`), also after a copy of a class with one
+  (`later-bit-field-wide-repr-extra-bits-after-copy.cpp`); the extra bits of an object implicit object creation created, before any
+  store, are the storage's contents (the [obj.lifetime]/5 entries: `operator-new-non-allocating-class-padding-wide-bit-field-extra-bits.cpp`).
 - **Clang** (21.1.8, `-std=c++2c -pedantic-errors`, warnings only: "width of bit-field 'x' (40 bits) exceeds the width of its type; value
   will be truncated to 32 bits"): probe 1 (the object filled with 0xff by `memset`, then a store) exit 0 at -O0 and -O2, printing `0 240 0`:
   `s.x = 5` for `int x : 40` writes zero into the extra byte, `c.c = 5` for `unsigned char c : 12` zeroes the four extra bits (240: the
@@ -1775,7 +1847,8 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
 - **Status**: candidate Core issue. CWG list read 2027-01-01 (revision 121c, issues up to CWG3270): no issue on it; related CWG2519 (CD7,
   the object representation of a bit-field, which made the extra bits part of it), CWG1943 (CD5), CWG3219 (open). Rechecked in S83
   (2027-01-01): still revision 121c (issues up to CWG3270), no issue; kijun's stop unchanged, its message still S76's generic one for the
-  object created over the bytes (the narrower message is in CLAUDE.md's Next). Probe: `tests/unclear/class-bit-1-extra-bits-after-store.1.cpp`.
+  object created over the bytes (the narrower message is in CLAUDE.md's Next). Rechecked in S84 (2027-01-01): still revision 121c
+  (issues up to CWG3270), no issue; the stop kept, with its own message now. Probe: `tests/unclear/class-bit-1-extra-bits-after-store.1.cpp`.
 
 ### [conv.prom]/5: are "the values of the bit-field" of a bit-field wider than its type those of its type?
 
