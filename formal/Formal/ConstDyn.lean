@@ -56,10 +56,10 @@ theorem foldRecords_nondyn (env : Env) (c : Lookup.ClassId) (vals : List (List N
     (hd : env.layouts.dynObjs (.classT c) = []) : env.foldRecords c vals = [] := by
   simp [Env.foldRecords, he, hd]
 
-/-- For such a class the folded form is S55's, with S83's mark of its padding bits first (`TExpr.padding false`). -/
+/-- For such a class the folded form is S55's, with S83's mark of its padding bits first (`TExpr.padding .maybeZero`). -/
 theorem foldObject_nondyn (env : Env) (c : Lookup.ClassId) (vals : List (List Nat × CVal))
     (h : env.foldRecords c vals = []) : env.foldObject c vals = (S55.foldObject env c vals).map fun x => match x with
-      | .build t lits => .build t (([], .padding false) :: lits)
+      | .build t lits => .build t (([], .padding .maybeZero) :: lits)
       | x => x := by
   simp only [Env.foldObject, S55.foldObject, h, bind, Except.bind]
   cases env.foldLits c vals <;> simp [pure, Except.pure, Except.map]

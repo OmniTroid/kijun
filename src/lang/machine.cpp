@@ -1537,13 +1537,19 @@ struct Machine {
     }
     free(kids.p);
   }
-  // S83 (padMark): the mark TK::Padding of the padding bits of the object at `l`: set, a zero-initialization the draft
-  // performs, zero; unset, a folded form's, padMaybeZero's.
-  void padMark(const Loc& l, bool z) {
+  // S83 (padMark): the mark TK::Padding `x` of the padding bits of the object at `l`: set, a zero-initialization the draft
+  // performs, zero; unset, a folded form's, padMaybeZero's; S85: unset with `op` 1, a folded form's last step, the states of
+  // its ranges by their offsets from the object, each clipped to it (setFoldPads).
+  void padMark(const Loc& l, const TExpr& x) {
     u64 lo, hi;
     subRange(l, lo, hi);
-    if (z) setPads(l.alloc, lo, hi, repr::Pad::Zero);
-    else padMaybeZero(l.alloc, lo, hi);
+    if (x.flag) setPads(l.alloc, lo, hi, repr::Pad::Zero);
+    else if (x.op == 1) {
+      for (u32 i = 0; i < x.argsN; i++) {
+        const PadRange& r = prog.padRanges[x.argsFrom + i];
+        setPads(l.alloc, lo + r.lo, hi < lo + r.hi ? hi : lo + r.hi, repr::Pad{static_cast<repr::PadK>(r.k), r.v});
+      }
+    } else padMaybeZero(l.alloc, lo, hi);
   }
   // overlapObjs: the objects within their lifetime of allocation `x` overlapping the bytes [s, e) of its root's storage, from the
   // object at `l` of type `ty` at offset `off`, reached as `part` says (S74); `outside`: a subobject within its lifetime of it lies
@@ -4858,7 +4864,7 @@ struct Machine {
         good = true;
       } else if (x.kind == TK::Padding) {
         // S83: the mark of the padding bits of a zero-initialization the draft performs, or of a folded form (padMark)
-        padMark(target, x.flag);
+        padMark(target, x);
         good = true;
       } else if (x.kind == TK::InThis) {
         // [expr.prim.this]/5: in a default member initializer, `this` points to the object

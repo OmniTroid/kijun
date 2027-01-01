@@ -2,7 +2,7 @@ import Cxx.Eval.Const
 import Formal.PadBits
 /-! The padding of value-initialized objects (S83; [dcl.init.general]/5, /8, [class.base.init]/7, [dcl.init.list]/3.5; MODEL.md
 9.1's S83 [D]s). Semantic analysis marks every zero-initialization the draft performs that is a value-initialization's, beside the
-zero steps that stand for other initializations (`TExpr.padding true`, `markZero`), and a folded form's padding (`TExpr.padding
+zero steps that stand for other initializations (`TExpr.padding .zero`, `markZero`), and a folded form's padding (`TExpr.padding
 false`, `Env.foldObject`); the machine reads the marks (`padMark`). The cheap properties:
 
 - `unmarkPad`, `markZero_unmark`, `markZero_cases`: the marking is only inserted: removing the marks gives the list without them, and
@@ -17,10 +17,10 @@ false`, `Env.foldObject`); the machine reads the marks (`padMark`). The cheap pr
 - `trickPad_zero_fuel`, `trickPad_scalar`: the machine's own zero steps' padding (`trickPad`) changes nothing for a scalar. -/
 namespace Cxx.Elab
 
-/-- The list of initializations without the marks of zero-initializations' padding bits (`TExpr.padding true`). -/
+/-- The list of initializations without the marks of zero-initializations' padding bits (`TExpr.padding .zero`). -/
 def unmarkPad (inits : List (List Nat × TExpr)) : List (List Nat × TExpr) :=
   inits.filter fun (_, e) => match e with
-    | .padding true => false
+    | .padding .zero => false
     | _ => true
 
 theorem markZero_unmark (p : List Nat) (ty : Ty) (inits : List (List Nat × TExpr)) :
@@ -32,7 +32,7 @@ theorem markZero_unmark (p : List Nat) (ty : Ty) (inits : List (List Nat × TExp
   · rfl
 
 theorem markZero_cases (p : List Nat) (ty : Ty) (inits : List (List Nat × TExpr)) :
-    markZero p ty inits = inits ∨ markZero p ty inits = (p, .padding true) :: inits := by
+    markZero p ty inits = inits ∨ markZero p ty inits = (p, .padding .zero) :: inits := by
   unfold markZero
   split
   · split
@@ -44,7 +44,7 @@ theorem markZero_cases (p : List Nat) (ty : Ty) (inits : List (List Nat × TExpr
   · exact .inl rfl
 
 theorem markZero_zero (p : List Nat) (c : Lookup.ClassId) (rest : List (List Nat × TExpr)) :
-    markZero p (.classT c) ((p, .zero (.classT c)) :: rest) = (p, .padding true) :: (p, .zero (.classT c)) :: rest := by
+    markZero p (.classT c) ((p, .zero (.classT c)) :: rest) = (p, .padding .zero) :: (p, .zero (.classT c)) :: rest := by
   simp [markZero, Ty.hasClass]
 
 theorem markZero_scalar (p : List Nat) (b : Basic) (inits : List (List Nat × TExpr)) :
@@ -52,7 +52,7 @@ theorem markZero_scalar (p : List Nat) (b : Basic) (inits : List (List Nat × TE
   unfold markZero
   split <;> simp [Ty.hasClass]
 
-theorem wholeInit_padding (p : List Nat) (z : Bool) : wholeInit p [(p, .padding z)] = none := by
+theorem wholeInit_padding (p : List Nat) (z : PadStep) : wholeInit p [(p, .padding z)] = none := by
   simp [wholeInit]
 
 theorem valueInitSub_scalar (env : Env) (fuel : Nat) (b : Basic) (p : List Nat) :
@@ -60,7 +60,7 @@ theorem valueInitSub_scalar (env : Env) (fuel : Nat) (b : Basic) (p : List Nat) 
   simp [Env.valueInitSub, pure, Except.pure]
 
 theorem foldObject_marked (env : Env) (c : Lookup.ClassId) (vals : List (List Nat × CVal)) (x : TExpr)
-    (h : env.foldObject c vals = .ok x) : ∃ rest, x = .build (.classT c) (([], .padding false) :: rest) := by
+    (h : env.foldObject c vals = .ok x) : ∃ rest, x = .build (.classT c) (([], .padding .maybeZero) :: rest) := by
   simp only [Env.foldObject, bind, Except.bind] at h
   split at h
   · simp at h
@@ -77,10 +77,10 @@ theorem setPads_spec (i lo hi : Nat) (p : Repr.Pad) (s : State) (al : Alloc) (h 
   simp [setPads, getAlloc, h, hle, bind, EStateM.bind, get, getThe, MonadStateOf.get, EStateM.get, modify, modifyGet,
     MonadStateOf.modifyGet, EStateM.modifyGet, pure, EStateM.pure, EStateM.run]
 
-/-- A marked zero-initialization's step (`TExpr.padding true`) sets the padding state of its object's bytes to zero. -/
+/-- A marked zero-initialization's step (`TExpr.padding .zero`) sets the padding state of its object's bytes to zero. -/
 theorem padMark_zero (loc : Loc) (s : State) (al : Alloc) (h : s.allocs[loc.alloc]? = some al)
     (hlt : (subRange s.target s.layouts al.ty loc.path).1 < (subRange s.target s.layouts al.ty loc.path).2) :
-    (padMark loc true).run s = .ok () { s with allocs := s.allocs.set! loc.alloc { al with pads :=
+    (padMark loc .zero).run s = .ok () { s with allocs := s.allocs.set! loc.alloc { al with pads :=
       ((subRange s.target s.layouts al.ty loc.path).1, (subRange s.target s.layouts al.ty loc.path).2, .zero) :: al.pads } } := by
   have hle : ¬ (subRange s.target s.layouts al.ty loc.path).2 ≤ (subRange s.target s.layouts al.ty loc.path).1 := by omega
   simp [padMark, setPads, getAlloc, h, hle, bind, EStateM.bind, get, getThe, MonadStateOf.get, EStateM.get, modify, modifyGet,

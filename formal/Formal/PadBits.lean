@@ -234,12 +234,12 @@ theorem padAt_latest (a : Alloc) (lo hi x : Nat) (p : Repr.Pad) (hk : padKnown a
 theorem padAt_unknown (a : Alloc) (x : Nat) (hk : padKnown a = false) : padAt a x = .opaque := by
   simp [padAt, hk]
 
-/-- A value-initialization's list, as semantic analysis writes it, is marked (S83: `Elab.markZero`, `TExpr.padding true`; before,
+/-- A value-initialization's list, as semantic analysis writes it, is marked (S83: `Elab.markZero`, `TExpr.padding .zero`; before,
 the first step `([], .zero ty)` itself, `zeroInitMarked`), and so the machine zeroes the padding of the object it initializes
 (`Formal/PadZero.lean`'s `padMark_zero`). -/
 theorem zeroInitMarked_valueInit (c : Lookup.ClassId) (inits : List (List Nat × TExpr)) :
     Elab.markZero [] (.classT c) (([], .zero (.classT c)) :: inits) =
-      ([], .padding true) :: ([], .zero (.classT c)) :: inits := by
+      ([], .padding .zero) :: ([], .zero (.classT c)) :: inits := by
   simp [Elab.markZero, Ty.hasClass]
 
 /-- The steps of construction and the marks of full-expressions are no items for `trickPad`. -/

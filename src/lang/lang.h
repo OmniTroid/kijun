@@ -840,9 +840,12 @@ enum class TK : u8 {
   // zero-initialization before the list (a zero flag, a Zero step, a Build) leaves it out (Sema::zeroOutside). No step of
   // its own.
   Uninit,
-  // S83 (TExpr.padding): in a list of initializations of an object, the padding bits of the subobject at the path: `flag`
-  // set, initialized to zero bits ([dcl.init.general]/5, a zero-initialization the draft performs, a value-initialization's);
-  // unset, the first step of a folded form (Sema::foldObject), zero where they were zero, else not known. No step of its own.
+  // S83 (TExpr.padding, PadStep in Elab.lean): in a list of initializations of an object, the padding bits of the subobject at
+  // the path: `flag` set (PadStep.zero), initialized to zero bits ([dcl.init.general]/5, a zero-initialization the draft
+  // performs, a value-initialization's); unset with `op` 0 (PadStep.maybeZero), the first step of a folded form whose padding
+  // the constant mode does not give (Sema::foldObject), zero where they were zero, else not known; S85: unset with `op` 1
+  // (PadStep.fold), the last step of a folded form, the padding states its initialization gave, the ranges
+  // Program::padRanges[argsFrom, argsFrom + argsN) by their offsets from the subobject. No step of its own.
   Padding,
   // S61 (TExpr.dtorCall): an explicit destructor call, of the destructor `fn` of class `cls`, for the glvalue `a`; a virtual
   // call ([expr.call]/2) has `vcall` 2 and the class of the object expression in `vcls`. A prvalue of type void.
@@ -1360,6 +1363,10 @@ struct ConstScalar {
   u32 upN = 0, downN = 0, memberN = 0;
 };
 
+// S85 (PadStep.fold in Elab.lean): a range [lo, hi) of bytes, by their offsets from a subobject, with the padding state `k`
+// (a repr::PadK) and its byte `v` (repr::Pad).
+struct PadRange { u64 lo, hi; u8 k, v; };
+
 struct Program {
   Layouts layouts;
   Vec<TExpr> exprs;
@@ -1373,6 +1380,7 @@ struct Program {
   Vec<TGlobal> globals;
   Vec<TInit> inits;
   Vec<u32> paths;
+  Vec<PadRange> padRanges;          // S85: the ranges of the folded forms' padding steps (TK::Padding, `op` 1)
   Vec<DtorInfo> dtors;
   Vec<DtorPart> dtorParts;
   Vec<VTable> vtables;              // the polymorphic classes, with their final overriders

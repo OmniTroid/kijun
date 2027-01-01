@@ -125,6 +125,21 @@ structure Dealloc where
   align : Option Nat := none
   deriving DecidableEq, Repr
 
+/-- S85 (MODEL.md 9.1's S85 [D]): what the mark `TExpr.padding` of the padding bits of a subobject says. `zero` (S83's `true`): they
+are initialized to zero bits, a zero-initialization the draft performs ([dcl.init.general]/5: a value-initialization's, /8).
+`maybeZero` (S83's `false`): the padding bits of a folded form whose constant evaluation does not say what became of them (the
+result object's padding state not known, `Eval.foldedPads`): zero where they were zero before, else not known (`Eval.padMaybeZero`).
+`fold rs`: the last step of a folded form (`Env.foldObject`): the padding states the initialization it stands for gave the
+subobject's bytes in the constant mode (`Eval.constEvalObj`), as the ranges `[lo, hi)` by their offsets from the subobject, each
+with its state; a byte in no range was not changed by the initialization and keeps its state ([basic.indet]/1: "until that value
+is replaced"). Considered: a `Bool` and a second constructor beside `padding` (every walker would learn the new node), and a
+`CVal` case per padding byte at the boundary (every consumer of a `CVal` would learn it). -/
+inductive PadStep where
+  | zero
+  | maybeZero
+  | fold : List (Nat × Nat × Repr.Pad) → PadStep
+  deriving DecidableEq, Repr
+
 /-- Typed expressions. Operands of arithmetic nodes are prvalues already converted to
 the operation's type. The `Seq` of a node orders its unsequenced operands or its arguments. -/
 inductive TExpr where
@@ -289,14 +304,15 @@ inductive TExpr where
   `zeroOutside`, `Env.zeroSplit`), so its bytes keep the values the storage had ([basic.indet]/1). Before S65 the whole object
   was zeroed, so `S a[2] = {S()}; a[1].x` read 0, where it is erroneous. -/
   | uninit : Ty → TExpr
-  /-- S83: in a list of initializations of an object: the padding bits of the subobject at this path. With `true`, they are
-  initialized to zero bits, the padding bits of a zero-initialization the draft performs ([dcl.init.general]/5: a
-  value-initialization's, /8), as distinct from the zero steps that stand for the initialization of other subobjects (the
+  /-- S83: in a list of initializations of an object: the padding bits of the subobject at this path. With `.zero` (S83's
+  `true`), they are initialized to zero bits, the padding bits of a zero-initialization the draft performs ([dcl.init.general]/5:
+  a value-initialization's, /8), as distinct from the zero steps that stand for the initialization of other subobjects (the
   machine's zero-initialization before an aggregate initialization, S65's split steps, a folded form's union steps), which
-  leave them. With `false`, the first step of a folded form (`Env.foldObject`): the padding bits are what the initialization
-  it stands for left, which the fold does not record: zero where they were zero before, else not known (MODEL.md 9.1's S83
-  [D]). A mark beside the steps: removing it gives the tree without it (`Formal/PadZero.lean`). -/
-  | padding : Bool → TExpr
+  leave them. With `.maybeZero` (S83's `false`), the first step of a folded form (`Env.foldObject`) whose padding the constant
+  mode does not give: zero where they were zero before, else not known (MODEL.md 9.1's S83 [D]). S85: with `.fold rs`, the last
+  step of a folded form, the padding states its initialization gave (`PadStep`). A mark beside the steps: removing it gives
+  the tree without it (`Formal/PadZero.lean`, `Formal/FoldPad.lean`). -/
+  | padding : PadStep → TExpr
   /-- A prvalue of class `cls` initialized by the constructor with this ID with the
   arguments: the constructor runs on the result object ([class.ctor.general]/5). The `Seq` orders
   the initializations of its parameters: open for a parenthesized expression-list ([expr.call]/8,
@@ -2981,14 +2997,14 @@ def _root_.Cxx.Ty.hasClass : Ty → Bool
   | _ => false
 
 /-- S83: the initialization `inits` of the subobject at `path` (of type `ty`) by a value-initialization ([dcl.init.general]/8),
-with the mark of its zero-initialization's padding bits (`TExpr.padding true`, [dcl.init.general]/5: "its padding bits are
+with the mark of its zero-initialization's padding bits (`TExpr.padding .zero`, [dcl.init.general]/5: "its padding bits are
 initialized to zero bits") before it where it begins with the zero-initialization of the subobject as a whole, at its path: not
 where the constructor selected is user-provided (no zero-initialization, `dmiInits` giving its call) or S65's split steps zero
 its parts (`Env.zeroOutside`). Only for a class or an array with elements of class type: a scalar has no padding bits. -/
 def markZero (path : List Nat) (ty : Ty) (inits : List (List Nat × TExpr)) : List (List Nat × TExpr) :=
   match inits with
-  | (p, .zero t) :: _ => if p == path && t == ty && ty.hasClass then (path, .padding true) :: inits else inits
-  | (p, .asBase (.zero t)) :: _ => if p == path && t == ty && ty.hasClass then (path, .padding true) :: inits else inits
+  | (p, .zero t) :: _ => if p == path && t == ty && ty.hasClass then (path, .padding .zero) :: inits else inits
+  | (p, .asBase (.zero t)) :: _ => if p == path && t == ty && ty.hasClass then (path, .padding .zero) :: inits else inits
   | _ => inits
 
 /-- The initialization at the subobject's own path of a base class subobject of a class with a virtual
@@ -3127,10 +3143,10 @@ def dmiInits (env : Env) (fuel : Nat) (ty : Ty) (path : List Nat) (copyList : Bo
       | some ci =>
         -- S83: copy-initialized from {} (`copyList`), a class that is not an aggregate is value-initialized
         -- ([dcl.init.list]/3.5), zero-initialized first unless its default constructor is user-provided
-        -- ([dcl.init.general]/8): the mark of its padding bits (`TExpr.padding true`); the zero-initialization of its
+        -- ([dcl.init.general]/8): the mark of its padding bits (`TExpr.padding .zero`); the zero-initialization of its
         -- scalars is the one before the list (`zero`, `Env.zeroOutside`)
         let pad (is : List (List Nat × TExpr)) : List (List Nat × TExpr) :=
-          if copyList && !ci.aggregate && !ci.userDefault then (path, .padding true) :: is else is
+          if copyList && !ci.aggregate && !ci.userDefault then (path, .padding .zero) :: is else is
         pad <$> (if ci.userCtors then do
           -- default-initialization calls the default constructor, selected by overload
           -- resolution with no arguments ([dcl.init.general]/7, [over.match.ctor]/1)
@@ -7976,7 +7992,7 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
             -- otherwise zero-initialization, then default-initialization; S81: the zero-initialization of the object as a whole
             -- first in the list, which zeroes its padding bits ([dcl.init.general]/5), as distinct from the machine's
             -- zero-initialization before an aggregate initialization, which [dcl.init.aggr] does not perform; S83: marked so
-            -- (`markZero`, `TExpr.padding true`)
+            -- (`markZero`, `TExpr.padding .zero`)
             else do pure { e := .build ty (markZero [] ty (([], .zero ty) :: (← dmiInits env 1000 ty []))), ty := ty,
                            cat := .prvalue, const := prvalueConst c ty }
           | none => err env "the type is incomplete"
@@ -8501,9 +8517,9 @@ def initBraced (fuel : Nat) (env : Env) (ty : Ty) (path : List Nat) (cs : List I
               if rest.isEmpty then pure inits else err env "too many initializers for the class"
             else if cs.isEmpty && !ci.defaultDeleted then do
               -- [dcl.init.list]/3.5: value-initialization ([dcl.init.general]/8); S83: its zero-initialization's padding bits
-              -- marked (`TExpr.padding true`), here for a direct-list-initialization, by `dmiInits` for a copy-list-initialization
+              -- marked (`TExpr.padding .zero`), here for a direct-list-initialization, by `dmiInits` for a copy-list-initialization
               let is ← dmiInits env 1000 ty path !direct
-              pure (if direct && !ci.userDefault then (path, .padding true) :: is else is)
+              pure (if direct && !ci.userDefault then (path, .padding .zero) :: is else is)
             -- [dcl.init.list]/3.7: the constructors, with the elements as arguments
             else classArgs fuel env ci cs (.list direct) path
     | _, _ =>
@@ -9243,8 +9259,8 @@ def Env.foldLits (env : Env) (c : ClassId) (vals : List (List Nat × CVal)) : Ex
 
 def Env.foldObject (env : Env) (c : ClassId) (vals : List (List Nat × CVal)) : Except NotConstant TExpr := do
   let lits ← env.foldLits c vals
-  -- S83: its padding bits, which the fold does not record, first (`TExpr.padding false`, `Eval.foldMarked`)
-  pure (.build (.classT c) (([], .padding false) :: lits ++ env.foldRecords c vals))
+  -- S83: its padding bits, which the fold does not record, first (`TExpr.padding .maybeZero`, `Eval.padMark`)
+  pure (.build (.classT c) (([], .padding .maybeZero) :: lits ++ env.foldRecords c vals))
 
 /-- S52 (`Env.foldStep` before S54): an expression of the initialization of an object of type `ty` at path `p` whose
 constant evaluation invokes a defined constexpr function, replaced by the literal of the value the machine's constant mode
@@ -11216,7 +11232,7 @@ def Env.valueInitSub (env : Env) : Nat → Ty → List Nat → Except Err Inits
       let each ← (List.range n).mapM fun i => do
         pure ((← env.valueInitSub fuel et (path ++ [i])) ++ env.doneAt (path ++ [i]) et)
       if each.all (fun is => match is with
-          | [(_, .zero _)] | [(_, .padding true), (_, .zero _)] => true
+          | [(_, .zero _)] | [(_, .padding .zero), (_, .zero _)] => true
           | _ => false) then pure (markZero path ty [(path, .zero ty)])
       else pure each.flatten
     | _ => pure [(path, .zero ty)]

@@ -1399,15 +1399,27 @@ def trickPad (i : Nat) (root : Ty) (base : List Nat) : Nat → List Nat → Ty �
             trickPad i root base f (kq.drop base.length) kt
     | _ => pure ()
 
-/-- S83: the padding state after the mark `TExpr.padding z` of the padding bits of the object at `loc`: with `z`, those of a
+/-- S85: the ranges `rs` of a folded form's padding step (`PadStep.fold`), by their offsets from the byte `lo` of the subobject's
+storage, set over the bytes `[lo, hi)` of allocation `i` (each clipped to them), in their order. -/
+def setFoldPads (i lo hi : Nat) : List (Nat × Nat × Repr.Pad) → M Unit
+  | [] => pure ()
+  | (l, h, p) :: rs => do
+    setPads i (lo + l) (min hi (lo + h)) p
+    setFoldPads i lo hi rs
+
+/-- S83: the padding state after the mark `TExpr.padding s` of the padding bits of the object at `loc`: with `.zero`, those of a
 zero-initialization the draft performs ([dcl.init.general]/5: "its padding bits are initialized to zero bits"; a
 value-initialization's, /8, which semantic analysis marks, `Elab.markZero`), zero over the object's bytes (`subRange`: a base class
-subobject's non-virtual part); without, the first step of a folded form (`Env.foldObject`), whose initialization the fold does not
-record: `padMaybeZero`'s (MODEL.md 9.1's S83 [D]). -/
-def padMark (loc : Loc) (z : Bool) : M Unit := do
+subobject's non-virtual part); with `.maybeZero`, the first step of a folded form (`Env.foldObject`) whose initialization the fold
+does not record: `padMaybeZero`'s (MODEL.md 9.1's S83 [D]); S85: with `.fold rs`, the last step of a folded form, the states the
+initialization gave the bytes of `rs`'s ranges, by their offsets from the object (`setFoldPads`; MODEL.md 9.1's S85 [D]). -/
+def padMark (loc : Loc) (s : PadStep) : M Unit := do
   let a ← getAlloc loc.alloc
   let (lo, hi) := subRange (← get).target (← get).layouts a.ty loc.path
-  if z then setPads loc.alloc lo hi .zero else padMaybeZero loc.alloc lo hi
+  match s with
+  | .zero => setPads loc.alloc lo hi .zero
+  | .maybeZero => padMaybeZero loc.alloc lo hi
+  | .fold rs => setFoldPads loc.alloc lo hi rs
 
 /-- S69: the objects within their lifetime of allocation `al` that overlap the bytes from `s` to `e` of its storage root, from
 the object at `path` of type `ty` at offset `off` of the root's storage, with whether a subobject within its lifetime of that
@@ -6687,8 +6699,8 @@ def evalInto (fuel : Nat) (c : Ctx) (e : TExpr) (loc : Loc) : M Unit :=
       -- zero-initialized (`buildZeroes`), the rest then zeroed by the list's own `zero` steps (`Env.buildInits`)
       if buildZeroes inits then storeValRaw loc (.obj (zeroList (← get).layouts 1000 ty))
       -- S81: the padding: the machine's zero-initialization before an aggregate initialization is `trickPad`'s; S83: a
-      -- value-initialization's zero-initialization is a step of the list, its mark (`TExpr.padding true`, `padMark`), and so is
-      -- a folded form's (`TExpr.padding false`; before S83 both were decided here, `zeroInitMarked`, `foldMarked`)
+      -- value-initialization's zero-initialization is a step of the list, its mark (`TExpr.padding .zero`, `padMark`), and so is
+      -- a folded form's (`TExpr.padding .maybeZero`; before S83 both were decided here, `zeroInitMarked`, `foldMarked`)
       let a ← getAlloc loc.alloc
       if buildZeroes inits then trickPad loc.alloc a.ty loc.path 1000 [] ty
       initKnown fuel c (initList fuel c loc inits)
