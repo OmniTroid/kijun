@@ -18,7 +18,7 @@ And of the machine's use (`Machine.lean`, S81 steps 3 to 5):
 - `padAt_obtained`, `padAt_static`, `padAt_latest`, `padAt_unknown`: the padding state is the storage's when obtained (zero for static
   storage duration) until a range changes it, the latest range winning (a zero-initialization's zero), and not known where an object of
   the allocation ended its lifetime.
-- `zeroInitMarked_valueInit`, `itemPaths_marks`: a value-initialization's list is marked, and the steps of construction and full-expression
+- `zeroInitMarked_valueInit` (S83: restated for `Elab.markZero`), `itemPaths_marks`: a value-initialization's list is marked, and the steps of construction and full-expression
   marks are no items for `trickPad`.
 - `leafOf_plain`, `bitFieldOf_isSome`: a leaf that is no bit-field is S80's, and `bitFieldOf` agrees with `isBitFieldAt`, so without
   bit-fields `byteAt`'s bytes are S80's (with `regionBytesP_old` where the padding state is not known).
@@ -234,11 +234,13 @@ theorem padAt_latest (a : Alloc) (lo hi x : Nat) (p : Repr.Pad) (hk : padKnown a
 theorem padAt_unknown (a : Alloc) (x : Nat) (hk : padKnown a = false) : padAt a x = .opaque := by
   simp [padAt, hk]
 
-/-- A value-initialization's list, as semantic analysis writes it, is marked (`zeroInitMarked`), and so the machine zeroes the
-padding of the object it initializes. -/
-theorem zeroInitMarked_valueInit (ty : Ty) (inits : List (List Nat × TExpr)) :
-    zeroInitMarked ty (([], .zero ty) :: inits) = true := by
-  simp [zeroInitMarked]
+/-- A value-initialization's list, as semantic analysis writes it, is marked (S83: `Elab.markZero`, `TExpr.padding true`; before,
+the first step `([], .zero ty)` itself, `zeroInitMarked`), and so the machine zeroes the padding of the object it initializes
+(`Formal/PadZero.lean`'s `padMark_zero`). -/
+theorem zeroInitMarked_valueInit (c : Lookup.ClassId) (inits : List (List Nat × TExpr)) :
+    Elab.markZero [] (.classT c) (([], .zero (.classT c)) :: inits) =
+      ([], .padding true) :: ([], .zero (.classT c)) :: inits := by
+  simp [Elab.markZero, Ty.hasClass]
 
 /-- The steps of construction and the marks of full-expressions are no items for `trickPad`. -/
 theorem itemPaths_marks (p : List Nat) (rest : List (List Nat × TExpr)) :

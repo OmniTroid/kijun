@@ -665,10 +665,14 @@ def padAllZero (a : Alloc) (lo hi : Nat) : Bool :=
   if hi - lo ≤ 65536 then (List.range (hi - lo)).all fun k => padAt a (lo + k) == .zero
   else padKnown a && a.pad == .zero && a.pads.all fun (l, h, p) => p == .zero || h ≤ lo || hi ≤ l
 
-/-- S81: the padding state after a zero step of the machine over the bytes `[lo, hi)` of allocation `i` that may or may not be a
+/-- S81: the padding state after a step of the machine over the bytes `[lo, hi)` of allocation `i` that may or may not be a
 zero-initialization ([dcl.init.general]/5: "its padding bits are initialized to zero bits"): padding that was zero stays zero, any
-other becomes not known (MODEL.md 9.1's S81 [D]: the machine's zero steps also stand for the value-initialization of members,
-which leaves an aggregate's padding as it was). -/
+other becomes not known. S83 (MODEL.md 9.1's S83 [D]): since semantic analysis marks every zero-initialization the draft performs
+(`TExpr.padding true`), only the machine's own steps whose padding the draft's initialization does not settle in the padding
+state's vocabulary remain here: a union in the zero-initialization before an aggregate initialization (`trickPad`: its members'
+initialization from `{}`, [dcl.init.aggr]/5.1, not modelled for padding), the member the machine's zero step made active in an
+initialization (`setActive`'s `init`) or a folded form ended (`endActive`'s `fold`), and a folded form's padding bits
+(`TExpr.padding false`, `padMark`), whose initialization the fold does not record. -/
 def padMaybeZero (i lo hi : Nat) : M Unit := do
   let al ← getAlloc i
   if padAllZero al lo hi then return
@@ -1325,15 +1329,17 @@ def itemPaths (inits : List (List Nat × TExpr)) : List (List Nat) :=
     | .fullStart | .fullEnd | .done .. | .setState .. | .setDynamic .. | .endActive | .padding _ => false
     | _ => true).map (·.1)
 
-/-- S81: the padding state after the machine's zero-initialization of the object at `base` (of type `root`'s subobject there) of
-allocation `i` before an aggregate initialization by a list whose items initialize the subobjects at `items` (paths from that
-object; `itemPaths`), which [dcl.init.aggr] does not perform for the aggregate (MODEL.md 9.1's S81 [D]; `Env.zeroSplit`,
-`buildZeroes`): an aggregate's padding keeps its state, its elements walked ([dcl.init.aggr]/5: each element not explicitly
-initialized is copy-initialized from its default member initializer or from `{}`); a class that is not an aggregate and that no item
-initializes as a whole is value-initialized from `{}` ([dcl.init.list]/3.5, [dcl.init.general]/9: zero-initialized, as a class
-whose default constructor is user-provided is initialized as a whole by an item, S65's), its padding zero; a union's
-`padMaybeZero`'s (its members' initialization from `{}`, [dcl.init.aggr]/5.1, not modelled for padding). -/
-def trickPad (i : Nat) (root : Ty) (base : List Nat) (items : List (List Nat)) : Nat → List Nat → Ty → M Unit
+/-- S81: the padding state after a zero step of the machine over the object at `base` (of type `root`'s subobject there) of
+allocation `i` that stands for the initialization of its subobjects by an aggregate initialization, which [dcl.init.aggr] does not
+perform for the aggregate (MODEL.md 9.1's S81 and S83 [D]s; `Env.zeroSplit`, `buildZeroes`): the zero-initialization before an
+aggregate initialization, S65's split steps (`Env.zeroOutside`), a mem-initializer's or default member initializer's braced
+aggregate initialization, an array new-expression's elements initialized from `{}`. An aggregate's padding keeps its state, its
+elements walked ([dcl.init.aggr]/5: each element not explicitly initialized is copy-initialized from its default member initializer
+or from `{}`); a class that is not an aggregate keeps it too: initialized by an item as a whole, or copy-initialized from `{}`, a
+value-initialization whose zero-initialization semantic analysis marks (`TExpr.padding true`; S83: before, this function zeroed
+such a class that no item initialized as a whole, which the marks now say); a union's `padMaybeZero`'s (its members'
+initialization from `{}`, [dcl.init.aggr]/5.1, not modelled for padding). -/
+def trickPad (i : Nat) (root : Ty) (base : List Nat) : Nat → List Nat → Ty → M Unit
   | 0, _, _ => pure ()
   | f + 1, q, ty => do
     let t := (← get).target
@@ -1341,39 +1347,27 @@ def trickPad (i : Nat) (root : Ty) (base : List Nat) (items : List (List Nat)) :
     match ty with
     | .array _ et n =>
       if et.hasClass then
-        for k in List.range n do trickPad i root base items f (q ++ [k]) et
+        for k in List.range n do trickPad i root base f (q ++ [k]) et
     | .classT id =>
       match L.cls? id with
       | none => pure ()
       | some c =>
         let (lo, hi) := subRange t L root (base ++ q)
         if c.isUnion then padMaybeZero i lo hi
-        else if !c.aggregate then
-          if !items.contains q then setPads i lo hi .zero
-        else
+        else if c.aggregate then
           for (kq, kt, _, _) in classKids c false (base ++ q) 0 do
-            trickPad i root base items f (kq.drop base.length) kt
+            trickPad i root base f (kq.drop base.length) kt
     | _ => pure ()
 
-/-- S81: whether the list of a `build` begins with the zero-initialization of its object as a whole (`([], .zero ty)`), which
-semantic analysis writes for a value-initialization that zero-initializes ([dcl.init.general]/9.2, `Elab`'s `.valueInit`), as
-distinct from the machine's zero-initialization before an aggregate initialization (`trickPad`). -/
-def zeroInitMarked (ty : Ty) : List (List Nat × TExpr) → Bool
-  | ([], .zero t) :: _ => t == ty
-  -- S83: after the mark of its padding bits (`TExpr.padding true`)
-  | ([], .padding true) :: ([], .zero t) :: _ => t == ty
-  | _ => false
-
-/-- S83: whether the list of a `build` is a folded form's (`Env.foldObject`), whose first step is its padding bits' mark
-(`TExpr.padding false`): the initialization the fold stands for may have zero-initialized them or left them (a value-initialization
-in a constructor's body or its mem-initializers, a user-provided constructor that initializes members only), which the fold does
-not record, so they are zero where they were zero before, else not known (`padMaybeZero`; MODEL.md 9.1's S83 [D]). Before S83 the
-folded form was taken for an aggregate initialization (`trickPad`): `constexpr E e = g();` for a `constexpr E g() { return E(); }`
-of an empty class read an erroneous byte where value-initialization zeroes it, and `constexpr W w;` for a `W { E e; constexpr W()
-{} }` a zero byte where it is erroneous. -/
-def foldMarked : List (List Nat × TExpr) → Bool
-  | ([], .padding false) :: _ => true
-  | _ => false
+/-- S83: the padding state after the mark `TExpr.padding z` of the padding bits of the object at `loc`: with `z`, those of a
+zero-initialization the draft performs ([dcl.init.general]/5: "its padding bits are initialized to zero bits"; a
+value-initialization's, /8, which semantic analysis marks, `Elab.markZero`), zero over the object's bytes (`subRange`: a base class
+subobject's non-virtual part); without, the first step of a folded form (`Env.foldObject`), whose initialization the fold does not
+record: `padMaybeZero`'s (MODEL.md 9.1's S83 [D]). -/
+def padMark (loc : Loc) (z : Bool) : M Unit := do
+  let a ← getAlloc loc.alloc
+  let (lo, hi) := subRange (← get).target (← get).layouts a.ty loc.path
+  if z then setPads loc.alloc lo hi .zero else padMaybeZero loc.alloc lo hi
 
 /-- S69: the objects within their lifetime of allocation `al` that overlap the bytes from `s` to `e` of its storage root, from
 the object at `path` of type `ty` at offset `off` of the root's storage, with whether a subobject within its lifetime of that
@@ -5839,7 +5833,7 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
           let a' ← getAlloc a
           modify fun s => { s with allocs := s.allocs.set! a { a' with cells := place a'.cells 0 (.obj (zeroList L 1000 ty)) } }
           -- S81: the machine's zero-initialization before an aggregate initialization (`trickPad`)
-          trickPad a ty [] (itemPaths inits) 1000 [] ty
+          trickPad a ty [] 1000 [] ty
         (fullItems 1000000 inits).forM fun item => do
           initList fuel c loc item
           modify fun s => { s with reads := before.reads, writes := before.writes }))
@@ -5993,11 +5987,10 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
         let z := (zeroList L 1000 (.array cq et (j - i)))
         let ind := a'.indet.filter fun x => !(i0 + i * per ≤ x && x < i0 + j * per)
         modify fun s => { s with allocs := s.allocs.set! a { a' with cells := place a'.cells (i0 + i * per) (.obj z), indet := ind } }
-        -- S81: a zero step of the machine (`padMaybeZero`), the elements' value-initialization or not
+        -- S81: a zero step of the machine; S83: it stands for the elements' aggregate initialization, a value-initialization's
+        -- zero-initialization being marked (`TExpr.padding true`): `trickPad`'s for each (before, `padMaybeZero`)
         if et.hasClass then
-          let es := (L.sizeAlign (← get).target et).1
-          let lo := L.offsetOf (← get).target aty bp + i * es
-          padMaybeZero a lo (lo + (j - i) * es)
+          for k in List.range' i (j - i) do trickPad a aty (bp ++ [k]) 1000 [] et
       -- /24: the initialization; the elements the new-initializer provides for first, then each other one as /9's hypothetical
       -- element, each known to be initialized once complete, the completed ones destroyed in the reverse order of their
       -- construction if it ends by an exception ([except.ctor]/3)
@@ -6545,17 +6538,11 @@ def evalInto (fuel : Nat) (c : Ctx) (e : TExpr) (loc : Loc) : M Unit :=
       -- zero-initialized, then the values written in element order ([dcl.init.aggr]/8); S65: unless a subobject is not
       -- zero-initialized (`buildZeroes`), the rest then zeroed by the list's own `zero` steps (`Env.buildInits`)
       if buildZeroes inits then storeValRaw loc (.obj (zeroList (← get).layouts 1000 ty))
-      -- S81: the padding: a value-initialization's zero-initialization zeroes it ([dcl.init.general]/5, /9; `zeroInitMarked`),
-      -- the machine's before an aggregate initialization is `trickPad`'s
+      -- S81: the padding: the machine's zero-initialization before an aggregate initialization is `trickPad`'s; S83: a
+      -- value-initialization's zero-initialization is a step of the list, its mark (`TExpr.padding true`, `padMark`), and so is
+      -- a folded form's (`TExpr.padding false`; before S83 both were decided here, `zeroInitMarked`, `foldMarked`)
       let a ← getAlloc loc.alloc
-      let L := (← get).layouts
-      if zeroInitMarked ty inits then
-        let (lo, hi) := subRange (← get).target L a.ty loc.path
-        setPads loc.alloc lo hi .zero
-      else if foldMarked inits then
-        let (lo, hi) := subRange (← get).target L a.ty loc.path
-        padMaybeZero loc.alloc lo hi
-      else if buildZeroes inits then trickPad loc.alloc a.ty loc.path (itemPaths inits) 1000 [] ty
+      if buildZeroes inits then trickPad loc.alloc a.ty loc.path 1000 [] ty
       initKnown fuel c (initList fuel c loc inits)
     | .cond _ cnd a b => do
       let cv ← asInt (← evalR fuel c cnd)
@@ -6595,17 +6582,16 @@ def evalInto (fuel : Nat) (c : Ctx) (e : TExpr) (loc : Loc) : M Unit :=
     | .endActive => endActive loc.alloc loc.path true
     | .asBase (.zero ty) => do
       storeValRaw loc (.obj (zeroListS (← get).layouts 1000 true ty))
-      -- S81: a zero step of the machine (`padMaybeZero`)
+      -- S81: a zero step of the machine; S83: a zero-initialization the draft performs is marked (`TExpr.padding true`), so
+      -- this one stands for an aggregate initialization's (`trickPad`; before, `padMaybeZero`)
       let a ← getAlloc loc.alloc
-      let (lo, hi) := subRange (← get).target (← get).layouts a.ty loc.path
-      padMaybeZero loc.alloc lo hi
+      trickPad loc.alloc a.ty loc.path 1000 [] ty
     | .asBase e => evalInto fuel c e loc
-    | .zero _ => do
+    | .zero ty => do
       storeValRaw loc (← evalR fuel c e)
-      -- S81: a zero step of the machine (`padMaybeZero`)
+      -- S81: a zero step of the machine; S83: as `.asBase (.zero ty)`'s (`trickPad`)
       let a ← getAlloc loc.alloc
-      let (lo, hi) := subRange (← get).target (← get).layouts a.ty loc.path
-      padMaybeZero loc.alloc lo hi
+      trickPad loc.alloc a.ty loc.path 1000 [] ty
     | _ => do storeVal loc (← evalR fuel c e)
 
 /-- [class.ctor.general]/5: the constructor `f` initializes the object at `loc`, `this` pointing to it,
@@ -6695,8 +6681,8 @@ def initList (fuel : Nat) (c : Ctx) (loc : Loc) : List (List Nat × TExpr) → M
       | .fullEnd => stop (.internal "the end of a full-expression that did not begin")
       -- S65: the mark of a subobject not zero-initialized, which the zero-initialization before the list left out
       | .uninit _ => pure ()
-      -- S83: the mark of a folded form's padding bits, which its `build` handles (`foldMarked`)
-      | .padding _ => pure ()
+      -- S83: the mark of the padding bits of a zero-initialization the draft performs, or of a folded form (`padMark`)
+      | .padding z => padMark target z
       | _ => initSub fuel c target e
       initList fuel c loc rest
 
@@ -6715,10 +6701,8 @@ def initSub (fuel : Nat) (c : Ctx) (loc : Loc) (e : TExpr) : M Unit :=
       match e with
       | .zero _ =>
         storeValRaw loc (← evalR fuel c e)
-        -- S81: a zero step of the machine over an array of class objects (`padMaybeZero`)
-        if ty.hasClass then
-          let (lo, hi) := subRange (← get).target L a.ty loc.path
-          padMaybeZero loc.alloc lo hi
+        -- S81: a zero step of the machine over an array of class objects; S83: `trickPad`'s, as `evalInto`'s `.zero`
+        if ty.hasClass then trickPad loc.alloc a.ty loc.path 1000 [] ty
       | _ => storeVal loc (← evalR fuel c e)
 
 /-- In the constant mode (S56): [type.info]'s `operator==` of the implementation's `std::type_info` (`Consts.typeInfoEq`) for
@@ -7034,7 +7018,7 @@ def execSeq (fuel : Nat) (c : Ctx) (ss : List TStmt) (made : List Nat) (passed :
       -- the zero-initialization before an aggregate initialization is the machine's (`trickPad`)
       let al ← getAlloc a
       modify fun s => { s with allocs := s.allocs.set! a { al with pad := .err } }
-      if zero && !seeking then trickPad a ty [] (itemPaths inits) 1000 [] ty
+      if zero && !seeking then trickPad a ty [] 1000 [] ty
       let c := { c with frame := { locals := (id, a) :: c.frame.locals } }
       -- [class.temporary]/6: the temporaries its initialization extends are destroyed with the reference, before
       -- the objects of the block constructed before them ([class.temporary]/11)

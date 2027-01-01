@@ -1485,33 +1485,18 @@ struct Machine {
     subRange(l, lo, hi);
     padMaybeZero(l.alloc, lo, hi);
   }
-  // S81 (itemPaths in Machine.lean): whether an item of the list [from, from + n) other than a step of construction, a mark of a
-  // full-expression or a record initializes the subobject at the relative path q (qn steps).
-  bool itemAt(u32 from, u32 n, const u32* q, u32 qn) const {
-    for (u32 i = 0; i < n; i++) {
-      const TInit& it = prog.inits[from + i];
-      TK k = prog.exprs[it.e].kind;
-      if (k == TK::FullStart || k == TK::FullEnd || k == TK::Done || k == TK::SetState || k == TK::SetDynamic || k == TK::EndActive ||
-          k == TK::Padding)
-        continue;
-      if (it.pathN != qn) continue;
-      bool same = true;
-      for (u32 j = 0; j < qn && same; j++) same = prog.paths[it.pathFrom + j] == q[j];
-      if (same) return true;
-    }
-    return false;
-  }
-  // S81 (trickPad): the padding state after the machine's zero-initialization of the object at the first `baseN` steps of `at`
-  // before an aggregate initialization by the list [from, from + n): an aggregate's padding as it was, a class that is not one
-  // and that no item initializes as a whole zero (value-initialized), a union's padMaybeZero's.
-  void trickPad(u32 from, u32 n, u32 baseN, Loc& at, TypeId ty, u32 fuel) {
+  // S81 (trickPad): the padding state after a zero step of the machine over the object at `at` that stands for the
+  // initialization of its subobjects by an aggregate initialization: an aggregate's padding as it was, a class that is not one
+  // as it was too (S83: a value-initialization's zero-initialization is marked, TK::Padding set; before, zero where no item
+  // initialized it as a whole), a union's padMaybeZero's.
+  void trickPad(Loc& at, TypeId ty, u32 fuel) {
     if (fuel == 0 || at.pathN >= kMaxPath) return;
     const Type& x = types[ty];
     if (x.kind == TyKind::Array) {
       if (!hasClass(x.inner)) return;
       for (u32 k = 0; k < x.bound; k++) {
         at.path[at.pathN++] = k;
-        trickPad(from, n, baseN, at, x.inner, fuel - 1);
+        trickPad(at, x.inner, fuel - 1);
         at.pathN--;
       }
       return;
@@ -1525,39 +1510,23 @@ struct Machine {
       padMaybeZero(at.alloc, lo, hi);
       return;
     }
-    if (!c->aggregate) {
-      if (!itemAt(from, n, at.path + baseN, at.pathN - baseN)) setPads(at.alloc, lo, hi, repr::Pad::Zero);
-      return;
-    }
+    if (!c->aggregate) return;
     Vec<Kid> kids;
     classKids(*c, false, 0, kids);
     for (u32 i = 0; i < kids.n; i++) {
       at.path[at.pathN++] = kids[i].k;
-      trickPad(from, n, baseN, at, kids[i].ty, fuel - 1);
+      trickPad(at, kids[i].ty, fuel - 1);
       at.pathN--;
     }
     free(kids.p);
   }
-  // S81 (zeroInitMarked): the list of a Build begins with the zero-initialization of its object as a whole, a value-initialization's.
-  bool zeroInitMarked(const TExpr& x) const {
-    if (x.argsN == 0) return false;
-    const TInit& it = prog.inits[x.argsFrom];
-    const TExpr& z = prog.exprs[it.e];
-    // S83: after the mark of its padding bits (TK::Padding set)
-    if (it.pathN == 0 && z.kind == TK::Padding && z.flag && x.argsN > 1) {
-      const TInit& it2 = prog.inits[x.argsFrom + 1];
-      const TExpr& z2 = prog.exprs[it2.e];
-      return it2.pathN == 0 && z2.kind == TK::Zero && static_cast<TypeId>(z2.value) == static_cast<TypeId>(x.value);
-    }
-    return it.pathN == 0 && z.kind == TK::Zero && static_cast<TypeId>(z.value) == static_cast<TypeId>(x.value);
-  }
-  // S83 (foldMarked): the list of a Build is a folded form's (Sema::foldObject), its first step the mark of its padding bits
-  // (TK::Padding unset): zero where they were zero, else not known (padMaybeZero).
-  bool foldMarked(const TExpr& x) const {
-    if (x.argsN == 0) return false;
-    const TInit& it = prog.inits[x.argsFrom];
-    const TExpr& z = prog.exprs[it.e];
-    return it.pathN == 0 && z.kind == TK::Padding && !z.flag;
+  // S83 (padMark): the mark TK::Padding of the padding bits of the object at `l`: set, a zero-initialization the draft
+  // performs, zero; unset, a folded form's, padMaybeZero's.
+  void padMark(const Loc& l, bool z) {
+    u64 lo, hi;
+    subRange(l, lo, hi);
+    if (z) setPads(l.alloc, lo, hi, repr::Pad::Zero);
+    else padMaybeZero(l.alloc, lo, hi);
   }
   // overlapObjs: the objects within their lifetime of allocation `x` overlapping the bytes [s, e) of its root's storage, from the
   // object at `l` of type `ty` at offset `off`, reached as `part` says (S74); `outside`: a subobject within its lifetime of it lies
@@ -4640,8 +4609,8 @@ struct Machine {
         knownDone(target, static_cast<TypeId>(x.value), x.flag);
         good = true;
       } else if (x.kind == TK::Padding) {
-        // S83: the mark of the padding bits of a zero-initialization the draft performs, which the machine reads from the
-        // next commit on, or of a folded form, which its Build handles (foldMarked)
+        // S83: the mark of the padding bits of a zero-initialization the draft performs, or of a folded form (padMark)
+        padMark(target, x.flag);
         good = true;
       } else if (x.kind == TK::InThis) {
         // [expr.prim.this]/5: in a default member initializer, `this` points to the object
@@ -4674,8 +4643,11 @@ struct Machine {
     Val v;
     if (prog.exprs[e].kind == TK::Zero) {
       if (!evalR(e, Val(), Val(), v) || !storeValRaw(l, v)) return false;
-      // S81: a zero step of the machine over an array of class objects (padMaybeZero)
-      if (hasClass(at)) padMaybeZero(l);
+      // S81: a zero step of the machine over an array of class objects; S83: trickPad's, as evalInto's Zero
+      if (hasClass(at)) {
+        Loc q = l;
+        trickPad(q, at, 1000);
+      }
       return true;
     }
     return evalR(e, Val(), Val(), v) && storeVal(l, v);
@@ -4748,7 +4720,10 @@ struct Machine {
       zeroCells(static_cast<TypeId>(x.value), objCells, 1000, true);
       v.objN = objCells.n - v.objFrom;
       if (!storeValRaw(l, v)) return false;
-      padMaybeZero(l);   // S81: a zero step of the machine
+      // S81: a zero step of the machine; S83: one that stands for an aggregate initialization's (trickPad), a zero-initialization
+      // the draft performs being marked (TK::Padding set)
+      Loc at = l;
+      trickPad(at, static_cast<TypeId>(x.value), 1000);
       return true;
     }
     switch (x.kind) {
@@ -4757,17 +4732,11 @@ struct Machine {
         // zero-initialized, then the values written in element order ([dcl.init.aggr]/8); S65: unless a subobject is not
         // zero-initialized (buildZeroes), the rest then zeroed by the list's own Zero steps
         if (buildZeroes(prog, x) && !storeValRaw(l, zeroObj(static_cast<TypeId>(x.value)))) return false;
-        // S81: the padding: a value-initialization's zero-initialization zeroes it (zeroInitMarked), the machine's before an
-        // aggregate initialization is trickPad's
-        if (zeroInitMarked(x)) {
-          u64 lo, hi;
-          subRange(l, lo, hi);
-          setPads(l.alloc, lo, hi, repr::Pad::Zero);
-        } else if (foldMarked(x)) {
-          padMaybeZero(l);
-        } else if (buildZeroes(prog, x)) {
+        // S81: the padding: the machine's zero-initialization before an aggregate initialization is trickPad's; S83: a
+        // value-initialization's zero-initialization and a folded form's padding are steps of the list (TK::Padding, padMark)
+        if (buildZeroes(prog, x)) {
           Loc at = l;
-          trickPad(x.argsFrom, x.argsN, l.pathN, at, static_cast<TypeId>(x.value), 1000);
+          trickPad(at, static_cast<TypeId>(x.value), 1000);
         }
         return initKnown([&] { return initList(l, x.argsFrom, x.argsN, false); });
       case TK::Cond: {
@@ -4790,18 +4759,17 @@ struct Machine {
       case TK::EndActive: endActive(l, l.pathN, true); return true;
       // S65: the mark of a subobject not zero-initialized, which the zero-initialization before the list left out
       case TK::Uninit: return true;
-      // S83: the mark of a folded form's padding bits, which its Build handles (foldMarked)
-      case TK::Padding: return true;
       case TK::Ctor: return ctorInto(x, l, true);
       // [class.inhctor.init]/1: an initialization by an inherited constructor, a single call
       case TK::Inherit: return inheritInto(x, l, x.value);
       // the base class subobject that the inherited constructor initializes, on its parameters
       case TK::Inherited: return inheritedInto(x, l, true);
-      // S81: a zero step of the machine (padMaybeZero)
+      // S81: a zero step of the machine; S83: trickPad's, as AsBase's
       case TK::Zero: {
         Val v;
         if (!evalR(e, Val(), Val(), v) || !storeValRaw(l, v)) return false;
-        padMaybeZero(l);
+        Loc at = l;
+        trickPad(at, static_cast<TypeId>(x.value), 1000);
         return true;
       }
       default: break;
@@ -7058,7 +7026,7 @@ struct Machine {
         allocs[a].pad = repr::Pad::Indet;
         if (zero) {
           Loc at{a, {}, 0};
-          trickPad(x.argsFrom, x.argsN, 0, at, ty, 1000);
+          trickPad(at, ty, 1000);
         }
         u32 cn = allocs[a].cellN;
         // [basic.indet]/1: the bytes of storage newly obtained for an object with dynamic storage duration are indeterminate
@@ -7220,11 +7188,17 @@ struct Machine {
           zeroCells(types.array(na.cq, na.elem, j - i), z);
           for (u32 q = 0; q < z.n; q++) cells[allocs[a].cellFrom + i0 + i * per + q] = z[q];
           free(z.p);
-          // S81: a zero step of the machine (padMaybeZero), the elements' value-initialization or not
-          if (hasClass(na.elem)) {
-            u64 es = sizeOf(na.elem);
-            u64 lo = L.offsetOf(t, types, allocs[a].ty, l.path, l.pathN) + i * es;
-            padMaybeZero(a, lo, lo + (j - i) * es);
+          // S81: a zero step of the machine; S83: it stands for the elements' aggregate initialization, a value-initialization's
+          // zero-initialization being marked (TK::Padding set): trickPad's for each
+          if (hasClass(na.elem) && l.pathN < kMaxPath) {
+            Loc el = l;
+            el.alloc = a;
+            el.pathN++;
+            for (u32 k = i; k < j; k++) {
+              el.path[el.pathN - 1] = k;
+              Loc at = el;
+              trickPad(at, na.elem, 1000);
+            }
           }
         };
         // the element `j`'s place
@@ -8414,7 +8388,7 @@ struct Machine {
         allocs[a].pad = repr::Pad::Err;
         if (s.flag && !seeking) {
           Loc at{a, {}, 0};
-          trickPad(s.listFrom, s.listN, 0, at, s.ty, 1000);
+          trickPad(at, s.ty, 1000);
         }
         locals.push(Bind{s.obj, a});
         // [class.temporary]/6: the temporaries its initialization extends are destroyed with the reference, before
