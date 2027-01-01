@@ -164,8 +164,10 @@ Darwin by AAPCS64's "For little-endian data types K(F) is the offset from the le
 significant bit of the bit-field", and for both by clang's code for a store, `x.b = 9` an `or` of 72 into a little-endian load): a
 bit-field's bits start at bit `ClassLayout.bitShifts` of the byte at its offset, counted from the least significant bit, and go on
 through the following bytes in the target's byte order (`Layouts.fieldStep` counts bits so); its value's base-2 representation
-modulo 2^width (`bitValue`'s store value, a signed one's two's complement), `bool`'s 0 and 1. A bit-field wider than its type
-([class.bit]/1's padding bits) is outside the subset. -/
+modulo 2^width (`bitValue`'s store value, a signed one's two's complement), `bool`'s 0 and 1. S82: a bit-field wider than its
+type has the width of its type of value bits, from that bit on (`Layouts.valueWidth`), then its extra bits, padding bits
+([class.bit]/1, [basic.types.general]/2), which no leaf holds (`leafBit`): a byte holding them reads them as the padding state the
+caller gives (MODEL.md 9.1's S82 [I], docs/UNCLEAR.md). -/
 
 /-- S81: the state of one bit of an object representation. -/
 inductive Bit where
@@ -256,13 +258,15 @@ def decodeField (t : Target) (L : Layouts) (ty : Ty) (w : Nat) (bs : List Bit) :
       | d => d
 
 /-- S81: bit `i` (counted from the least significant bit of byte 0 of the region's storage) of the leaf `lf`, if it holds it: a
-bit-field's (`Leaf.field`: from bit `sh` of the byte at its offset, `w` bits), or one of a bit of a byte of another scalar's object
+bit-field's (`Leaf.field`: from bit `sh` of the byte at its offset, `w` bits; S82: its value bits only, `Layouts.valueWidth`), or one of a bit of a byte of another scalar's object
 representation (opaque for a reference's). -/
 def leafBit (t : Target) (L : Layouts) (lf : Leaf) (i : Nat) : Option Bit :=
   match lf.field with
   | some (sh, w) =>
     let st := 8 * lf.off + sh
-    if st ≤ i && i < st + w then some ((fieldBits w lf.val).getD (i - st) .opaque) else none
+    -- S82: only its value bits; the extra bits of one wider than its type are padding bits
+    let vw := L.valueWidth t lf.ty w
+    if st ≤ i && i < st + vw then some ((fieldBits vw lf.val).getD (i - st) .opaque) else none
   | none =>
     if 8 * lf.off ≤ i && i < 8 * (lf.off + size t L lf.ty) then
       some (if lf.plain then ((encode t L lf.ty lf.val).getD (i / 8 - lf.off) .opaque).bitAt (i % 8) else .opaque)

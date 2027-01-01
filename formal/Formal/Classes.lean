@@ -86,12 +86,15 @@ theorem fieldStep_aligned (t : Target) (L : Layouts) (cur : Nat) (emp : List (Na
 of `u` bits. -/
 def bitStart (cur w u : Nat) : Nat := if cur / u == (cur + w - 1) / u then cur else alignUp cur u
 
-/-- `fieldStep` places a bit-field at `bitStart`, with units of the alignment of its type. -/
+/-- `fieldStep` places a bit-field at `bitStart`, with units of the alignment of its type (S82: one no wider than its type's size
+in bits). -/
 theorem fieldStep_bit (t : Target) (L : Layouts) (cur al : Nat) (offs : List Nat) (emp : List (Nat × Lookup.ClassId))
-    (f : Field) (w : Nat) (hw : f.width = some w) (h0 : 0 < w) (ha : f.align = 0) :
+    (f : Field) (w : Nat) (hw : f.width = some w) (h0 : 0 < w) (ha : f.align = 0)
+    (hn : w ≤ 8 * (L.sizeAlign t f.ty).1) :
     (fieldStep t L (cur, al, offs, emp) f).1 = bitStart cur w (8 * (L.sizeAlign t f.ty).2) + w := by
   obtain ⟨w', rfl⟩ : ∃ w', w = w' + 1 := ⟨w - 1, by omega⟩
-  simp only [fieldStep, hw, bitStart, ha, Nat.max_zero]
+  have hn' : ¬ (8 * (L.sizeAlign t f.ty).1 < w' + 1) := by omega
+  simp only [fieldStep, hw, bitStart, ha, Nat.max_zero, hn', ↓reduceIte]
 
 /-- [class.bit]/1 under the target's policy: a bit-field starts at or after the fields before
 it and lies within one storage unit, an aligned unit of the size of its type (here its
@@ -118,10 +121,12 @@ theorem bitStart_unit (cur w u : Nat) (h0 : 0 < w) (hu : w ≤ u) :
 theorem fieldStep_align_ge (t : Target) (L : Layouts) (cur al : Nat) (offs : List Nat) (emp : List (Nat × Lookup.ClassId))
     (f : Field) : al ≤ (fieldStep t L (cur, al, offs, emp) f).2.1 := by
   simp only [fieldStep]
-  rcases hw : f.width with _ | _ | w
+  split
   · exact Nat.le_max_left _ _
   · exact Nat.le_refl _
-  · cases hn : f.named <;> simp [Nat.le_max_left]
+  · split
+    · exact Nat.le_max_left _ _
+    · cases hn : f.named <;> simp [Nat.le_max_left]
 
 /-- The alignment of a class is at least 1 and at least that of each member placed so far. -/
 theorem fold_align_pos (t : Target) (L : Layouts) :

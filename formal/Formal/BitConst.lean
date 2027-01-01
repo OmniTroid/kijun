@@ -4,9 +4,10 @@ import Cxx.Eval.Machine
 
 - `bitValue_unsigned`, `bitValue_signed`, `bitValue_bool`: the [I] of MODEL.md 14 keeps every value [class.bit]/4
   requires to compare equal: of an unsigned type below `2^w`, of a signed type in `[-2^(w-1), 2^(w-1))`, and every
-  value of a `bool` bit-field.
+  value of a `bool` bit-field (S82: `w` the smaller of the width and the type's, its value bits).
 - `bitValue_moved`: the move of `bitValue` into `Types.lean` kept its definition (`S48.bitValue`, copied from
-  `a812069`'s `Machine.lean`), so the machine's `storeVal` is unchanged.
+  `a812069`'s `Machine.lean`), so the machine's `storeVal` is unchanged; since S82 for widths at most the type's
+  (`bitValue_min`: S48's at the smaller of the width and the type's).
 - `constCell_old`: where S48's `constCell` (copied as `S48.constCell`) finds a value, today's finds the same, so reads
   of paths with no bit-field are unchanged; `bitVals_nil`, `bitVals_none`: writes with no bit-field are unchanged.
 - `constInit_cond`, `constInit_comma`: a class prvalue conditional or comma whose `tempVals` is some, with no pointer
@@ -28,22 +29,39 @@ def bitValue (t : Target) (L : Layouts) (ty : Ty) (w : Nat) (v : Int) : Int :=
     if b.isSigned t && r ≥ m / 2 then r - m else r
 end S48
 
-theorem bitValue_moved : bitValue = S48.bitValue := rfl
+/-- S82: `bitValue` is S48's at the smaller of the width and the width of the bit-field's type, the extra bits of a bit-field
+wider than its type being padding bits ([class.bit]/1). -/
+theorem bitValue_min (t : Target) (L : Layouts) (b : Basic) (w : Nat) (v : Int) (hb : 0 < b.bits t) :
+    bitValue t L (.basic b) w v = S48.bitValue t L (.basic b) (min w (b.bits t)) v := by
+  simp only [bitValue, S48.bitValue]
+  by_cases h1 : (b == .bool) = true
+  · simp [h1]
+  · have hw : (w == 0) = (min w (b.bits t) == 0) := by
+      cases w with
+      | zero => simp
+      | succ n => simp; omega
+    simp only [h1, Bool.false_or, hw]
+
+/-- S82: for widths at most the type's, `bitValue` is S48's (and S81's: unchanged from S48 to S81), so every store the machine
+and constant evaluation made before S82 is unchanged. -/
+theorem bitValue_moved (t : Target) (L : Layouts) (b : Basic) (w : Nat) (v : Int) (hb : 0 < b.bits t) (hw : w ≤ b.bits t) :
+    bitValue t L (.basic b) w v = S48.bitValue t L (.basic b) w v := by
+  rw [bitValue_min t L b w v hb, Nat.min_eq_left hw]
 
 theorem bitValue_bool (t : Target) (L : Layouts) (w : Nat) (v : Int) : bitValue t L (.basic .bool) w v = v := by
   have : (Basic.bool == Basic.bool) = true := by decide
   simp [bitValue, this]
 
-theorem bitValue_unsigned (t : Target) (L : Layouts) (b : Basic) (w : Nat) (v : Int) (hs : b.isSigned t = false)
-    (h0 : 0 ≤ v) (hw : v < 2 ^ w) : bitValue t L (.basic b) w v = v := by
-  simp only [bitValue, hs, Bool.false_and]
+theorem S48.bitValue_unsigned (t : Target) (L : Layouts) (b : Basic) (w : Nat) (v : Int) (hs : b.isSigned t = false)
+    (h0 : 0 ≤ v) (hw : v < 2 ^ w) : S48.bitValue t L (.basic b) w v = v := by
+  simp only [S48.bitValue, hs, Bool.false_and]
   split
   · rfl
   · simp only [Bool.false_eq_true, ite_false]
     exact Int.emod_eq_of_lt h0 hw
 
-theorem bitValue_signed (t : Target) (L : Layouts) (b : Basic) (w : Nat) (v : Int) (hb : b ≠ .bool) (hs : b.isSigned t = true)
-    (hw : 0 < w) (hlo : -(2 ^ (w - 1) : Int) ≤ v) (hhi : v < 2 ^ (w - 1)) : bitValue t L (.basic b) w v = v := by
+theorem S48.bitValue_signed (t : Target) (L : Layouts) (b : Basic) (w : Nat) (v : Int) (hb : b ≠ .bool) (hs : b.isSigned t = true)
+    (hw : 0 < w) (hlo : -(2 ^ (w - 1) : Int) ≤ v) (hhi : v < 2 ^ (w - 1)) : S48.bitValue t L (.basic b) w v = v := by
   have hb' : (b == .bool) = false := by
     cases b <;> first | exact absurd rfl hb | rfl
   have hw' : (w == 0) = false := by
@@ -55,7 +73,7 @@ theorem bitValue_signed (t : Target) (L : Layouts) (b : Basic) (w : Nat) (v : In
     simp [Int.pow_succ, Int.mul_comm]
   have hp : (0 : Int) < 2 ^ (w - 1) := Int.pow_pos (by decide)
   have hdiv : (2 : Int) ^ w / 2 = 2 ^ (w - 1) := by rw [hm]; omega
-  simp only [bitValue, hb', hw', Bool.false_or, Bool.false_eq_true, ite_false, hs, Bool.true_and, hdiv]
+  simp only [S48.bitValue, hb', hw', Bool.false_or, Bool.false_eq_true, ite_false, hs, Bool.true_and, hdiv]
   by_cases hv : 0 ≤ v
   · have : v.emod (2 ^ w) = v := Int.emod_eq_of_lt hv (by omega)
     rw [this]; simp; omega
@@ -68,6 +86,15 @@ theorem bitValue_signed (t : Target) (L : Layouts) (b : Basic) (w : Nat) (v : In
     rw [this]
     have : ¬ (v + 2 ^ w < 2 ^ (w - 1)) := by omega
     simp [this]
+
+theorem bitValue_unsigned (t : Target) (L : Layouts) (b : Basic) (w : Nat) (v : Int) (hs : b.isSigned t = false)
+    (hb : 0 < b.bits t) (h0 : 0 ≤ v) (hw : v < 2 ^ min w (b.bits t)) : bitValue t L (.basic b) w v = v := by
+  rw [bitValue_min t L b w v hb]; exact S48.bitValue_unsigned t L b _ v hs h0 hw
+
+theorem bitValue_signed (t : Target) (L : Layouts) (b : Basic) (w : Nat) (v : Int) (hb : b ≠ .bool) (hs : b.isSigned t = true)
+    (hb0 : 0 < b.bits t) (hw : 0 < min w (b.bits t)) (hlo : -(2 ^ (min w (b.bits t) - 1) : Int) ≤ v)
+    (hhi : v < 2 ^ (min w (b.bits t) - 1)) : bitValue t L (.basic b) w v = v := by
+  rw [bitValue_min t L b w v hb0]; exact S48.bitValue_signed t L b _ v hb hs hw hlo hhi
 
 namespace Elab
 namespace S48

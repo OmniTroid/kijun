@@ -11,7 +11,7 @@ The cheap properties:
   `alignSpecs_alignas_cons` (at `alignas`, a successful parse gives at least one specifier).
 - Without alignment-specifiers the layout is S76's (`Types.lean`'s definitions before S77 copied as `S76.*`): `fieldStep_noAlign`,
   `shiftStep_noAlign`, `nvPart_noAlign`, `classLayout_noAlign`, `unionLayout_noAlign`, for fields whose `Field.align` is 0 and no
-  `classAlign`, stated over every argument so that a later step need not restate them.
+  `classAlign`, stated over every argument (S82: and no bit-field wider than its type's size in bits, `hn`).
 - Semantic analysis: `alignOfSpecs_nil` (no specifier, no alignment), `alignVar_none` (a variable without alignment-specifiers, not a
   static data member declared with them, leaves the environment unchanged), `alignFwd_nil`.
 - The machine: `Formal/CastLife.lean`'s `storageBaseAlign_old` restated for allocations without `Alloc.declAlign`. -/
@@ -144,63 +144,69 @@ def S76.unionLayout (t : Target) (L : Layouts) (id : Lookup.ClassId) (fields : L
 /-! The layout without alignment-specifiers. -/
 
 theorem fieldStep_noAlign (t : Target) (L : Layouts) (acc : Nat × Nat × List Nat × List (Nat × Lookup.ClassId)) (f : Field)
-    (h : f.align = 0) : fieldStep t L acc f = S76.fieldStep t L acc f := by
+    (h : f.align = 0) (hn : ∀ w, f.width = some w → w ≤ 8 * (L.sizeAlign t f.ty).1) : fieldStep t L acc f = S76.fieldStep t L acc f := by
   obtain ⟨cur, al, offs, emp⟩ := acc
   obtain ⟨ty, width, named, align⟩ := f
   simp only at h
   subst h
   cases width with
   | none => simp only [fieldStep, S76.fieldStep, Nat.max_zero]
-  | some w => cases w <;> simp only [fieldStep, S76.fieldStep, Nat.max_zero]
+  | some w =>
+    have hw : ¬ (8 * (L.sizeAlign t ty).1 < w) := by have := hn w rfl; simp only at this; omega
+    cases w <;> simp only [fieldStep, S76.fieldStep, Nat.max_zero, hw, ↓reduceIte]
 
 theorem foldl_fieldStep_noAlign (t : Target) (L : Layouts) : ∀ (fs : List Field) (acc : Nat × Nat × List Nat × List (Nat × Lookup.ClassId)),
-    (∀ f ∈ fs, f.align = 0) → fs.foldl (fieldStep t L) acc = fs.foldl (S76.fieldStep t L) acc
-  | [], _, _ => rfl
-  | f :: fs, acc, h => by
+    (∀ f ∈ fs, f.align = 0) → (∀ f ∈ fs, ∀ w, f.width = some w → w ≤ 8 * (L.sizeAlign t f.ty).1) →
+      fs.foldl (fieldStep t L) acc = fs.foldl (S76.fieldStep t L) acc
+  | [], _, _, _ => rfl
+  | f :: fs, acc, h, hn => by
     simp only [List.foldl]
-    rw [fieldStep_noAlign t L acc f (h f (by simp))]
-    exact foldl_fieldStep_noAlign t L fs _ (fun g hg => h g (by simp [hg]))
+    rw [fieldStep_noAlign t L acc f (h f (by simp)) (hn f (by simp))]
+    exact foldl_fieldStep_noAlign t L fs _ (fun g hg => h g (by simp [hg])) (fun g hg => hn g (by simp [hg]))
 
 theorem shiftStep_noAlign (t : Target) (L : Layouts) (acc : (Nat × Nat × List Nat × List (Nat × Lookup.ClassId)) × List Nat)
-    (f : Field) (h : f.align = 0) : shiftStep t L acc f = S76.shiftStep t L acc f := by
+    (f : Field) (h : f.align = 0) (hn : ∀ w, f.width = some w → w ≤ 8 * (L.sizeAlign t f.ty).1) : shiftStep t L acc f = S76.shiftStep t L acc f := by
   obtain ⟨fa, sh⟩ := acc
-  have e := fieldStep_noAlign t L fa f h
+  have e := fieldStep_noAlign t L fa f h hn
   obtain ⟨ty, width, named, align⟩ := f
   simp only at h
   subst h
   cases width with
   | none => simp only [shiftStep, S76.shiftStep, e]
-  | some w => cases w <;> simp only [shiftStep, S76.shiftStep, e]
+  | some w =>
+    have hw : ¬ (8 * (L.sizeAlign t ty).1 < w) := by have := hn w rfl; simp only at this; omega
+    cases w <;> simp only [shiftStep, S76.shiftStep, e, hw, ↓reduceIte, ite_false]
 
 theorem foldl_shiftStep_noAlign (t : Target) (L : Layouts) : ∀ (fs : List Field) (acc : (Nat × Nat × List Nat × List (Nat × Lookup.ClassId)) × List Nat),
-    (∀ f ∈ fs, f.align = 0) → fs.foldl (shiftStep t L) acc = fs.foldl (S76.shiftStep t L) acc
-  | [], _, _ => rfl
-  | f :: fs, acc, h => by
+    (∀ f ∈ fs, f.align = 0) → (∀ f ∈ fs, ∀ w, f.width = some w → w ≤ 8 * (L.sizeAlign t f.ty).1) →
+      fs.foldl (shiftStep t L) acc = fs.foldl (S76.shiftStep t L) acc
+  | [], _, _, _ => rfl
+  | f :: fs, acc, h, hn => by
     simp only [List.foldl]
-    rw [shiftStep_noAlign t L acc f (h f (by simp))]
-    exact foldl_shiftStep_noAlign t L fs _ (fun g hg => h g (by simp [hg]))
+    rw [shiftStep_noAlign t L acc f (h f (by simp)) (hn f (by simp))]
+    exact foldl_shiftStep_noAlign t L fs _ (fun g hg => h g (by simp [hg])) (fun g hg => hn g (by simp [hg]))
 
 theorem nvPart_noAlign (t : Target) (L : Layouts) (fields : List Field) (bases : List Lookup.ClassId) (dynamic : Bool)
-    (virtualBases : List Nat) (h : ∀ f ∈ fields, f.align = 0) :
+    (virtualBases : List Nat) (h : ∀ f ∈ fields, f.align = 0) (hn : ∀ f ∈ fields, ∀ w, f.width = some w → w ≤ 8 * (L.sizeAlign t f.ty).1) :
     nvPart t L fields bases dynamic virtualBases = S76.nvPart t L fields bases dynamic virtualBases := by
   simp only [nvPart, S76.nvPart]
-  rw [foldl_fieldStep_noAlign t L fields _ h, foldl_shiftStep_noAlign t L fields _ h]
+  rw [foldl_fieldStep_noAlign t L fields _ h hn, foldl_shiftStep_noAlign t L fields _ h hn]
   rfl
 
 theorem classLayout_noAlign (t : Target) (L : Layouts) (id : Lookup.ClassId) (fields : List Field) (standardLayout : Bool)
-    (bases : List Lookup.ClassId) (pod dynamic : Bool) (virtualBases : List Nat) (h : ∀ f ∈ fields, f.align = 0) :
+    (bases : List Lookup.ClassId) (pod dynamic : Bool) (virtualBases : List Nat) (h : ∀ f ∈ fields, f.align = 0) (hn : ∀ f ∈ fields, ∀ w, f.width = some w → w ≤ 8 * (L.sizeAlign t f.ty).1) :
     classLayout t L id fields standardLayout bases pod dynamic virtualBases 0 =
       S76.classLayout t L id fields standardLayout bases pod dynamic virtualBases := by
   simp only [classLayout, S76.classLayout, Nat.max_zero]
-  rw [nvPart_noAlign t L fields bases dynamic virtualBases h]
+  rw [nvPart_noAlign t L fields bases dynamic virtualBases h hn]
 
 theorem unionLayout_noAlign (t : Target) (L : Layouts) (id : Lookup.ClassId) (fields : List Field) (standardLayout : Bool)
-    (h : ∀ f ∈ fields, f.align = 0) :
+    (h : ∀ f ∈ fields, f.align = 0) (hn : ∀ f ∈ fields, ∀ w, f.width = some w → w ≤ 8 * (L.sizeAlign t f.ty).1) :
     unionLayout t L id fields standardLayout 0 = S76.unionLayout t L id fields standardLayout := by
   have hs : (fields.map fun f => classLayout t L id [f] standardLayout) = fields.map fun f => S76.classLayout t L id [f] standardLayout := by
     apply List.map_congr_left
     intro f hf
-    exact classLayout_noAlign t L id [f] standardLayout [] true false [] (by simp [h f hf])
+    exact classLayout_noAlign t L id [f] standardLayout [] true false [] (by simp [h f hf]) (fun g hg => by simp only [List.mem_singleton] at hg; rw [hg]; exact hn f hf)
   have hb : ∀ (acc : List (Option (Nat × Nat))) (fs : List Field), unionLayout.bits L acc fs = S76.unionLayout.bits L acc fs := by
     intro acc fs
     induction fs generalizing acc with

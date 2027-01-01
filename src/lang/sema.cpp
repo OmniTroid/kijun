@@ -346,10 +346,37 @@ u64 Layouts::bitValue(const Target& t, const Types& types, TypeId ty, u32 w, u64
   else if (types[ty].kind == TyKind::Enum)
     for (u32 i = 0; i < enums.n; i++)
       if (enums[i].id == types[ty].enm) b = enums[i].underlying;
-  if (b == Basic::Bool || w >= 64) return v;
+  if (b == Basic::Bool) return v;
+  // S82: a bit-field wider than its type holds its type's values, reduced at the width of its type (Layouts.valueWidth)
+  if (w > bitsOf(t, b)) w = bitsOf(t, b);
+  if (w >= 64 || w == 0) return v;
   u64 m = (1ull << w) - 1, x = v & m;
   if (isSignedBasic(t, b) && (x >> (w - 1)) & 1) x |= ~m;
   return x;
+}
+// S82: the width of the type of a bit-field of type `ty` (Layouts.fieldTypeBits in Types.lean: an enumeration's underlying type's,
+// bool's its underlying type's), 0 for a type that is neither.
+u32 Layouts::fieldTypeBits(const Target& t, const Types& types, TypeId ty) const {
+  if (types[ty].kind == TyKind::Basic) return bitsOf(t, types[ty].basic);
+  if (types[ty].kind == TyKind::Enum) {
+    for (u32 i = 0; i < enums.n; i++)
+      if (enums[i].id == types[ty].enm) return bitsOf(t, enums[i].underlying);
+    return bitsOf(t, Basic::Int);
+  }
+  return 0;
+}
+// S82: the bits of a bit-field of type `ty` and width `w` that hold its value (Layouts.valueWidth in Types.lean; [class.bit]/1).
+u32 Layouts::valueWidth(const Target& t, const Types& types, TypeId ty, u32 w) const {
+  u32 b = fieldTypeBits(t, types, ty);
+  return b == 0 || w < b ? w : b;
+}
+// S82: the alignment of the ABI's T' for a bit-field of width `w` wider than its type's size (wideAlign in Types.lean): the
+// largest of long long, long, int, short and signed char whose size in bits is at most w.
+u64 wideAlign(const Target& t, u64 w) {
+  const Basic cands[] = {Basic::LLong, Basic::Long, Basic::Int, Basic::Short, Basic::SChar};
+  for (Basic b : cands)
+    if (bitsOf(t, b) <= w) return bitsOf(t, b) / 8;
+  return 1;
 }
 // The bit-field at `path` ([class.bit]/1; Layouts.bitFieldAt in Types.lean).
 u32 Layouts::bitFieldAt(const Types& types, TypeId ty, const u32* path, u32 n, TypeId& bt) const {
@@ -2729,6 +2756,8 @@ struct Sema {
     Basic b = basicOf(r.ty);
     bool sg = isSignedBasic(t, b);
     u32 w = r.bit, ib = bitsOf(t, Basic::Int);
+    // S82: the values of a bit-field wider than its type are its type's (bitPromote in Elab.lean)
+    if (w > bitsOf(t, b)) w = bitsOf(t, b);
     if (b == Basic::Bool || (sg && w <= ib) || (!sg && w < ib)) return R{toInt(Basic::Int, b, r.e), types.basic(Basic::Int), false, false, false};
     if (!sg && w <= bitsOf(t, Basic::UInt)) return R{toInt(Basic::UInt, b, r.e), types.basic(Basic::UInt), false, false, false};
     r.bit = NONE;
@@ -7605,10 +7634,8 @@ struct Sema {
         }
         // [class.bit]/1: of integral or enumeration type, its width an integral constant
         // expression, evaluated in the class scope as declared so far
-        Basic ub;
-        if (types[m.ty].kind == TyKind::Basic && isInteger(basicOf(m.ty))) ub = basicOf(m.ty);
-        else if (const EnumInfo* ei = enumOf(m.ty)) ub = ei->underlying;
-        else { good = err("a bit-field has a type that is not integral or an enumeration"); break; }
+        bool integral = types[m.ty].kind == TyKind::Basic && isInteger(basicOf(m.ty));
+        if (!integral && !enumOf(m.ty)) { good = err("a bit-field has a type that is not integral or an enumeration"); break; }
         R r;
         if (!expr(m.width, r)) { good = false; break; }
         r = rvalue(r);
@@ -7624,7 +7651,8 @@ struct Sema {
         // /2: only an unnamed bit-field may have width zero, and it is not cv-qualified
         if (v == 0 && !unnamed) { good = err("a named bit-field has width zero"); break; }
         if (unnamed && m.c) { good = err("an unnamed bit-field with a const-qualified type"); break; }
-        if (v > bitsOf(t, ub)) { good = err("a bit-field wider than its type is not in the reference yet"); break; }
+        // S82: a bit-field wider than its type is well-formed ([class.bit]/1); from 128 bits on a policy limit (wideLimit in Elab.lean)
+        if (v >= 128) { good = err("a bit-field of width 128 or more, whose layout the implementations give differently (a 128-bit integer type as the ABI's T'), is not in the reference yet"); break; }
         if (!unnamed) {
           bind(m.id, dataEntity(d.id, m, k, static_cast<u32>(v)));
           past(m.id);
@@ -8877,8 +8905,11 @@ struct Sema {
         L.sizeAlign(t, types, f.ty, fs, fa);
         if (f.align > fa) fa = f.align;   // S77: its alignment-specifiers (Field.align)
         if (f.width != NONE) {
+          // S82: one wider than its type's size aligned for the ABI's T' (wideAlign), named or not
+          bool wide = 8 * fs < f.width;
           fs = (f.width + 7) / 8;
-          if (!f.named) fa = 1;
+          if (wide) fa = wideAlign(t, f.width);
+          else if (!f.named) fa = 1;
         }
         if (fs > sz) sz = fs;
         if (fa > cl.align) cl.align = fa;
@@ -8940,6 +8971,13 @@ struct Sema {
       } else {
         u64 w = f.width, u = 8 * al;
         u64 start = cur / u == (cur + w - 1) / u ? cur : alignUp(cur, u);
+        // S82: the ABI's case sizeof(T)*8 < n (fieldStep in Types.lean): at the next boundary of T''s alignment, which the
+        // class gets, named or not
+        if (8 * sz < w) {
+          al = wideAlign(t, w);
+          start = alignUp(cur, 8 * al);
+          if (al > cl.align) cl.align = al;
+        }
         cur = start + w;
         if (!f.named) {
           if (!inRun) rep = NONE;

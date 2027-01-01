@@ -592,11 +592,36 @@ def bitValue (t : Target) (L : Layouts) (ty : Ty) (w : Nat) (v : Int) : Int :=
     | _ => .int
   if b == .bool || w == 0 then v
   else
+    -- S82: a bit-field wider than its type holds its type's values, the extra bits padding bits ([class.bit]/1); its value is
+    -- reduced at the width of its type (`Layouts.valueWidth`, MODEL.md 14's [I] extended)
+    let w := min w (b.bits t)
     let m : Int := 2 ^ w
     let r := v.emod m
     if b.isSigned t && r ≥ m / 2 then r - m else r
 
 def alignUp (x a : Nat) : Nat := if a == 0 then x else (x + a - 1) / a * a
+
+/-- S82: the width of the type of a bit-field of type `ty` ([basic.fundamental]/1, /2; of an enumeration its underlying type's,
+[class.bit]/1; `bool`'s that of its underlying type, MODEL.md 14's S82 [I], docs/UNCLEAR.md), 0 for a type that is neither. -/
+def Layouts.fieldTypeBits (t : Target) (L : Layouts) : Ty → Nat
+  | .basic b => b.bits t
+  | .enumT id => ((L.enums.lookup id).getD .int).bits t
+  | _ => 0
+
+/-- S82: the number of bits of a bit-field of type `ty` and width `w` that hold its value ([class.bit]/1: "If the width of a
+bit-field is larger than the width of the bit-field's type ..., the extra bits are padding bits"): the smaller of `w` and the width
+of its type (`fieldTypeBits`; `w` for a type without one). -/
+def Layouts.valueWidth (t : Target) (L : Layouts) (ty : Ty) (w : Nat) : Nat :=
+  let b := L.fieldTypeBits t ty
+  if b == 0 then w else min w b
+
+/-- S82: the alignment of the type T' of the Itanium C++ ABI 2.4 II for a bit-field of width `w` wider than the size of its type in
+bits: the largest integral type with `sizeof(T')*8 ≤ w`, of the subset's (`long long`, `long`, `int`, `short`, `signed char`; a
+128-bit integer type, which the implementations choose differently, never: `Elab.wideLimit` stops before, DESIGN.md component 1). -/
+def wideAlign (t : Target) (L : Layouts) (w : Nat) : Nat :=
+  match ([Basic.llong, .long, .int, .short, .schar].find? fun b => 8 * (L.sizeAlign t (.basic b)).1 ≤ w) with
+  | some b => (L.sizeAlign t (.basic b)).2
+  | none => 1
 
 /-- S77: the strictest alignment the implementation supports, in every context (DESIGN.md component 1): the alignment values
 ([basic.align]/4) are the powers of two up to it, extended ones ([basic.align]/3) included, for variables with static, thread,
@@ -641,7 +666,10 @@ where none of its empty class subobjects would be at the address of another of t
 a bit-field of width `w` and type `T` starts at the next bit, or at the next boundary of the
 alignment of `T` if it would otherwise cross one, and a named one gives the class at least the
 alignment of `T`; an unnamed bit-field of width zero moves the next field to the next such
-boundary. A bit-field's offset is that of the byte its first bit is in. -/
+boundary. A bit-field's offset is that of the byte its first bit is in. S82 (the ABI's case `sizeof(T)*8 < n`, MODEL.md 10's S82
+[D]): a bit-field of width `w` wider than its type's size in bits, named or unnamed, starts at the next boundary of the alignment of
+T' (`wideAlign`) and gives the class at least that alignment, as Clang and GCC lay it out on x86-64 Linux and arm64 Darwin (probed
+by S82). -/
 def fieldStep (t : Target) (L : Layouts) (acc : Nat × Nat × List Nat × List (Nat × Lookup.ClassId)) (f : Field) :
     Nat × Nat × List Nat × List (Nat × Lookup.ClassId) :=
   let (cur, al, offs, emp) := acc
@@ -655,6 +683,11 @@ def fieldStep (t : Target) (L : Layouts) (acc : Nat × Nat × List Nat × List (
     ((o + s) * 8, max al a, offs ++ [o], emp ++ mine.map fun (m, c) => (o + m, c))
   | some 0 => (alignUp cur (8 * a), al, offs, emp)
   | some w =>
+    if 8 * s < w then
+      let a' := wideAlign t L w
+      let start := alignUp cur (8 * a')
+      (start + w, max al a', if f.named then offs ++ [start / 8] else offs, emp)
+    else
     let start := if cur / (8 * a) == (cur + w - 1) / (8 * a) then cur else alignUp cur (8 * a)
     (start + w, if f.named then max al a else al, if f.named then offs ++ [start / 8] else offs, emp)
 
@@ -671,6 +704,8 @@ def shiftStep (t : Target) (L : Layouts)
     | some 0 => sh
     | some w =>
       if !f.named then sh
+      -- S82: a bit-field wider than its type's size starts at a boundary of T''s alignment, a byte
+      else if 8 * (L.sizeAlign t f.ty).1 < w then sh ++ [0]
       else sh ++ [(if cur / u == (cur + w - 1) / u then cur else alignUp cur u) % 8]
   (fieldStep t L fa f, sh)
 

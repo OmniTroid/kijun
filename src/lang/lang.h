@@ -1253,6 +1253,9 @@ struct Layouts {
   // zero-extended. The machine's stores and constant evaluation's writes (S49) both apply it
   // (bitValue in Types.lean).
   u64 bitValue(const Target& t, const Types& types, TypeId ty, u32 w, u64 v) const;
+  // S82: the width of a bit-field's type, and the bits of one of width w that hold its value (Layouts.fieldTypeBits, valueWidth).
+  u32 fieldTypeBits(const Target& t, const Types& types, TypeId ty) const;
+  u32 valueWidth(const Target& t, const Types& types, TypeId ty, u32 w) const;
   // The width (nonzero) and type of the bit-field at `path` in an object of type `ty`, if the path's
   // last step is a bit-field member; 0 otherwise (Layouts.bitFieldAt).
   u32 bitFieldAt(const Types& types, TypeId ty, const u32* path, u32 n, TypeId& bt) const;

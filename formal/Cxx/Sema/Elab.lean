@@ -3323,6 +3323,11 @@ def promoteEnum (env : Env) (r : R) : R :=
     | none => r
   | _ => r
 
+/-- S82: the policy limit on the width of a bit-field (DESIGN.md component 1): from 128 bits on, the Itanium C++ ABI's T' would be
+a 128-bit integer type, which Clang on x86-64 Linux does not take (alignment 8) and GCC and Clang on arm64 Darwin do (alignment
+16); narrower bit-fields are laid out alike by both on both targets (probed by S82). -/
+def wideLimit : Nat := 128
+
 /-- [conv.prom]/5: a converted bit-field of integral type promotes to `int` if `int` can
 represent all its values, else to `unsigned int` if that can; otherwise, and for one of
 enumeration type (/4, note), it promotes as any value of its type. -/
@@ -3331,6 +3336,9 @@ def bitPromote (env : Env) (r : R) : R :=
   | some w, .basic b =>
     if r.cat != .prvalue || !b.isInteger then r else
     let t := env.target
+    -- S82: the values of a bit-field wider than its type are its type's ([class.bit]/1: the extra bits are padding bits), so
+    -- they are counted by the width of its type (MODEL.md 14's S82 [I], docs/UNCLEAR.md)
+    let w := min w (b.bits t)
     let signed := b.isSigned t
     let to : Option Basic :=
       if b == .bool || (signed && w ≤ Basic.int.bits t) || (!signed && w < Basic.int.bits t) then some .int
@@ -11016,8 +11024,11 @@ def elabItems (fuel : Nat) (env : Env) (d : ClassDef)
         -- /2: only an unnamed bit-field may have width zero, and it is not cv-qualified
         if w == 0 && m.name != "" then return ← err env s!"the bit-field '{m.name}' has width zero"
         if m.name == "" && m.const then return ← err env "an unnamed bit-field with a const-qualified type"
-        if w.toNat > ub.bits env.target then
-          return ← err env "a bit-field wider than its type is not in the reference yet"
+        -- S82: a bit-field wider than its type is well-formed, its extra bits padding bits ([class.bit]/1); the layout of one whose
+        -- T' (Itanium C++ ABI 2.4 II) would be a 128-bit integer type differs between the implementations (Clang on x86-64 Linux
+        -- `long`, Clang on arm64 Darwin and GCC `__int128`), a policy limit (`wideLimit`, DESIGN.md component 1)
+        if w.toNat ≥ wideLimit then
+          return ← err env s!"a bit-field of width {wideLimit} or more, whose layout the implementations give differently (a 128-bit integer type as the ABI's T'), is not in the reference yet"
         elabItems fuel (declared env (some w.toNat)) d pend fns place others acc ({ ty := m.ty, width := some w.toNat, named := m.name != "" } :: fields) rest
     else do
       -- /3: a declaration that is not inline is not a definition and may have an incomplete type;

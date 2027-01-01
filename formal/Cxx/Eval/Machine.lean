@@ -1785,7 +1785,10 @@ where
     let (_, ty, off, fld) := x
     match fld with
     | none => Repr.decode t L ty (Repr.regionBytesP t L leaves pad (base + off) (base + off + Repr.size t L ty))
-    | some (sh, w) => Repr.decodeField t L ty w (Repr.regionBits t L leaves pad (8 * (base + off) + sh) w)
+    -- S82: of a bit-field wider than its type its value bits (`Layouts.valueWidth`), the extra bits padding bits
+    | some (sh, w) =>
+      let vw := L.valueWidth t ty w
+      Repr.decodeField t L ty vw (Repr.regionBits t L leaves pad (8 * (base + off) + sh) vw)
 
 /-- S80: allocation `al` with its cells from `base` on given by `cs` (`createdCells`), their marks of indeterminate and not known
 values replaced. -/
@@ -2835,7 +2838,12 @@ def byteAt (al : Alloc) (path : List Nat) : M (Repr.Byte × Option Nat × String
       | _ =>
         let ci := L.cellIndex al.ty o.path
         let why := (cellScalar al ci).2
-        return (b, some ci, if why == "" then "padding, or a byte no scalar object within its lifetime occupies" else why)
+        -- S82: a byte holding extra bits of a bit-field wider than its type
+        let wide : Bool := match bitFieldOf L al.ty o.path with
+          | some (_, w) => decide (L.valueWidth t o.ty w < w)
+          | none => false
+        return (b, some ci, if wide then "the padding bits of a bit-field wider than its type, not known after a store to it, to which the draft gives no value (Clang writes zero bits, GCC keeps them), or where the machine does not know the padding"
+          else if why == "" then "padding, or a byte no scalar object within its lifetime occupies" else why)
 
 /-- S80: the lvalue-to-rvalue conversion of a glvalue of type `char` or `unsigned char` designating the object at `l` of another
 type than a narrow character type ([expr.static.cast]/12: the pointer value is unchanged; [basic.lval]/11: type-accessible). By
@@ -3001,6 +3009,12 @@ def storeValRaw (l : Loc) (v : Val) : M Unit := do
   modify fun s => { s with allocs := s.allocs.set! l.alloc { a with cells := place a.cells i v, indet := indet, repr := repr },
                            writes := (List.range n).map (fun k => (l.alloc, location L a.ty (i + k))) ++ s.writes }
 
+/-- S82: whether an object of type `ty` has a bit-field wider than its type among its subobjects (`Layouts.cellBits`, by cell). -/
+def hasWideField (t : Target) (L : Layouts) (ty : Ty) : Bool :=
+  ((L.cellBits ty).zip (L.cellTypes ty)).any fun (b, ct) => match b with
+    | some (w, _) => decide (L.valueWidth t ct w < w)
+    | none => false
+
 /-- Store a value in the object at `l`, which an initialization or assignment designates. S81: a class value with a union
 (`Layouts.cellVariant`) is a copy or a class prvalue's result, and the copy of a union copies its object representation
 ([class.copy.ctor]/15, [class.copy.assign]/13), the padding of the source's bytes beyond its active member included, which the
@@ -3008,15 +3022,26 @@ cells do not carry: the padding state of the object stored is not known (MODEL.m
 is memberwise ([class.copy.ctor]/14), its padding the destination's own. -/
 def storeVal (l : Loc) (v : Val) : M Unit := do
   storeValRaw l v
+  let a ← getAlloc l.alloc
+  let t := (← get).target
+  let L := (← get).layouts
   match v with
   | .obj _ =>
-    let a ← getAlloc l.alloc
-    let L := (← get).layouts
     let ty := L.typeAt a.ty l.path
-    if (L.cellVariant 1000 ty).any id then
-      let (lo, hi) := subRange (← get).target L a.ty l.path
+    -- S82: and a copy of a class with a bit-field wider than its type, whose extra bits a store may or may not write
+    if (L.cellVariant 1000 ty).any id || hasWideField t L ty then
+      let (lo, hi) := subRange t L a.ty l.path
       setPads l.alloc lo hi .opaque
-  | _ => pure ()
+  | _ =>
+    -- S82: the extra bits of a bit-field wider than its type, padding bits ([class.bit]/1), after a store to it: not known
+    -- (MODEL.md 9.1's S82 [I]: the draft gives them no value, and Clang writes zero bits where GCC keeps them)
+    match bitFieldOf L a.ty l.path with
+    | some (sh, w) =>
+      let vw := L.valueWidth t (L.typeAt a.ty l.path) w
+      if vw < w then
+        let st := 8 * L.offsetOf t a.ty l.path + sh
+        setPads l.alloc ((st + vw) / 8) ((st + w + 7) / 8) .opaque
+    | none => pure ()
 
 /-- Assignment to the object at `l` through a glvalue of type `ty`. -/
 def writeAt (l : Loc) (ty : Ty) (v : Val) : M Unit := do

@@ -11,7 +11,7 @@ import Formal.ObjRepr
 - `ofBits_err`: one with an erroneous bit and no indeterminate or unknown bit is erroneous.
 - `pad_zero_bit`: the padding state of static storage and of zero-initialization gives zero bits.
 - `regionBytesP_old`: without bit-fields and with every padding state unknown, the bytes are S80's (`regionBytes`).
-- `leafBit_field_iff`: a bit-field leaf holds exactly its `w` bits from bit `sh` of its first byte.
+- `leafBit_field_iff`: a bit-field leaf holds exactly its `w` bits from bit `sh` of its first byte (S82: its value bits).
 
 And of the machine's use (`Machine.lean`, S81 steps 3 to 5):
 
@@ -204,9 +204,10 @@ end Cxx.Repr
 namespace Cxx.Repr
 
 /-- A bit-field leaf holds exactly the `w` bits from bit `sh` of the byte at its offset (the bits `bitValue`'s store writes,
-counted by `Layouts.fieldStep` from the least significant bit). -/
+counted by `Layouts.fieldStep` from the least significant bit); S82: its value bits, `Layouts.valueWidth`'s `w` of them, the extra
+bits of one wider than its type padding bits. -/
 theorem leafBit_field_iff (t : Target) (L : Layouts) (lf : Leaf) (sh w i : Nat) (hf : lf.field = some (sh, w)) :
-    (leafBit t L lf i).isSome = (8 * lf.off + sh ≤ i && i < 8 * lf.off + sh + w) := by
+    (leafBit t L lf i).isSome = (8 * lf.off + sh ≤ i && i < 8 * lf.off + sh + L.valueWidth t lf.ty w) := by
   simp only [leafBit, hf]
   split <;> simp_all
 

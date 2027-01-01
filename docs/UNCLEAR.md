@@ -781,7 +781,7 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
   121c (dated 2026-12-10), no new issue (CWG3064, open, "Mishandling of placement-new in lifetime rules", is about pointers used
   before an object's lifetime starts, not partial reuse). Related: CWG1530 (drafting, "Member access in out-of-lifetime objects": what "access a non-static data member"
   means in /7, /8, on which reading (b)'s argument for `p.a` rests), CWG2721 (CD7, "When exactly is storage reused?": when, in a
-  new-expression, not how much), CWG2960 (open, "Introduce discontiguous object lifetime"). Probes:
+  new-expression, not how much), CWG2960 (open, "Introduce discontiguous object lifetime"). Rechecked in S82 (2027-01-01): still revision 121c (issues up to CWG3270), no new issue on partial reuse (CWG1530 drafting, CWG2960 and CWG3064 open); compilers unchanged (21.1.8, 16.2.0), probes not rerun; kijun keeps its reading. Probes:
   `tests/unclear/basic-life-2-partly-reused.{1,...,8}.cpp`; `tests/run/later-storage-reuse-subobject-not-reused.cpp`,
   `later-storage-reuse-element-not-reused.cpp`, `later-implicit-object-placement-class-element-not-reused.cpp`.
 - **S73**: the same question for the array S71 makes the object of class type placed first at the start of an allocation function
@@ -950,7 +950,7 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
   sequence can be indexed, as `memcpy` needs) is the open question. kijun keeps the stop (since S80 also
   `tests/run/later-repr-arithmetic-into-int.cpp`); reads of byte 0 now run (the entry on char access above). Rechecked in S81
   (2026-12-31): still no P1839 wording, the CWG list unchanged (revision 121c, issues up to CWG3270, CWG1701 open); kijun keeps the
-  stop; compilers unchanged, probes not rerun. Probes: `tests/unclear/expr-add-6-char-arithmetic.{1,2}.cpp`.
+  stop; compilers unchanged, probes not rerun. Rechecked in S82 (2027-01-01): still revision 121c (issues up to CWG3270), CWG1701 still open, no P1839 wording in the tracked draft; compilers unchanged (21.1.8, 16.2.0), probes not rerun; kijun keeps its reading. Probes: `tests/unclear/expr-add-6-char-arithmetic.{1,2}.cpp`.
 
 ### [intro.object]/14, [new.delete.placement]/2: what is "the returned region of storage" of the non-allocating form, and what does it return when it creates no object?
 
@@ -1358,7 +1358,7 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
   probes not rerun; kijun keeps its stop. Rechecked in S80 (2026-12-31): still revision 121c (issues up to
   CWG3270), CWG3024 still open; compilers unchanged (21.1.8, 16.2.0), probes not rerun; kijun keeps its stop. Rechecked in S81
   (2026-12-31): still revision 121c (issues up to CWG3270), CWG3024 still open, compilers unchanged, probes not rerun; kijun keeps
-  its stop. Probes: `tests/unclear/dcl-align-1-reference.{1,2}.cpp`.
+  its stop. Rechecked in S82 (2027-01-01): still revision 121c (issues up to CWG3270), CWG3024 still open; compilers unchanged (21.1.8, 16.2.0), probes not rerun; kijun keeps its reading. Probes: `tests/unclear/dcl-align-1-reference.{1,2}.cpp`.
 
 ### [dcl.align]/4, /6: does a declaration whose only alignment-specifier is `alignas(0)` "have an alignment-specifier" for /6?
 
@@ -1508,7 +1508,7 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
   wording, CWG list unchanged.
 - **Status**: candidate Core issue (the congruence bullets of CWG2901, CD7, applied to char access; P1839 not adopted). CWG list read
   2026-12-31 (revision 121c, dated 2026-12-10, issues up to CWG3270): no issue on it; related CWG350 (open, signed char and object
-  representations), CWG1701 (open, "Array vs sequence in object representation"). Probes: `tests/unclear/conv-lval-3-char-access.{1,2,3}.cpp`.
+  representations), CWG1701 (open, "Array vs sequence in object representation"). Rechecked in S82 (2027-01-01): still revision 121c (issues up to CWG3270), no issue on char access, no P1839 wording for [expr.assign]/2 (CWG350, CWG1701 open); compilers unchanged (21.1.8, 16.2.0), probes not rerun; kijun keeps its reading. Probes: `tests/unclear/conv-lval-3-char-access.{1,2,3}.cpp`.
 
 ### [basic.life]/2, [intro.object]/3, /4: do the elements of an array of unsigned char providing storage for an object end their lifetimes, and may they be read then?
 
@@ -1552,7 +1552,7 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
   still revision 121c (dated 2026-12-10), issues up to CWG3270, no issue on it (CWG2821, review, "Lifetime, zero-initialization, and
   dynamic initialization", is about when a statically zero-initialized variable's lifetime begins); kijun keeps the stop.
 - **Status**: candidate Core issue. CWG list read 2026-12-31 (revision 121c): no issue; related CWG3219 (open, acquiring value representations
-  and indeterminate values), CWG2960 (open, discontiguous object lifetime). Probes: `tests/unclear/basic-life-2-ended-storage-bytes.{1,2}.cpp`.
+  and indeterminate values), CWG2960 (open, discontiguous object lifetime). Rechecked in S82 (2027-01-01): still revision 121c (issues up to CWG3270), no issue on the bytes of ended storage or padding in reused storage (CWG3219, CWG2960 open); not decided; compilers unchanged (21.1.8, 16.2.0), probes not rerun; kijun keeps its reading. Probes: `tests/unclear/basic-life-2-ended-storage-bytes.{1,2}.cpp`.
 
 ### [basic.start.static]/2, [basic.indet]/1: what are the padding bits of a constant-initialized object with static storage duration?
 
@@ -1671,3 +1671,73 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
 - **Status**: candidate Core issue. CWG list read 2026-12-31 (revision 121c): no issue on padding; related CWG2264 (drafting, "Memberwise
   copying with indeterminate value"). Probe: `tests/unclear/class-copy-assign-12-padding.1.cpp`.
 
+### [class.bit]/1, [basic.fundamental]/10: what is the width of `bool`, so whether `bool b : 9` (or `bool b : 4`) has padding bits?
+
+- **Wording**: [class.bit]/1: "If the width of a bit-field is larger than the width of the bit-field's type (or, in case of an
+  enumeration type, of its underlying type), the extra bits are padding bits"; width is defined for the signed and unsigned integer
+  types ([basic.fundamental]/1, /2) and, through their underlying types, for the character types (/7's note: "A bit-field of narrow
+  character type whose width is larger than the width of that type has padding bits"); [basic.fundamental]/10 gives `bool` "the same
+  object representation, value representation, and alignment requirements as an implementation-defined unsigned integer type" but no
+  width, and its values are only `true` and `false`. Readings: (a) `bool`'s width is that of the unsigned integer type whose value
+  representation it has (8 on the targets), so `bool b : 9` has one padding bit and `bool b : 4` none; (b) its width is 1 (the bits
+  its two values need), so `bool b : 4` has three padding bits; (c) `bool` has no width, and /1 does not apply to it.
+- **kijun**: (a) (MODEL.md 14's S82 [I]; `Basic.bits`, `Layouts.fieldTypeBits` in `formal/Cxx/Sema/Types.lean`, comment naming
+  [class.bit]/1): `bool b : 9` has 8 value bits (`tests/run/bit-field-wide-layout.cpp`, `bit-field-wide-values.cpp`).
+- **Clang** (21.1.8, `-std=c++2c -pedantic-errors`): probe 1 accepted with no diagnostic for either; sizeof 2 and 3, alignment 1; after
+  `x.b = true` for `bool b : 9` the bytes are 1 and 0; exit 0 at -O0 and -O2.
+- **GCC** (16.2.0, same flags): probe 1 accepted, "warning: width of 'B::b' exceeds its type" for `bool b : 9` only (none for `bool b :
+  4`, so GCC counts 8 bits, reading (a)); the same sizes and bytes.
+- Clang and GCC agree with each other and lay both out as reading (a) does (the Itanium ABI's case split is by `sizeof(bool)*8`);
+  no binary tells (a) from (b) for `bool b : 4`, whose three upper bits both compilers write as zero.
+- **Status**: candidate Core issue. CWG list read 2027-01-01 (revision 121c, issues up to CWG3270): no issue on `bool`'s width;
+  related CWG1861 (CD4, oversized bit-fields of narrow character types: the note of /7), CWG1943 (CD5, the meaning of "bit", resolved
+  by P1236R1), CWG2519 (CD7, the object representation of a bit-field). Probe: `tests/unclear/class-bit-1-bool-width.1.cpp`.
+
+### [class.bit]/1, [basic.types.general]/2: what values do the extra bits of a bit-field wider than its type have after a store to it?
+
+- **Wording**: [class.bit]/1: "the extra bits are padding bits"; [basic.types.general]/2: "The object representation of a bit-field
+  object is the sequence of N bits taken up by the object, where N is the width", the padding bits those that are not part of the value
+  representation; [basic.fundamental]/4 (for integer types): "Each set of values for any padding bits ... are alternative
+  representations of the value". Nothing says what a store to the bit-field ([expr.assign]/2, an initialization) does to them. Readings:
+  (a) a store replaces the value, whose representation is the value bits, so the padding bits keep what they held (the storage's initial
+  state, zero after a zero-initialization); (b) a store gives the object a value, which any set of padding bits represents, so after it
+  the padding bits are unspecified.
+- **kijun**: (b) where it matters, as a stop: before any store the extra bits have the padding state of the storage (zero for static
+  storage duration and after a zero-initialization, erroneous for automatic, indeterminate for dynamic storage duration; MODEL.md 9.1's
+  S81 [D]); after a store, or a copy of a class with such a bit-field, the machine does not know them and a read of a byte holding them
+  stops (MODEL.md 9.1's S82 [I]; `storeVal` and `byteAt` in `formal/Cxx/Eval/Machine.lean`, comment naming [class.bit]/1):
+  `tests/run/bit-field-wide-repr-extra-bits.cpp` (zero, no store), `eb-bit-field-wide-repr-extra-bits-automatic.cpp`,
+  `ub-bit-field-wide-repr-extra-bits-new.cpp`, `later-bit-field-wide-repr-extra-bits-after-store.cpp`.
+- **Clang** (21.1.8, `-std=c++2c -pedantic-errors`, warnings only: "width of bit-field 'x' (40 bits) exceeds the width of its type; value
+  will be truncated to 32 bits"): probe 1 (the object filled with 0xff by `memset`, then a store) exit 0 at -O0 and -O2, printing `0 240 0`:
+  `s.x = 5` for `int x : 40` writes zero into the extra byte, `c.c = 5` for `unsigned char c : 12` zeroes the four extra bits (240: the
+  byte's upper four bits, not the bit-field's, kept), a copy assignment from a `S t{3, ...}` writes zero.
+- **GCC** (16.2.0, same flags; "warning: width of 'S::x' exceeds its type"): probe 1 prints `255 255 0` at -O0 and `255 255 85` at -O2:
+  the stores leave the extra bits as they were; the copy copies the source's (zero at -O0, at -O2 stack bits, 85, where `t`'s extra
+  byte was never written).
+- Clang writes zero bits (reading (b)'s freedom used), GCC follows (a); they differ, so kijun takes neither value and stops. Both write
+  zero at the initialization of an automatic `S s{-1}` on a dirtied stack (probed with `bytes.cpp` of this session, not kept).
+- **Status**: candidate Core issue. CWG list read 2027-01-01 (revision 121c, issues up to CWG3270): no issue on it; related CWG2519 (CD7,
+  the object representation of a bit-field, which made the extra bits part of it), CWG1943 (CD5), CWG3219 (open). Probe:
+  `tests/unclear/class-bit-1-extra-bits-after-store.1.cpp`.
+
+### [conv.prom]/5: are "the values of the bit-field" of a bit-field wider than its type those of its type?
+
+- **Wording**: [conv.prom]/5: "A converted bit-field of integral type can be converted to a prvalue of type int if int can represent
+  all the values of the bit-field; otherwise, it can be converted to unsigned int if unsigned int can represent all the values of the
+  bit-field"; [class.bit]/4 speaks of "a hypothetical signed or unsigned integer type with width N" for the values a bit-field of width
+  N preserves. Readings: (a) the values of a bit-field wider than its type are its type's (its extra bits are padding bits, /1), so
+  `unsigned short us : 20` promotes to `int` and `unsigned u : 40` to `unsigned int`; (b) its values are those of the hypothetical type
+  of width N, so `unsigned short us : 20` (values up to 2^20 - 1) still promotes to `int`, but `unsigned u : 40` would promote to neither
+  and stay `unsigned int` by /2 (the same result on the targets) while `int x : 40`'s values would exceed `int`'s.
+- **kijun**: (a) (MODEL.md 14's S82 [I]; `bitPromote` in `formal/Cxx/Sema/Elab.lean`, counting the smaller of the width and the type's;
+  on the targets (b) gives the same promoted types for every bit-field of the subset, see below): `tests/run/bit-field-wide-values.cpp`.
+- **Clang** (21.1.8, `-std=c++2c -pedantic-errors`): probe 1 (overload resolution on `f(int)`, `f(unsigned)`, `f(long)` of `+s.x`,
+  `+s.u`, `+s.us`, `+s.uc`, `+s.l`, in a static_assert and at run time) accepted, exit 0 at -O0 and -O2: `int`, `unsigned`, `int`,
+  `int`, `long`.
+- **GCC** (16.2.0, same flags): the same, exit 0 at -O0 and -O2.
+- Clang and GCC agree with each other and with (a); (b) would give the same types here except that it leaves `int x : 40` without a
+  promotion (its type `int` is kept by /2 anyway), so no probe tells them apart on these targets.
+- **Status**: candidate Core issue (small). CWG list read 2027-01-01 (revision 121c): no issue; related CWG2485 (CD7, "Bit-fields in
+  integral promotions"), CWG2950 (open, value preservation in enumeration vs. integer bit-fields). Probe:
+  `tests/unclear/conv-prom-5-wide-bit-field.1.cpp`.

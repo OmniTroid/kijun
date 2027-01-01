@@ -221,8 +221,10 @@ inline Decoded decodeField(const Target& t, const Types& types, const Layouts& L
 inline bool leafBit(const Target& t, const Types& types, const Layouts& L, const Leaf& lf, u64 i, BitK& out) {
   if (lf.field) {
     u64 st = 8 * lf.off + lf.sh;
-    if (st <= i && i < st + lf.w) {
-      out = fieldBit(lf.w, lf.val, static_cast<u32>(i - st));
+    // S82: only its value bits; the extra bits of one wider than its type are padding bits (Layouts.valueWidth)
+    u32 vw = L.valueWidth(t, types, lf.ty, lf.w);
+    if (st <= i && i < st + vw) {
+      out = fieldBit(vw, lf.val, static_cast<u32>(i - st));
       return true;
     }
     return false;

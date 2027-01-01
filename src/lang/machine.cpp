@@ -2432,7 +2432,11 @@ struct Machine {
     else {
       ci = cellIndex(a.ty, o->path, o->pathN);
       cellScalar(cells[a.cellFrom + ci], why);
-      if (!*why) why = "padding, or a byte no scalar object within its lifetime occupies";
+      // S82: a byte holding extra bits of a bit-field wider than its type
+      repr::Leaf lf = leafOf(a, *o);
+      if (lf.field && L.valueWidth(t, types, lf.ty, lf.w) < lf.w)
+        why = "the padding bits of a bit-field wider than its type, not known after a store to it, to which the draft gives no value (Clang writes zero bits, GCC keeps them), or where the machine does not know the padding";
+      else if (!*why) why = "padding, or a byte no scalar object within its lifetime occupies";
     }
     free(os.p);
     return b;
@@ -3274,7 +3278,8 @@ struct Machine {
       for (u32 i = 0; i < kids.n; i++) {
         path[pn] = kids[i].k;
         if (kids[i].part.k == PartK::Bits) {
-          u32 w = kids[i].part.w;
+          // S82: of a bit-field wider than its type its value bits (Layouts.valueWidth)
+          u32 w = L.valueWidth(t, types, kids[i].ty, kids[i].part.w);
           repr::BitK bits[64];
           repr::Decoded d;
           if (w <= 64) {
@@ -4124,14 +4129,50 @@ struct Machine {
   // class value with a union is a copy or a class prvalue's result, and the copy of a union copies its object representation
   // ([class.copy.ctor]/15, [class.copy.assign]/13), which the cells do not carry: the padding state of the object stored is not
   // known. storeValRaw: without that, for the machine's zero steps (padMaybeZero).
+  // S82 (hasWideField in Machine.lean): whether an object of type `ty` has a bit-field wider than its type among its subobjects.
+  bool hasWideField(TypeId ty) const {
+    Vec<TypeId> cts;
+    Vec<u32> bw, bl;
+    L.cellTypes(types, ty, cts);
+    L.cellBits(types, ty, 0, bw, bl);
+    bool any = false;
+    for (u32 i = 0; i < bw.n && i < cts.n && !any; i++) any = bw[i] != 0 && L.valueWidth(t, types, cts[i], bw[i]) < bw[i];
+    free(cts.p);
+    free(bw.p);
+    free(bl.p);
+    return any;
+  }
   bool storeVal(const Loc& l, const Val& v) {
     if (!storeValRaw(l, v)) return false;
-    if (v.kind == VK::Obj) {
+    if (v.kind != VK::Obj) {
+      // S82: the extra bits of a bit-field wider than its type, padding bits, after a store to it: not known (MODEL.md 9.1's S82
+      // [I]: the draft gives them no value; Clang writes zero bits, GCC keeps them)
+      const Alloc& a = allocs[l.alloc];
+      if (l.pathN > 0) {
+        TypeId at = typeAt(a.ty, l.path, l.pathN - 1);
+        if (types[at].kind == TyKind::Class) {
+          const ClassLayout* c = L.cls(types[at].cls);
+          u32 m = l.path[l.pathN - 1];
+          if (c && m < c->membersN && L.width(*c, m) != 0) {
+            u32 w = L.width(*c, m), vw = L.valueWidth(t, types, L.member(*c, m), w);
+            if (vw < w) {
+              u64 st = 8 * L.offsetOf(t, types, a.ty, l.path, l.pathN) + L.shift(*c, m);
+              setPads(l.alloc, (st + vw) / 8, (st + w + 7) / 8, repr::Pad::Opaque);
+            }
+          }
+        }
+      }
+      return true;
+    }
+    {
       Vec<u8> var;
-      L.cellVariant(types, typeAt(allocs[l.alloc].ty, l.path, l.pathN), var);
+      TypeId vt = typeAt(allocs[l.alloc].ty, l.path, l.pathN);
+      L.cellVariant(types, vt, var);
       bool any = false;
       for (u32 i = 0; i < var.n; i++) any = any || var[i];
       free(var.p);
+      // S82: and a copy of a class with a bit-field wider than its type, whose extra bits a store may or may not write
+      if (!any) any = hasWideField(vt);
       if (any) {
         u64 lo, hi;
         subRange(l, lo, hi);
