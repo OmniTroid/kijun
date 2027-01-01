@@ -960,6 +960,46 @@ struct Machine {
         else link = &e.next;
       }
   }
+  // S88 (belowUnion in Machine.lean): whether the subobject at the entry path `q` (`qn` steps) is strictly below a union subobject of
+  // the object at `l` (or of it, if it is a union).
+  bool belowUnionAt(const Loc& l, const u32* q, u32 qn) const {
+    if (qn <= l.pathN) return false;
+    for (u32 j = 0; j < l.pathN; j++)
+      if (q[j] != l.path[j]) return false;
+    const Alloc& a = allocs[l.alloc];
+    for (u32 j = l.pathN; j < qn; j++) {
+      TypeId at = typeAt(a.ty, q, j);
+      if (types[at].kind == TyKind::Class) {
+        const ClassLayout* c = L.cls(types[at].cls);
+        if (c && c->isUnion) return true;
+      }
+    }
+    return false;
+  }
+  // S88 (beginNested in Machine.lean): a class value stored at `l`: the construction states, ends of lifetimes and vacant places of the
+  // objects strictly below each of its union subobjects go ([class.copy.ctor]/16, [class.copy.assign]/13: the objects nested within the
+  // source are identified or created in the destination and their lifetimes begin).
+  void beginNested(const Loc& l) {
+    u32 q[kMaxPath];
+    auto gone = [&](u32 from, u32 n) {
+      if (n > kMaxPath) return false;
+      for (u32 j = 0; j < n; j++) q[j] = statePaths[from + j];
+      return belowUnionAt(l, q, n);
+    };
+    for (u32* link = &allocs[l.alloc].states; *link != NONE;) {
+      StateEntry& e = stateEntries[*link];
+      if (gone(e.pathFrom, e.pathN)) *link = e.next;
+      else link = &e.next;
+    }
+    Alloc& al = allocs[l.alloc];
+    u32* heads[5] = {&al.ended, &al.vacant, &al.reused, &al.partly, &al.unbegun};
+    for (u32* link : heads)
+      while (*link != NONE) {
+        StateEntry& e = endedEntries[*link];
+        if (gone(e.pathFrom, e.pathN)) *link = e.next;
+        else link = &e.next;
+      }
+  }
   // S62: the entries of Alloc::vacant strictly inside the object at the first `n` steps of `l`'s path go, as Alloc::ended's;
   // with `at`, also the one at it.
   void clearVacantBelow(const Loc& l, u32 n, bool at = false) {
@@ -4443,6 +4483,8 @@ struct Machine {
   }
   bool storeVal(const Loc& l, const Val& v) {
     if (!storeValRaw(l, v)) return false;
+    // S88: the objects nested within the union subobjects of a class value stored begin their lifetimes (beginNested)
+    if (v.kind == VK::Obj) beginNested(l);
     if (v.kind != VK::Obj) {
       // S82: the extra bits of a bit-field wider than its type, padding bits, after a store to it: not known (MODEL.md 9.1's S82
       // [I]: the draft gives them no value; Clang writes zero bits, GCC keeps them)

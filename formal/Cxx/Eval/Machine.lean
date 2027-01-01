@@ -3248,6 +3248,27 @@ def hasWideField (t : Target) (L : Layouts) (ty : Ty) : Bool :=
     | some (w, _) => decide (L.valueWidth t ct w < w)
     | none => false
 
+/-- S88: whether the subobject `rest` steps below an object of type `ty` is strictly below a union subobject of it (or of the object
+itself, if it is a union). -/
+def belowUnion (L : Layouts) : Ty → List Nat → Bool
+  | _, [] => false
+  | ty, k :: rest =>
+    (match ty with | .classT id => ((L.cls? id).map (·.isUnion)).getD false | _ => false) || belowUnion L (L.typeAt ty [k]) rest
+
+/-- S88: the allocation `a` after a class value is stored in the object of type `ty` at `p`: the construction states, the ends of
+lifetimes (`Alloc.ended`, `reused`, `partly`, `unbegun`) and the vacant places of the objects strictly below each of its union
+subobjects gone ([class.copy.ctor]/16: "For each object nested within the object that is the source of the copy, a corresponding object
+o nested within the destination is identified (if the object is a subobject) or created (otherwise), and the lifetime of o begins before
+the copy is performed"; [class.copy.assign]/13 the same, "created", unless source and destination are the same object): the union's
+objects after the copy are the source's, as `setActive` leaves those of a new member. Before S88 a member within the active member whose
+lifetime a pseudo-destructor or explicit destructor call had ended stayed so after an assignment of the union (a false [basic.life]/8
+report, since S61). A non-union class's own subobjects are copied memberwise ([class.copy.ctor]/15, [class.copy.assign]/12): an
+assignment to one whose lifetime ended is undefined ([basic.life]/8), so their entries stay. -/
+def beginNested (L : Layouts) (a : Alloc) (p : List Nat) (ty : Ty) : Alloc :=
+  let gone (q : List Nat) : Bool := p.isPrefixOf q && belowUnion L ty (q.drop p.length)
+  { a with states := a.states.filter (!gone ·.1), ended := a.ended.filter (!gone ·), vacant := a.vacant.filter (!gone ·),
+           reused := a.reused.filter (!gone ·), partly := a.partly.filter (!gone ·), unbegun := a.unbegun.filter (!gone ·) }
+
 /-- Store a value in the object at `l`, which an initialization or assignment designates. S81: a class value with a union
 (`Layouts.cellVariant`) is a copy or a class prvalue's result, and the copy of a union copies its object representation
 ([class.copy.ctor]/15, [class.copy.assign]/13), the padding of the source's bytes beyond its active member included, which the
@@ -3255,6 +3276,12 @@ cells do not carry: the padding state of the object stored is not known (MODEL.m
 is memberwise ([class.copy.ctor]/14), its padding the destination's own. -/
 def storeVal (l : Loc) (v : Val) : M Unit := do
   storeValRaw l v
+  -- S88: the objects nested within the union subobjects of a class value stored begin their lifetimes (`beginNested`)
+  match v with
+  | .obj _ _ => modify fun s => { s with allocs := match s.allocs[l.alloc]? with
+      | some a => s.allocs.set! l.alloc (beginNested s.layouts a l.path (s.layouts.typeAt a.ty l.path))
+      | none => s.allocs }
+  | _ => pure ()
   let a ← getAlloc l.alloc
   let t := (← get).target
   let L := (← get).layouts
