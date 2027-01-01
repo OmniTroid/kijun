@@ -23,7 +23,12 @@ inductive Val where
   /-- A prvalue of class type: the values of its cells in order, `none` where an unsigned
   char member carries an erroneous value ([basic.indet]/2); S72: `some (.unset true)` where an unsigned char member or a
   union's member carries an indeterminate value (`copyCells`). -/
-  | obj : List (Option Val) → Val
+  /- S88 (MODEL.md 9.1's S88 [D]): and the padding states of the bytes of each union subobject of the value (the outermost ones,
+  `unionRanges`), by their offsets from the value's first byte, as the object it was read from had them (`unionPads`: a union's
+  implicit copy copies its object representation, [class.copy.ctor]/16, [class.copy.assign]/13); `none` where the producer has no
+  source object (the machine's zero steps) or the unions' bytes are too many, and `storeVal` then makes the destination's whole
+  range not known as before S88. -/
+  | obj : List (Option Val) → Option (List (Nat × Nat × Repr.Pad)) → Val
   /-- S72 (MODEL.md 9.1's S72 [D]): a prvalue of an unsigned ordinary character type whose value is indeterminate (`true`)
   or erroneous (`false`), [basic.indet]/2: produced only where semantic analysis marked the evaluation (`TExpr.ucharValue`:
   `readCarry`, a call so marked), passed on by the conditionals and commas it marked too, and stored by an initialization
@@ -559,7 +564,7 @@ def noCells (L : Layouts) (ty : Ty) : Array (Option Val) := Array.replicate (L.c
 
 /-- The cells starting at `i` replaced by a value. -/
 def place (cells : Array (Option Val)) (i : Nat) : Val → Array (Option Val)
-  | .obj cs => cs.zipIdx.foldl (fun a (x, k) => a.set! (i + k) (cellOf x)) cells
+  | .obj cs _ => cs.zipIdx.foldl (fun a (x, k) => a.set! (i + k) (cellOf x)) cells
   -- S72: an indeterminate or erroneous value is a cell without one (`storeVal` keeps the mark)
   | .unset _ => cells.set! i none
   | v => cells.set! i (some v)
@@ -1873,6 +1878,35 @@ def coalescePads : List (Nat × Repr.Pad) → List (Nat × Nat × Repr.Pad)
     | (lo, hi, q) :: more => if lo == x + 1 && q == p then (x, hi, p) :: more else (x, x + 1, p) :: (lo, hi, q) :: more
     | [] => [(x, x + 1, p)]
 
+/-- S88: the bytes `[lo, hi)`, from the first byte of an object of type `ty` at byte `off`, of each union subobject of it that is not
+within another union subobject (the union itself where `ty` is one): through arrays' elements, classes' base class subobjects (the
+class's of a copy has no virtual base class: semantic analysis copies a polymorphic class memberwise, never by its cells) and
+non-static data members, a bit-field none (`classKids`). -/
+def unionRanges (t : Target) (L : Layouts) : Nat → Ty → Nat → List (Nat × Nat)
+  | 0, _, _ => []
+  | f + 1, ty, off => match ty with
+    | .array _ et n =>
+      let es := (L.sizeAlign t et).1
+      (List.range n).flatMap fun k => unionRanges t L f et (off + k * es)
+    | .classT id => match L.cls? id with
+      | some c =>
+        if c.isUnion then [(off, off + (L.sizeAlign t ty).1)]
+        else (classKids c false [] off).flatMap fun (_, kt, ko, kp) => match kp with
+          | .bits .. => []
+          | _ => unionRanges t L f kt ko
+      | none => []
+    | _ => []
+
+/-- S88 (MODEL.md 9.1's S88 [D]): the padding states a class value read from the object of type `ty` at byte `lo` of allocation `a`
+carries (`Val.obj`): over the bytes of each of its outermost union subobjects (`unionRanges`), each byte's padding state in `a`
+(`padAt`: opaque where the machine does not know it, `padKnown`), by offsets from the object's first byte, in ranges
+(`coalescePads`); `none` beyond 65536 such bytes. A union's copy copies its object representation ([class.copy.ctor]/16,
+[class.copy.assign]/13), of which the cells carry the value representation of the active member. -/
+def unionPads (t : Target) (L : Layouts) (a : Alloc) (ty : Ty) (lo : Nat) : Option (List (Nat × Nat × Repr.Pad)) :=
+  let us := unionRanges t L 1000 ty 0
+  if us.foldl (fun n (l, h) => n + (h - l)) 0 > 65536 then none
+  else some (us.flatMap fun (ul, uh) => coalescePads ((List.range (uh - ul)).map fun k => (ul + k, padAt a (lo + ul + k))))
+
 /-- S84: the padding states of the padding bytes of `cnt` objects of type `T` implicit object creation creates from byte `s` of the
 storage root on, by their own offsets from `off0` (MODEL.md 9.4's S84 [I]: [obj.lifetime]/5's "The object representation of a is the
 contents of the storage prior to the call", reading (a) extended to the created objects' padding bits): each byte with a padding bit
@@ -3109,7 +3143,8 @@ def readAt (l : Loc) (ty : Ty) : M Val := do
     -- S72: indeterminate values (`Alloc.indet`) are copied memberwise too (`copyCells`; S62 to S71 stopped here)
     modify fun s => { s with reads := (List.range tys.length).map (fun k => (l.alloc, location L a.ty (i + k))) ++ s.reads }
     match copyCells (← get).target a.cells a.indet i (tys.zip (L.cellVariant 1000 ty)) 0 [] with
-    | .ok cs => pure (.obj cs)
+    -- S88: with the padding states of its unions' bytes (`unionPads`), which `storeVal` gives the destination
+    | .ok cs => pure (.obj cs (unionPads (← get).target L a ty (L.offsetOf (← get).target a.ty l.path)))
     | .error e => stop e
   | _ =>
     modify fun s => { s with reads := (l.alloc, location L a.ty i) :: s.reads }
@@ -3183,7 +3218,7 @@ def readCarry (l : Loc) (ty : Ty) : M Val := do
 class prvalue whose copy carried one (`copyCells`). -/
 def indetCells (i : Nat) : Val → List Nat
   | .unset true => [i]
-  | .obj cs => (cs.zipIdx.filter fun (x, _) => match x with | some (.unset true) => true | _ => false).map (i + ·.2)
+  | .obj cs _ => (cs.zipIdx.filter fun (x, _) => match x with | some (.unset true) => true | _ => false).map (i + ·.2)
   | _ => []
 
 /-- Store a value in the object at `l`, which an initialization or assignment designates (S81: without `storeVal`'s change of the
@@ -3193,7 +3228,7 @@ def storeValRaw (l : Loc) (v : Val) : M Unit := do
   let s0 ← get
   let L := s0.layouts
   let i := L.cellIndex a.ty l.path
-  let n := match v with | .obj cs => cs.length | _ => 1
+  let n := match v with | .obj cs _ => cs.length | _ => 1
   -- a bit-field holds the value as its width gives it
   let v := match v, (L.cellBits a.ty)[i]? with
     | .int x, some (some (w, _)) => Val.int (bitValue s0.target L ((L.cellTypes a.ty).getD i (.basic .int)) w x)
@@ -3224,7 +3259,7 @@ def storeVal (l : Loc) (v : Val) : M Unit := do
   let t := (← get).target
   let L := (← get).layouts
   match v with
-  | .obj _ =>
+  | .obj _ _ =>
     let ty := L.typeAt a.ty l.path
     -- S82: and a copy of a class with a bit-field wider than its type, whose extra bits a store may or may not write; S84: those
     -- extra bits `Repr.Pad.wideStore`, so that a read of an object created over them names the case
@@ -5930,7 +5965,7 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
         if zero then
           let a ← getAlloc loc.alloc
           let L := (← get).layouts
-          let a' := { a with cells := place a.cells (L.cellIndex a.ty loc.path) (.obj (zeroList L 1000 ty)) }
+          let a' := { a with cells := place a.cells (L.cellIndex a.ty loc.path) (.obj (zeroList L 1000 ty) none) }
           modify fun s => { s with allocs := s.allocs.set! loc.alloc a' }
         (fullItems 1000000 inits).forM fun item => do
           initList fuel c loc item
@@ -6042,7 +6077,7 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
       let r ← attempt (initKnown fuel c (do
         if zero then
           let a' ← getAlloc a
-          modify fun s => { s with allocs := s.allocs.set! a { a' with cells := place a'.cells 0 (.obj (zeroList L 1000 ty)) } }
+          modify fun s => { s with allocs := s.allocs.set! a { a' with cells := place a'.cells 0 (.obj (zeroList L 1000 ty) none) } }
           -- S81: the machine's zero-initialization before an aggregate initialization, which changes no padding state (S87:
           -- before, `trickPad`'s union case, `padMaybeZero`)
         (fullItems 1000000 inits).forM fun item => do
@@ -6197,7 +6232,7 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
         let a' ← getAlloc a
         let z := (zeroList L 1000 (.array cq et (j - i)))
         let ind := a'.indet.filter fun x => !(i0 + i * per ≤ x && x < i0 + j * per)
-        modify fun s => { s with allocs := s.allocs.set! a { a' with cells := place a'.cells (i0 + i * per) (.obj z), indet := ind } }
+        modify fun s => { s with allocs := s.allocs.set! a { a' with cells := place a'.cells (i0 + i * per) (.obj z none), indet := ind } }
         -- S81: a zero step of the machine; S83: it stands for the elements' aggregate initialization, a value-initialization's
         -- zero-initialization being marked (`TExpr.padding true`), so it changes no padding state (S87: before, `trickPad`'s
         -- union case, `padMaybeZero`)
@@ -6722,7 +6757,7 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
     | .thisPtr => pure c.this
     | .zero ty =>
       match ty with
-      | .array .. | .classT _ => do pure (.obj (zeroList (← get).layouts 1000 ty))
+      | .array .. | .classT _ => do pure (.obj (zeroList (← get).layouts 1000 ty) none)
       | t => pure (zeroOf t)
     | .inThis .. => stop (.internal "a default member initializer outside an initialization")
     | .setDynamic .. | .setState .. | .done .. | .endActive | .uninit _ | .padding _ => stop (.internal "a step of construction outside an initialization")
@@ -6760,7 +6795,7 @@ def evalInto (fuel : Nat) (c : Ctx) (e : TExpr) (loc : Loc) : M Unit :=
       | none => do
         -- zero-initialized, then the values written in element order ([dcl.init.aggr]/8); S65: unless a subobject is not
         -- zero-initialized (`buildZeroes`), the rest then zeroed by the list's own `zero` steps (`Env.buildInits`)
-        if buildZeroes inits then storeValRaw loc (.obj (zeroList (← get).layouts 1000 ty))
+        if buildZeroes inits then storeValRaw loc (.obj (zeroList (← get).layouts 1000 ty) none)
         -- S81: the padding: the machine's zero-initialization before an aggregate initialization changes no padding state (S87:
         -- before, `trickPad`'s union case, `padMaybeZero`); S83: a value-initialization's zero-initialization is a step of the list,
         -- its mark (`TExpr.padding .zero`, `padMark`), and so is a folded form's (`TExpr.padding .maybeZero`, S85's `.fold`; before
@@ -6803,7 +6838,7 @@ def evalInto (fuel : Nat) (c : Ctx) (e : TExpr) (loc : Loc) : M Unit :=
     -- S57: a step of a folded initialization: the union has no active member
     | .endActive => endActive loc.alloc loc.path true
     | .asBase (.zero ty) => do
-      storeValRaw loc (.obj (zeroListS (← get).layouts 1000 true ty))
+      storeValRaw loc (.obj (zeroListS (← get).layouts 1000 true ty) none)
       -- S81: a zero step of the machine; S83: a zero-initialization the draft performs is marked (`TExpr.padding true`), so
       -- this one stands for an aggregate initialization's, which changes no padding state (S87: before, `trickPad`'s union case)
     | .asBase e => evalInto fuel c e loc

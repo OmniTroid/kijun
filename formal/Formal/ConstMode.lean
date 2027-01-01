@@ -115,7 +115,8 @@ theorem resultVal_null (s : State) : resultVal s (.ptr .null) = .ok (.ptr .null)
 
 theorem resultVal_memPtr (s : State) (m : Option MemPtrV) : resultVal s (.memPtr m) = .ok (.memPtr m) := rfl
 
-theorem resultVal_obj (s : State) (cs : List (Option Val)) : ∃ m, resultVal s (.obj cs) = .error (.notYet m) := ⟨_, rfl⟩
+theorem resultVal_obj (s : State) (cs : List (Option Val)) (ps : Option (List (Nat × Nat × Repr.Pad))) :
+    ∃ m, resultVal s (.obj cs ps) = .error (.notYet m) := ⟨_, rfl⟩
 
 theorem stopWhy_undefined (m : String) : stopWhy (.undefined m) = .operation m ∧ (stopWhy (.undefined m)).stops = false :=
   ⟨rfl, rfl⟩

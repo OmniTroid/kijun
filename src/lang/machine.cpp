@@ -53,6 +53,10 @@ struct Val {
   Ptr p;
   // Obj: a prvalue of class type, its cells in the machine's `objCells` from `objFrom`
   u32 objFrom = 0, objN = 0;
+  // S88 (Val.obj in Machine.lean): and, where `pads`, the padding states of the bytes of its outermost union subobjects, by offsets
+  // from its first byte, in the machine's `objPads` from `padFrom` (unionPadsOf); without `pads` the producer has no source object
+  u32 padFrom = 0, padN = 0;
+  bool pads = false;
   lookup::ClassId dcls{};   // Dyn: the class and the phase
   DynPhase phase = DynPhase::Started;
 };
@@ -169,6 +173,11 @@ struct PadEntry {
   u64 lo, hi;
   repr::Pad p;
   u32 next;
+};
+// S88 (Val.obj's second field in Machine.lean): a range of padding states a class value carries, by offsets from its first byte.
+struct ObjPad {
+  u64 lo, hi;
+  repr::Pad p;
 };
 struct StateEntry {
   u32 next;
@@ -397,6 +406,8 @@ struct Machine {
   // The cells of class prvalues; an uninitialized one is where an unsigned char member
   // carries an erroneous value ([basic.indet]/2).
   Vec<Cell> objCells;
+  // S88: the padding ranges of class prvalues (Val::padFrom)
+  Vec<ObjPad> objPads;
   // the paths of the objects whose constructors and destructors set records of the dynamic type
   // (Val::objFrom of a Dyn)
   Vec<u32> dynPaths;
@@ -1473,6 +1484,53 @@ struct Machine {
     WalkPart p;
     if (l.pathN > 0 && baseStep(l, l.pathN - 1)) p.k = PartK::Base;
     hi = lo + partSize(p, typeAt(a.ty, l.path, l.pathN));
+  }
+  // S88 (unionRanges in Machine.lean): the bytes [lo, hi) from the first byte of an object of type `ty` at byte `off` of each union
+  // subobject of it not within another union subobject (the union itself where `ty` is one), through arrays' elements, base class
+  // subobjects and members, a bit-field none (`p` unused).
+  void unionRangesOf(TypeId ty, u64 off, Vec<ObjPad>& out, u32 fuel) {
+    if (fuel == 0) return;
+    const Type& tt = types[ty];
+    if (tt.kind == TyKind::Array) {
+      u64 es = sizeOf(tt.inner);
+      for (u32 k = 0; k < tt.bound; k++) unionRangesOf(tt.inner, off + k * es, out, fuel - 1);
+      return;
+    }
+    if (tt.kind != TyKind::Class) return;
+    const ClassLayout* c = L.cls(tt.cls);
+    if (!c) return;
+    if (c->isUnion) {
+      out.push(ObjPad{off, off + sizeOf(ty), repr::Pad::Opaque});
+      return;
+    }
+    Vec<Kid> kids;
+    classKids(*c, false, off, kids);
+    for (u32 i = 0; i < kids.n; i++)
+      if (kids[i].part.k != PartK::Bits) unionRangesOf(kids[i].ty, kids[i].off, out, fuel - 1);
+    free(kids.p);
+  }
+  // S88 (unionPads in Machine.lean): the padding states `v`, a class value read from the object of type `ty` at byte `lo` of
+  // allocation `x`, carries: over the bytes of each of its outermost union subobjects each byte's padAt, coalesced within each
+  // union; none (`pads` false) beyond 65536 such bytes.
+  void unionPadsOf(u32 x, TypeId ty, u64 lo, Val& v) {
+    Vec<ObjPad> us;
+    unionRangesOf(ty, 0, us, 1000);
+    u64 tot = 0;
+    for (u32 i = 0; i < us.n; i++) tot += us[i].hi - us[i].lo;
+    v.padFrom = objPads.n;
+    v.padN = 0;
+    v.pads = tot <= 65536;
+    if (v.pads)
+      for (u32 i = 0; i < us.n; i++) {
+        u32 first = objPads.n;
+        for (u64 b = us[i].lo; b < us[i].hi; b++) {
+          repr::Pad p = padAt(allocs[x], lo + b);
+          if (objPads.n > first && objPads[objPads.n - 1].hi == b && objPads[objPads.n - 1].p == p) objPads[objPads.n - 1].hi = b + 1;
+          else objPads.push(ObjPad{b, b + 1, p});
+        }
+      }
+    v.padN = objPads.n - v.padFrom;
+    free(us.p);
   }
   // S81 (setPads): the padding state of [lo, hi) of allocation `x` becomes `p`.
   void setPads(u32 x, u64 lo, u64 hi, repr::Pad p) {
@@ -4288,6 +4346,8 @@ struct Machine {
       }
       free(variant.p);
       free(tys.p);
+      // S88: with the padding states of its unions' bytes (unionPadsOf), which storeVal gives the destination
+      if (good) unionPadsOf(l.alloc, ty, L.offsetOf(t, types, allocs[l.alloc].ty, l.path, l.pathN), v);
       return good;
     }
     reads.push(key(l.alloc, idx));
