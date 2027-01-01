@@ -4367,7 +4367,7 @@ struct Machine {
         if (c.indet) {
           if (types.isBasic(tys[k], Basic::NullptrT)) c = Cell{true, ptrVal(Ptr())};
           else if (ucharLike(tys[k]) || (k < variant.n && variant[k])) c = Cell{false, Val(), true};
-          else good = ub("[basic.indet]/2", "a copy of an object of class type reads a member with an indeterminate value, memberwise ([class.copy.ctor]/14, [class.copy.assign]/12)");
+          else good = ub("[basic.indet]/2", "a copy of an object of class type reads a member with an indeterminate value, memberwise ([class.copy.ctor]/15, [class.copy.assign]/12)");
           objCells.push(c);
           continue;
         }

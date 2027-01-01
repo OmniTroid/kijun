@@ -2362,7 +2362,7 @@ def copyCells (tg : Target) (cells : Array (Option Val)) (indet : List Nat) (i :
     if indet.contains (i + k) then
       if t == .basic .nullptrT then copyCells tg cells indet i ts (k + 1) (some (.ptr .null) :: acc)
       else if Elab.ucharLike tg t || variant then copyCells tg cells indet i ts (k + 1) (some (.unset true) :: acc)
-      else .error (.undefined "a copy of an object of class type reads a member with an indeterminate value, memberwise ([class.copy.ctor]/14, [class.copy.assign]/12) [basic.indet]/2")
+      else .error (.undefined "a copy of an object of class type reads a member with an indeterminate value, memberwise ([class.copy.ctor]/15, [class.copy.assign]/12) [basic.indet]/2")
     else
     match cells[i + k]? with
     | some (some v) =>
