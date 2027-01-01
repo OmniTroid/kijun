@@ -1754,11 +1754,23 @@ def cellScalar (al : Alloc) (ci : Nat) : Repr.Scalar × String :=
     | some none => (.err, "")
     | _ => (.opaque, "the object representation of a pointer, a pointer to member, a std::nullptr_t or a record of the dynamic type, which needs provenance")
 
+/-- S85 (a bug since S81): the records of the dynamic type among the objects `os` a storage walk found (`overlapObjs`): of each class
+object whose class has a record of its own (`ClassLayout.vptr`: a dynamic class without a primary base, whose record is where the
+Itanium virtual table pointer is, its first 8 bytes), a leaf whose bytes are opaque (`plain` false), as DESIGN.md component 1's
+S80 entry makes them (a pointer's bytes, which need provenance). Before, those bytes were no leaf's and read as padding (`padAt`):
+erroneous in an automatic object, zero in a static one. -/
+def recordLeaves (L : Layouts) (os : List RegionObj) : List Repr.Leaf :=
+  os.filterMap fun o => match o.ty with
+    | .classT id => if ((L.cls? id).map (·.vptr)).getD false then
+        some { off := o.off, ty := .basic .ulong, val := .opaque, plain := false } else none
+    | _ => none
+
 /-- S80: the scalar objects within their lifetime overlapping a region (`familyOverlap`'s objects, by allocation), for
 `Repr.regionBytes`: each with its offset in the storage root's storage, its type, its cell's state (`cellScalar`) and whether its
 bytes are its object representation (not a bit-field nor a reference). -/
 def regionLeaves (L : Layouts) (objs : List (Alloc × List RegionObj)) : List Repr.Leaf :=
-  objs.flatMap fun (al, os) => (os.filter fun o => match o.ty with | .classT _ | .array .. => false | _ => true).map (leafOf L al)
+  objs.flatMap (fun (al, os) => (os.filter fun o => match o.ty with | .classT _ | .array .. => false | _ => true).map (leafOf L al)) ++
+    objs.flatMap fun (_, os) => recordLeaves L os
 where
   /-- S81: the leaf of the scalar object `o` of allocation `al`, a bit-field's with its bits (`bitFieldOf`, `Leaf.field`). -/
   leafOf (L : Layouts) (al : Alloc) (o : RegionObj) : Repr.Leaf :=
@@ -2974,9 +2986,14 @@ def byteAt (al : Alloc) (path : List Nat) : M (Repr.Byte × Option Nat × String
     -- the padding state's (`padAt`); before S81 both opaque; S84: a region allocation's its own, by its own offsets (before S84 not
     -- known)
     let pad : Nat → Repr.Pad := fun x => padAt al (x - base)
-    let b := (Repr.regionBytesP t L (scal.map (regionLeaves.leafOf L al)) pad s (s + 1)).headD .opaque
+    -- S85: a record of the dynamic type's bytes opaque (`recordLeaves`; before, read as padding)
+    let recs := recordLeaves L os
+    let b := (Repr.regionBytesP t L (scal.map (regionLeaves.leafOf L al) ++ recs) pad s (s + 1)).headD .opaque
     match scal.find? (fun o => o.off ≤ s && s < o.off + o.size) with
-    | none => return (b, none, "padding, or a byte no scalar object within its lifetime occupies")
+    | none =>
+      if recs.any (fun lf => lf.off ≤ s && s < lf.off + 8) then
+        return (b, none, "the object representation of a pointer, a pointer to member, a std::nullptr_t or a record of the dynamic type, which needs provenance")
+      else return (b, none, "padding, or a byte no scalar object within its lifetime occupies")
     | some o =>
       match o.ty with
       | .ref .. => return (b, none, "a byte of a reference")

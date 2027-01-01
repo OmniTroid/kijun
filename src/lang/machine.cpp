@@ -2430,10 +2430,16 @@ struct Machine {
       leaves.push(leafOf(a, os[i]));
       if (!o && os[i].off <= s && s < os[i].off + os[i].size) o = &os[i];
     }
+    // S85: a record of the dynamic type's bytes opaque (recordLeaves; before, read as padding)
+    u32 nScal = leaves.n;
+    recordLeaves(os.p, os.n, leaves);
+    bool inRecord = false;
+    for (u32 i = nScal; i < leaves.n; i++) inRecord = inRecord || (leaves[i].off <= s && s < leaves[i].off + 8);
     // S84: a region allocation's its own, by its own offsets (before S84 not known)
     repr::regionBytesP(t, types, L, leaves.p, leaves.n, [&](u64 x) { return padAt(a, x - base); }, s, s + 1, &b);
     free(leaves.p);
-    if (!o) why = "padding, or a byte no scalar object within its lifetime occupies";
+    if (!o && inRecord) why = "the object representation of a pointer, a pointer to member, a std::nullptr_t or a record of the dynamic type, which needs provenance";
+    else if (!o) why = "padding, or a byte no scalar object within its lifetime occupies";
     else if (types[o->ty].kind == TyKind::Ref) why = "a byte of a reference";
     else {
       ci = cellIndex(a.ty, o->path, o->pathN);
@@ -2446,6 +2452,21 @@ struct Machine {
     }
     free(os.p);
     return b;
+  }
+  // S85 (recordLeaves in Machine.lean; a bug since S81): of each class object among `os` whose class has a record of the dynamic
+  // type of its own (ClassLayout::vptr, its first 8 bytes), a leaf whose bytes are opaque (a pointer's, DESIGN.md component 1);
+  // before, they read as padding.
+  void recordLeaves(const RegionObj* os, u32 n, Vec<repr::Leaf>& out) {
+    for (u32 i = 0; i < n; i++) {
+      if (types[os[i].ty].kind != TyKind::Class) continue;
+      const ClassLayout* c = L.cls(types[os[i].ty].cls);
+      if (!c || !c->vptr) continue;
+      repr::Leaf lf;
+      lf.off = os[i].off;
+      lf.ty = types.basic(Basic::ULong);
+      lf.plain = false;
+      out.push(lf);
+    }
   }
   // S81 (regionLeaves.leafOf in Machine.lean): the leaf of the scalar object `o` of allocation `al`, a bit-field's with its bits.
   repr::Leaf leafOf(const Alloc& al, const RegionObj& o) {
@@ -3261,6 +3282,8 @@ struct Machine {
         out.push(leafOf(al, all[j]));
       }
     }
+    // S85: the records of the dynamic type's bytes opaque (recordLeaves)
+    for (u32 pi = 0; pi < parts.n; pi++) recordLeaves(all.p + parts[pi].from, parts[pi].n, out);
   }
   // S80 (createdCells in Machine.lean): the cell of an object of the scalar type T implicit object creation creates over the n
   // bytes bs: their decoded value, a bool's invalid byte as its value (read undefined), indeterminate, erroneous, or not known.
