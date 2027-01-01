@@ -8941,7 +8941,8 @@ struct Machine {
     allocs[b].implicit = al.implicit;   // S68
     // S81: the padding state, where the machine knows it, the latest first as in `rt`
     allocs[b].pad = rt.padKnown(al) ? al.pad : repr::Pad::Opaque;
-    {
+    // S82: its changed ranges only where the machine knows the state (termCopy in Machine.lean)
+    if (rt.padKnown(al)) {
       Vec<u32> ps;
       for (u32 i = al.pads; i != NONE; i = rt.padEntries[i].next) ps.push(i);
       for (u32 k = ps.n; k > 0; k--) {

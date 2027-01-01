@@ -7509,8 +7509,11 @@ def termCopy (prog : Program) (rt : State) (o : Obj) (self : Nat) (al : Alloc) :
                                                                states := al.states, const := al.const, ended := al.ended,
                                                                vacant := al.vacant, indet := al.indet, repr := al.repr,
                                                                constNew := al.constNew,
-                                                               -- S81: the padding state, where the machine knows it
-                                                               pad := if padKnown al then al.pad else .opaque, pads := al.pads,
+                                                               -- S81: the padding state, where the machine knows it (S82:
+                                                               -- its changed ranges too, `padKnown`; the constant mode reads
+                                                               -- no byte, so before S82 copying them was harmless)
+                                                               pad := if padKnown al then al.pad else .opaque,
+                                                               pads := if padKnown al then al.pads else [],
                                                                implicit := al.implicit, reused := al.reused, partly := al.partly } }
   pure b
 
