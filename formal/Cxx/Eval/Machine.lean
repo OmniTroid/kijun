@@ -3269,32 +3269,38 @@ def beginNested (L : Layouts) (a : Alloc) (p : List Nat) (ty : Ty) : Alloc :=
   { a with states := a.states.filter (!gone ·.1), ended := a.ended.filter (!gone ·), vacant := a.vacant.filter (!gone ·),
            reused := a.reused.filter (!gone ·), partly := a.partly.filter (!gone ·), unbegun := a.unbegun.filter (!gone ·) }
 
-/-- Store a value in the object at `l`, which an initialization or assignment designates. S81: a class value with a union
+/-- S88: the padding ranges `rs`, by offsets from an object's first byte, by offsets from the byte `lo` of its allocation. -/
+def shiftPads (lo : Nat) (rs : List (Nat × Nat × Repr.Pad)) : List (Nat × Nat × Repr.Pad) :=
+  rs.map fun (x, y, p) => (lo + x, lo + y, p)
+
+/-- The padding state of the bytes of the object at `l` after a value is stored in it (`storeVal`). S81: a class value with a union
 (`Layouts.cellVariant`) is a copy or a class prvalue's result, and the copy of a union copies its object representation
-([class.copy.ctor]/15, [class.copy.assign]/13), the padding of the source's bytes beyond its active member included, which the
-cells do not carry: the padding state of the object stored is not known (MODEL.md 9.1's S81 [D]). The copy of a non-union class
-is memberwise ([class.copy.ctor]/14), its padding the destination's own. -/
-def storeVal (l : Loc) (v : Val) : M Unit := do
-  storeValRaw l v
-  -- S88: the objects nested within the union subobjects of a class value stored begin their lifetimes (`beginNested`)
-  match v with
-  | .obj _ _ => modify fun s => { s with allocs := match s.allocs[l.alloc]? with
-      | some a => s.allocs.set! l.alloc (beginNested s.layouts a l.path (s.layouts.typeAt a.ty l.path))
-      | none => s.allocs }
-  | _ => pure ()
+([class.copy.ctor]/16, [class.copy.assign]/13), the padding of the source's bytes beyond its active member included, which the
+cells do not carry: the padding state of the object stored was not known (MODEL.md 9.1's S81 [D]). S88: a value read from an
+object carries it (`Val.obj`'s second field, `unionPads`), and the destination's unions' bytes take it; without it (`none`) the
+padding state of the object stored is not known as before. The copy of a non-union class is memberwise ([class.copy.ctor]/15,
+[class.copy.assign]/12), its padding the destination's own (S88: also where it has a union member, whose bytes only are the
+source's). -/
+def storePads (l : Loc) (v : Val) : M Unit := do
   let a ← getAlloc l.alloc
   let t := (← get).target
   let L := (← get).layouts
   match v with
-  | .obj _ _ =>
+  | .obj _ ps =>
     let ty := L.typeAt a.ty l.path
     -- S82: and a copy of a class with a bit-field wider than its type, whose extra bits a store may or may not write; S84: those
     -- extra bits `Repr.Pad.wideStore`, so that a read of an object created over them names the case
     let variant := (L.cellVariant 1000 ty).any id
     if variant || hasWideField t L ty then
       let (lo, hi) := subRange t L a.ty l.path
-      setPads l.alloc lo hi .opaque
-      if !variant then
+      -- S88 (MODEL.md 9.1's S88 [D]): a value read from an object carries the padding states of its unions' bytes (`unionPads`),
+      -- which the destination's unions' bytes take, byte by byte (a union's copy copies its object representation); the class's
+      -- own padding outside them keeps the destination's state (the copy of a non-union class is memberwise, S81's [I]), but the
+      -- extra bits of its wide bit-fields (S82's [I]); a value without them (`none`) as before S88
+      match ps with
+      | some rs => setPadsAll l.alloc (shiftPads lo rs)
+      | none => setPads l.alloc lo hi .opaque
+      if ps.isSome || !variant then
         for (_, pt, off, fld) in scalarParts t L 1000 [] ty lo do
           if let some (sh, w) := fld then
             let vw := L.valueWidth t pt w
@@ -3312,6 +3318,21 @@ def storeVal (l : Loc) (v : Val) : M Unit := do
         -- S84: `wideStore`, not known, naming the case (before S84 `opaque`)
         setPads l.alloc ((st + vw) / 8) ((st + w + 7) / 8) .wideStore
     | none => pure ()
+
+/-- S88: the objects nested within the union subobjects of a class value stored at `l` begin their lifetimes (`beginNested`). -/
+def beginNestedAt (l : Loc) (v : Val) : M Unit :=
+  match v with
+  | .obj _ _ => modify fun s => { s with allocs := match s.allocs[l.alloc]? with
+      | some a => s.allocs.set! l.alloc (beginNested s.layouts a l.path (s.layouts.typeAt a.ty l.path))
+      | none => s.allocs }
+  | _ => pure ()
+
+/-- Store a value in the object at `l`, which an initialization or assignment designates: its cells (`storeValRaw`), the lifetimes of
+the objects nested within its unions (`beginNestedAt`), then the padding state of its bytes (`storePads`). -/
+def storeVal (l : Loc) (v : Val) : M Unit := do
+  storeValRaw l v
+  beginNestedAt l v
+  storePads l v
 
 /-- Assignment to the object at `l` through a glvalue of type `ty`. -/
 def writeAt (l : Loc) (ty : Ty) (v : Val) : M Unit := do

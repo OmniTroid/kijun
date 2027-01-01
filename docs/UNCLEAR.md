@@ -818,6 +818,7 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
   keeps its stops.
   partly (`tests/run/ub-operator-new-non-allocating-subobject-other-type-block-exit.cpp`), and `p.a` then stops as after the placement;
   kijun keeps the stop. Rechecked in S85 (2027-01-01): still revision 121c (issues up to CWG3270), no issue on it, still not decided; compilers unchanged (Clang 21.1.8, GCC 16.2.0), probes not rerun. Rechecked in S86 (2027-01-01): still revision 121c (issues up to CWG3270), no change; compilers unchanged (21.1.8, 16.2.0), probes not rerun. Rechecked in S87 (2027-01-01): still revision 121c (issues up to CWG3270), no change; compilers unchanged (21.1.8, 16.2.0), probes not rerun.
+- Rechecked 2027-01-01 (S88): CWG list revision 121c, issues up to CWG3270, no change; Clang 21.1.8 and GCC 16.2.0 unchanged, probes not rerun.
 
 ### [basic.life]/2, [intro.object]/8: does a reuse of storage at the address of a base class subobject of zero size end its lifetime?
 
@@ -951,6 +952,7 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
   `tests/run/later-repr-arithmetic-into-int.cpp`); reads of byte 0 now run (the entry on char access above). Rechecked in S81
   (2026-12-31): still no P1839 wording, the CWG list unchanged (revision 121c, issues up to CWG3270, CWG1701 open); kijun keeps the
   stop; compilers unchanged, probes not rerun. Rechecked in S82 (2027-01-01): still revision 121c (issues up to CWG3270), CWG1701 still open, no P1839 wording in the tracked draft; compilers unchanged (21.1.8, 16.2.0), probes not rerun; kijun keeps its reading. Rechecked in S83 (2027-01-01): still revision 121c (issues up to CWG3270), CWG1701 still open, no P1839 wording; compilers unchanged, probes not rerun. Rechecked in S84 (2027-01-01): still revision 121c (issues up to CWG3270), CWG1701 still open, no P1839 wording; compilers unchanged, probes not rerun. Probes: `tests/unclear/expr-add-6-char-arithmetic.{1,2}.cpp`. Rechecked in S85 (2027-01-01): still revision 121c (issues up to CWG3270), CWG1701 still open; compilers unchanged (Clang 21.1.8, GCC 16.2.0), probes not rerun. Rechecked in S86 (2027-01-01): still revision 121c (issues up to CWG3270), no change; compilers unchanged (21.1.8, 16.2.0), probes not rerun. Rechecked in S87 (2027-01-01): still revision 121c (issues up to CWG3270), no change; compilers unchanged (21.1.8, 16.2.0), probes not rerun.
+- Rechecked 2027-01-01 (S88): CWG list revision 121c, issues up to CWG3270, no change; Clang 21.1.8 and GCC 16.2.0 unchanged, probes not rerun. CWG1701 still open.
 
 ### [intro.object]/14, [new.delete.placement]/2: what is "the returned region of storage" of the non-allocating form, and what does it return when it creates no object?
 
@@ -1359,6 +1361,7 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
   CWG3270), CWG3024 still open; compilers unchanged (21.1.8, 16.2.0), probes not rerun; kijun keeps its stop. Rechecked in S81
   (2026-12-31): still revision 121c (issues up to CWG3270), CWG3024 still open, compilers unchanged, probes not rerun; kijun keeps
   its stop. Rechecked in S82 (2027-01-01): still revision 121c (issues up to CWG3270), CWG3024 still open; compilers unchanged (21.1.8, 16.2.0), probes not rerun; kijun keeps its reading. Rechecked in S83 (2027-01-01): still revision 121c (issues up to CWG3270), CWG3024 still open; compilers unchanged, probes not rerun. Rechecked in S84 (2027-01-01): still revision 121c (issues up to CWG3270), CWG3024 still open; compilers unchanged, probes not rerun. Probes: `tests/unclear/dcl-align-1-reference.{1,2}.cpp`. Rechecked in S85 (2027-01-01): still revision 121c (issues up to CWG3270), CWG3024 still open; compilers unchanged (Clang 21.1.8, GCC 16.2.0), probes not rerun. Rechecked in S86 (2027-01-01): still revision 121c (issues up to CWG3270), no change; compilers unchanged (21.1.8, 16.2.0), probes not rerun. Rechecked in S87 (2027-01-01): still revision 121c (issues up to CWG3270), no change; compilers unchanged (21.1.8, 16.2.0), probes not rerun.
+- Rechecked 2027-01-01 (S88): CWG list revision 121c, issues up to CWG3270, no change; Clang 21.1.8 and GCC 16.2.0 unchanged, probes not rerun. CWG3024 still open.
 
 ### [dcl.align]/4, /6: does a declaration whose only alignment-specifier is `alignas(0)` "have an alignment-specifier" for /6?
 
@@ -1509,6 +1512,7 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
 - **Status**: candidate Core issue (the congruence bullets of CWG2901, CD7, applied to char access; P1839 not adopted). CWG list read
   2026-12-31 (revision 121c, dated 2026-12-10, issues up to CWG3270): no issue on it; related CWG350 (open, signed char and object
   representations), CWG1701 (open, "Array vs sequence in object representation"). Rechecked in S82 (2027-01-01): still revision 121c (issues up to CWG3270), no issue on char access, no P1839 wording for [expr.assign]/2 (CWG350, CWG1701 open); compilers unchanged (21.1.8, 16.2.0), probes not rerun; kijun keeps its reading. Rechecked in S83 (2027-01-01): still revision 121c (issues up to CWG3270), no P1839 wording for [expr.assign]/2; compilers unchanged, probes not rerun. Rechecked in S84 (2027-01-01): still revision 121c (issues up to CWG3270), no P1839 wording for [expr.assign]/2; compilers unchanged, probes not rerun. Probes: `tests/unclear/conv-lval-3-char-access.{1,2,3}.cpp`. Rechecked in S85 (2027-01-01): still revision 121c (issues up to CWG3270), no P1839 wording in the tracked draft; compilers unchanged (Clang 21.1.8, GCC 16.2.0), probes not rerun. Rechecked in S86 (2027-01-01): still revision 121c (issues up to CWG3270), no change; compilers unchanged (21.1.8, 16.2.0), probes not rerun. Rechecked in S87 (2027-01-01): still revision 121c (issues up to CWG3270), no change; compilers unchanged (21.1.8, 16.2.0), probes not rerun.
+- Rechecked 2027-01-01 (S88): CWG list revision 121c, issues up to CWG3270, no change; Clang 21.1.8 and GCC 16.2.0 unchanged, probes not rerun. P1839 not in the tracked draft.
 
 ### [basic.life]/2, [intro.object]/3, /4: do the elements of an array of unsigned char providing storage for an object end their lifetimes, and may they be read then?
 
@@ -1560,6 +1564,7 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
   16.2.0 (`-std=c++2c -pedantic-errors`, -O0, -O2, `-fsanitize=address,undefined`) exit 9 (the byte keeps `i`'s 2), no sanitizer report.
 - **Status**: candidate Core issue. CWG list read 2026-12-31 (revision 121c): no issue; related CWG3219 (open, acquiring value representations
   and indeterminate values), CWG2960 (open, discontiguous object lifetime). Rechecked in S82 (2027-01-01): still revision 121c (issues up to CWG3270), no issue on the bytes of ended storage or padding in reused storage (CWG3219, CWG2960 open); not decided; compilers unchanged (21.1.8, 16.2.0), probes not rerun; kijun keeps its reading. Rechecked in S83 (2027-01-01): still revision 121c (issues up to CWG3270), CWG3219 and CWG2960 still open; not decided; compilers unchanged, probes not rerun. Rechecked in S84 (2027-01-01): still revision 121c (issues up to CWG3270), CWG3219 and CWG2960 still open; not decided. S84 probed it again for the padding of a created class: an S created where an S whose lifetime an explicit destructor call ended is (S76's exact object), then an unsigned char over its padding byte (`tests/run/later-operator-new-non-allocating-class-padding-over-ended-object.cpp`): Clang 21.1.8 and GCC 16.2.0 exit 7 at -O0 and -O2 (the byte read 0, the old padding), no sanitizer report; kijun stops (the root's padding state not known after the end of a lifetime, `padKnown`). Probes: `tests/unclear/basic-life-2-ended-storage-bytes.{1,2,3}.cpp`. Rechecked in S85 (2027-01-01): still revision 121c (issues up to CWG3270), no issue on the bytes of ended storage or padding in reused storage, still not decided; compilers unchanged (Clang 21.1.8, GCC 16.2.0), probes not rerun. Rechecked in S86 (2027-01-01): still revision 121c (issues up to CWG3270), no change; compilers unchanged (21.1.8, 16.2.0), probes not rerun. Rechecked in S87 (2027-01-01): still revision 121c (issues up to CWG3270), no change (CWG2675, open, on start_lifetime_as, placement new and active union members, and CWG1404, open, on object reallocation in unions, are related and silent on the bytes); compilers unchanged, probe 3 new.
+- **S88**: a copy from a source whose padding state the machine does not know for this reason (a pseudo-destructor call ended a member of its complete object) gives the destination's union bytes not known too (`tests/run/later-union-pad-copy-unknown-source.cpp`; Clang 21.1.8 and GCC 16.2.0 exit 8). Rechecked 2027-01-01 (S88): CWG list revision 121c, issues up to CWG3270, no change; Clang 21.1.8 and GCC 16.2.0 unchanged, probes not rerun.
 
 ### [basic.start.static]/2, [basic.indet]/1: what are the padding bits of a constant-initialized object with static storage duration?
 
@@ -1678,6 +1683,9 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
   was filled with 0xff): **Clang** 21.1.8 and **GCC** 16.2.0 exit 7 at -O0 and -O2 (both bytes 0), no sanitizer report; they zero the
   union, kijun gives the letter's erroneous byte (an erroneous value may be 0, so no deviation a binary shows). Probes:
   `tests/unclear/union-padding-zero-initialization.{1,2,3,4,5}.cpp`.
+- **S88**: under reading (a) a union's copy copies the bits beyond its active member with the rest of its object representation (the
+  [class.copy.ctor]/16 entry), so a copy of a union whose byte is padding gives the destination the source's padding state there
+  (`tests/run/union-pad-copy-no-active-member-static.cpp`, exit 7 with both compilers). Rechecked 2027-01-01: revision 121c, no change.
 
 ### [basic.indet]/1, [conv.lval]/3: what value has a byte, read through `char` or `unsigned char`, whose bits are in different states?
 
@@ -1806,6 +1814,46 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
 - **Status**: candidate Core issue. CWG list read 2027-01-01 (revision 121c, issues up to CWG3270): no issue; related CWG2675 (open,
   "start_lifetime_as, placement-new, and active union members"), CWG1404 (open, "Object reallocation in unions"), CWG3219 (open), CWG2482
   (CD6). Probes: `tests/unclear/class-union-general-5-created-member.{1,2,3,4,5}.cpp`.
+- **S88**: probe 4's `u.p = P{5, {}, 6}` is the memberwise copy of a class (`P`) into the member the assignment created: the union's copy
+  does not apply, so its padding byte keeps the created member's (reading (a) of the [class.copy.assign]/12 entry); a union's own copy
+  after the creation copies the created byte (the [class.copy.ctor]/16 entry below: `tests/run/union-pad-copy.cpp`, exit 9 with both
+  compilers). Rechecked 2027-01-01: revision 121c, issues up to CWG3270, no change.
+
+### [class.copy.ctor]/16, [class.copy.assign]/13, [basic.indet]/1: is a copied union's object representation the source's, its padding bits and their erroneous and indeterminate values included?
+
+- **Wording**: [class.copy.ctor]/16: "The implicitly-defined copy/move constructor for a union X copies the object representation of X"
+  ([class.copy.assign]/13 the same for assignment, "If the source and destination of the assignment are not the same object", the nested
+  objects "created"); [basic.types.general]/4: the object representation includes the padding bits; [basic.indet]/1 gives bytes of
+  storage obtained indeterminate or erroneous values, which a byte "retains ... until that value is replaced", and [basic.indet]/2 makes
+  only the production of such a value by an evaluation undefined or erroneous; nothing says what a copy of an object representation that
+  holds such bytes, or the padding states of a union's bytes beyond its active member, gives. Readings: (a) the destination's bits are the
+  source's, bit for bit: a value where the source's bit has one (the old member's byte under a created member, S87), an erroneous or
+  indeterminate value where the source's has one, so that reading the destination's byte is as reading the source's; (b) only the active
+  member's value representation is copied with certainty, the union's other bits (padding of the union) becoming unspecified, as
+  [bit.cast]/3 makes padding bits of a result; (c) the copy of an indeterminate byte is itself an evaluation producing an indeterminate
+  value, undefined.
+- **kijun**: (a) (MODEL.md 9.1's S88 [D]; `unionPads`, `storePads` in `formal/Cxx/Eval/Machine.lean`, comments naming [class.copy.ctor]/16
+  and [class.copy.assign]/13; C++ `unionPadsOf`): the class prvalue carries each byte's padding state, which the destination takes
+  (`tests/run/union-pad-copy*.cpp`); an automatic union without an active member copied is erroneous
+  (`eb-union-pad-copy-no-active-member.cpp`), `new U`'s copied indeterminate (`ub-union-pad-copy-new-no-active-member.cpp`); a source
+  whose padding the machine does not know gives a destination not known (`later-union-pad-copy-unknown-source.cpp`); self-assignment
+  changes nothing (`union-pad-copy-self-assign.cpp`). The constant mode runs the same copy (the folded form writes the byte).
+- **Clang** (21.1.8, `-std=c++2c -pedantic-errors`, -O0 and -O2, `-fsanitize=address,undefined` through asan-run): every run-time form of
+  `tests/run/union-pad-copy*.cpp` as kijun gives (exit 8 or 9: the source's byte 1; 7 for a static source without an active member and
+  for `new U()`), no sanitizer report; probe 2 (an automatic union without an active member copied) exit 70 at -O0 (the stack's byte 63),
+  7 at -O2; probe 1 (`std::bit_cast` of the copy in a `static_assert`) rejected, "static assertion expression is not an integral constant
+  expression" (note: "bit_cast from a union type is not allowed in a constant expression"); its constant evaluator gives the byte 0 in
+  every copy of `tests/deviations/constexpr-union-copy-padding*.sem.cpp` (exit 7, 7, 7, 7, 6, 7, 7), as its constant values carry no
+  padding bits.
+- **GCC** (16.2.0, same flags): the same run-time forms as kijun, no sanitizer report; probe 2 exit 7 at -O0 and -O2; probe 1 rejected,
+  "non-constant condition for static assertion" ("'__builtin_bit_cast' is not a constant expression because 'const U' is a union type");
+  its constant evaluator keeps the source's byte (exit 8 each).
+- Clang and GCC agree with each other and with (a) at run time (they copy the bytes); Clang's constant evaluator follows (b) (catalogue
+  `constexpr-union-copy-padding`, Clang); no probe can show (c) (a binary's copy of an indeterminate byte is a copy of some byte).
+- **Status**: candidate Core issue (small). CWG list read 2027-01-01 (revision 121c, issues up to CWG3270): no issue on the padding bits;
+  related CWG2743 (review, "Copying non-trivial objects nested within a union"), CWG2264 (drafting, "Memberwise copying with indeterminate
+  value"), CWG2658 (C++23, "Trivial copying of unions in core constant expressions"), CWG2897 (open, "Copying potentially-overlapping
+  union subobjects"). Probes: `tests/unclear/class-copy-ctor-16-union-padding.{1,2}.cpp`.
 
 ### [expr.static.cast]/12, [intro.object]/1: is a member of a union that is not its active member "an object b" a pointer converted from `void*` can point to?
 
@@ -1835,15 +1883,16 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
   "Pointer-interconvertibility in non-standard-layout unions", and CWG2675, open, "start_lifetime_as, placement-new, and active union
   members"). Probes: `tests/unclear/expr-static-cast-12-inactive-union-member.{1,2,3}.cpp`.
 
-### [class.copy.assign]/12, [class.copy.ctor]/14, [basic.indet]/1: does a trivial copy of a non-union class replace the destination's padding bits?
+### [class.copy.assign]/12, [class.copy.ctor]/15, [basic.indet]/1: does a trivial copy of a non-union class replace the destination's padding bits?
 
 - **Wording**: [class.copy.assign]/12: "The implicitly-defined copy/move assignment operator for a non-union class X performs memberwise
-  copy-/move assignment of its subobjects" (/14 of [class.copy.ctor] the same for constructors), which leaves the destination's padding
+  copy-/move assignment of its subobjects" (/15 of [class.copy.ctor] the same for constructors), which leaves the destination's padding
   as it was; [basic.indet]/1: a byte "retains its initial value until that value is replaced". Implementations copy a trivially copyable
   class's bytes. Readings: (a) as written, the padding is the destination's own (zero for one with static storage duration, whatever
   the source's); (b) the copy may copy the padding too (the bytes of the source).
 - **kijun**: (a) (MODEL.md 9.1's S81 [D]; `storeVal` in `formal/Cxx/Eval/Machine.lean` leaves the padding state of a non-union class
-  stored; a union's copy copies its object representation, [class.copy.ctor]/15, its padding state then not known).
+  stored; a union's copy copies its object representation, [class.copy.ctor]/16, its padding state not known until S88, the source's
+  since, the [class.copy.ctor]/16 entry).
 - **Clang** (21.1.8, `-std=c++2c -pedantic-errors`): probe 1 (`d = a` for a static `d` from an automatic `a`, the stack filled with 0xab,
   then an `int` created over `d.a` and its padding) accepted, exit 0 at -O0 and -O2.
 - **GCC** (16.2.0, same flags): probe 1 exit 1 at -O0 (d's padding holds a's stack bytes: the assignment copied them), 0 at -O2.
@@ -1854,6 +1903,13 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
   erroneous padding under (a) (the [class.copy.elision]/1 entry: no elision there); Clang 21.1.8 and GCC 16.2.0 read 0 at -O0 and -O2,
   GCC -O0 the stack's bytes where the variable's initializer is an aggregate local (`tests/unclear/class-copy-elision-1-constexpr-result-padding.2.cpp`).
   Rechecked 2027-01-01: revision 121c, CWG2264 unchanged.
+- **S88**: the memberwise copy of a class with a union member: the union's bytes are the source's ([class.copy.ctor]/16,
+  [class.copy.assign]/13), the class's own padding bytes outside it keep the destination's state under (a) (before S88 the whole class's
+  padding was not known after such a copy): `tests/run/union-pad-copy-class-own-padding.cpp` (static source and destination, exit 8 with
+  both compilers, which copy the source's zero), `eb-union-pad-copy-class-own-padding.cpp` (an automatic destination: erroneous by (a);
+  Clang 21.1.8 and GCC 16.2.0 copy the source's zero, exit 7 at -O0 and -O2); the same for a class with a bit-field wider than its type,
+  whose extra bits' bytes are not known after the copy (S82's [I]) and whose other padding is the destination's
+  (`bit-field-wide-copy-own-padding.cpp`, exit 7 with both). Rechecked 2027-01-01: revision 121c, issues up to CWG3270.
 
 ### [dcl.constexpr]/4, [basic.indet]/1: are the padding bits of an automatic constexpr object what its initialization leaves in its storage?
 
@@ -1961,6 +2017,7 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
   (2027-01-01): still revision 121c (issues up to CWG3270), no issue; kijun's stop unchanged, its message still S76's generic one for the
   object created over the bytes (the narrower message is in CLAUDE.md's Next). Rechecked in S84 (2027-01-01): still revision 121c
   (issues up to CWG3270), no issue; the stop kept, with its own message now. Probe: `tests/unclear/class-bit-1-extra-bits-after-store.1.cpp`.
+- **S88**: a copy of a class with a bit-field wider than its type still makes the extra bits' bytes `wideStore` (the message unchanged), and now leaves the class's other padding bytes the destination's (`tests/run/bit-field-wide-copy-own-padding.cpp`; before, the whole class's padding was not known); a wide bit-field within a union's active member is copied with the union's bytes, the source's `wideStore` with them. Rechecked 2027-01-01 (S88): CWG list revision 121c, issues up to CWG3270, no change; Clang 21.1.8 and GCC 16.2.0 unchanged, probes not rerun.
 
 ### [conv.prom]/5: are "the values of the bit-field" of a bit-field wider than its type those of its type?
 

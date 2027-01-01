@@ -76,3 +76,4 @@ import Formal.CreatedPad
 import Formal.FoldPad
 import Formal.UnionPad
 import Formal.OutDefault
+import Formal.UnionCopy

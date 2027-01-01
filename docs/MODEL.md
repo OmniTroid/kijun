@@ -2916,11 +2916,12 @@ all, `trickPad` removed); every other zero
 step of the machine (S65's split steps, mem-initializers' `m()`, a base class subobject's), which may or may not be a zero-initialization,
 `padMaybeZero` (zero stays zero, any other not known; S83 replaced this by the marks below); a union's active member changing from another (`setActive`), its member ended
 (`endActive`), a copy of a class value with a union (`storeVal`: the copy of a union copies its object representation,
-[class.copy.ctor]/15, which the cells do not carry), a placement new-expression's reuse (`reuseAt`) and the object an implicit creation
+[class.copy.ctor]/16, which the cells do not carry; S88: the class value carries the padding states of its unions' bytes, which the
+destination's unions' bytes take, the S88 [D] below), a placement new-expression's reuse (`reuseAt`) and the object an implicit creation
 makes of an exact one: not known (S87: a union's active member changing by an assignment gives the new member's padding bytes the
 storage's before its creation and leaves a byte outside both members as it was, the S87 [D] below); the machine's own union steps in an
-initialization (`setActive`'s `init`, `endActive`'s `fold`) `padMaybeZero` (S87: the padding state kept). A non-union class's memberwise copy ([class.copy.ctor]/14, [class.copy.assign]/12) leaves the destination's padding
-(docs/UNCLEAR.md's entry: GCC 16 at -O0 copies the bytes). `termCopy` copies the state. **[I]** (docs/UNCLEAR.md's [basic.start.static]/2
+initialization (`setActive`'s `init`, `endActive`'s `fold`) `padMaybeZero` (S87: the padding state kept). A non-union class's memberwise copy ([class.copy.ctor]/15, [class.copy.assign]/12) leaves the destination's padding
+(docs/UNCLEAR.md's entry: GCC 16 at -O0 copies the bytes; S88: also where the class has a union member, whose bytes only are the source's). `termCopy` copies the state. **[I]** (docs/UNCLEAR.md's [basic.start.static]/2
 entry) the padding bits of a constant-initialized object with static storage duration, which [basic.start.static]/2 does not
 zero-initialize ("If constant initialization is not performed"), are zero, as [basic.indet]/1's note says and the implementations do.
 **[I]** (docs/UNCLEAR.md's [basic.indet]/1 entry on initialized padding) initializing an object's members performs no initialization of its
@@ -3024,13 +3025,48 @@ and the allocation's `padAt`; C++ `memberPadsOf`, S84's `createdPadsOf` factored
 made not known (the ended-storage question, docs/UNCLEAR.md, not decided) and the new member's padding ranges written (`switchPads`,
 `setPadsAll`); a byte of the union outside both members keeps its state (`switchPads_outside`). A placement new-expression into a union
 member (`reuseAt`) still makes the member's range not known after the switch. So `padMaybeZero` remains only for `PadStep.maybeZero`
-(a folded form's padding where the constant mode does not give it). (4) Not done: a union's copy ([class.copy.ctor]/16,
-[class.copy.assign]/13: "copies the object representation") still makes the destination's bytes not known (`storeVal`), since the
-machine's class prvalue (`Val.obj`) carries cells, not the source's padding states; carrying them (a padding payload on `Val.obj`, or the
-copy evaluated from the source's location) is S87's open item (`later-union-pad-copy*.cpp`). Considered: keeping the old member's bytes as
+(a folded form's padding where the constant mode does not give it). (4) Not done in S87: a union's copy ([class.copy.ctor]/16,
+[class.copy.assign]/13: "copies the object representation") still made the destination's bytes not known (`storeVal`), since the
+machine's class prvalue (`Val.obj`) carried cells, not the source's padding states; S88 carries them (the S88 [D] below). Considered: keeping the old member's bytes as
 values in the cells (every read of a union's cells, `copyCells` and the constant mode's `objVals` would learn the ended member's values,
 which [class.union.general]/2 says no member holds); one padding state for the whole union (wrong for a byte of the new member over a
 value byte of the old one, and for a byte outside both).
+
+**[D]** (S88) A union's padding after its copy ([class.copy.ctor]/15, /16, [class.copy.assign]/12, /13). The implicit copy or move of a
+union "copies the object representation" (/16, /13), the padding bits of its bytes beyond the active member's value representation
+included, which the cells do not hold; the copy of a non-union class is memberwise (/15, /12), so its own padding keeps the destination's
+state (S81's [I]) and only its union subobjects' bytes are the source's. How the source's padding travels: (a), chosen: the class prvalue
+carries it, `Val.obj cells pads` (C++ `Val::pads`, `padFrom`, `padN` in the machine's `objPads`, as `objCells`): `pads` the padding states
+of the bytes of each outermost union subobject of the value (`unionRanges`: through arrays' elements, base class subobjects and members,
+a bit-field none), by offsets from the value's first byte, each byte's `padAt` in the source's allocation (opaque where `padKnown` fails),
+coalesced within each union (`unionPads`, C++ `unionPadsOf`), `none` beyond 65536 such bytes. `readAt`'s class branch, through which
+every copy of a class value by its cells goes (a copy constructor's or assignment operator's trivial copy, a by-value parameter, a return
+statement's result object, the exception object and a handler's variable, a conditional, in the constant mode too), is the only producer
+with a source; the machine's zero steps (`zeroList`, `storeValRaw`, which changes no padding state) give `none`. `storeVal`'s padding step
+(`storePads`) writes the ranges at the destination's offset (`shiftPads`, `setPadsAll`), then the extra bits of the wide bit-fields
+outside unions `wideStore` (S82's [I], also for a class without unions, whose other padding now keeps the destination's state too); a
+value with `none` makes the whole range not known as before S88 (`Formal/UnionCopy.lean`'s `storeVal_old`). The destination's union then
+has the source's active member (its record is a cell) and the bytes of its padding bits the source's states: a byte value (`Pad.byte`),
+`wideStore`, zero, erroneous, indeterminate or not known as the source had them; a byte of the value representation of the active member
+carries a padding state too, which no read consults (the cells hold the value). The values the copy reads are read when the prvalue is
+formed, so the evaluations between the read and the store cannot change them (as a value's cells). Considered: (b) the copy evaluated from
+the source's location, `storeVal` reading the source's padding there (a node of semantic analysis for every class copy by cells, and the
+source's state at the store, not at the read, which other evaluations between them may change: a parameter's argument evaluated before
+another's side effect on its source); (c) a side channel in the state, the last read's padding (unsound for the same reason, and for two
+copies in flight). Nested objects ([class.copy.ctor]/16: "identified ... or created, and the lifetime of o begins before the copy";
+/13 of [class.copy.assign]: "created"): the record copied makes the source's member active, and every object nested within a union
+subobject of the value stored begins its lifetime: storing a class value drops the construction states and the entries of
+`Alloc.ended`, `vacant`, `reused`, `partly` and `unbegun` strictly below each of its union subobjects (`beginNested`, decided per entry
+by `belowUnion` on its path; C++ `beginNested`, `belowUnionAt`), as `setActive` drops those of a new member. Bug found and fixed (since
+S61, its own commit): the entries of objects within the destination's active member stayed, so `w.s.k.~I(); w = u;` then `w.s.k` was
+called undefined ([basic.life]/8). A non-union class's own subobjects are assigned memberwise ([class.copy.assign]/12: the built-in
+assignment for a scalar), so an assignment to one whose lifetime ended stays undefined (`ub-union-copy-class-member-ended.cpp`). A
+pointer into the destination's member active before designates the new object where the copy makes the same member active
+([basic.life]/9, /10), and an object outside its lifetime otherwise (`checkActive`). Self-assignment
+(/13: "If the source and destination of the assignment are not the same object"): the copy onto itself writes the cells and the states
+the object has, so nothing changes. The constant mode runs the same steps, so the folded form carries a copied union's bytes
+(`foldedPads`); Clang's constant evaluator gives the byte 0 (catalogue `constexpr-union-copy-padding`). The implicit move
+(`static_cast<U&&>(u)`) is the same function but stops on the rvalue reference.
 
 **[I]** (S82, docs/UNCLEAR.md's [class.bit]/1, [basic.types.general]/2 entry on the extra bits after a store) The extra bits of a
 bit-field wider than its type are padding bits of the bit-field object ([class.bit]/1, [basic.types.general]/2): no leaf holds them
@@ -3348,6 +3384,7 @@ automatic storage duration with temporaries without saying which; CWG1634). `Not
 `Env.constStop` stop, naming the case; `constInit` never accepts it (`CRoot.static` is false for such a root, so
 `staticPtr` fails, `Formal/ClassTemp.lean`'s `constInit_addr_temp`), and no value pointing into one is kept. Clang and GCC
 reject the constexpr variable and initialize the other dynamically (`later-constexpr-class-temporary-dangling-order.cpp`).
+Rechecked 2027-01-01 (S88): CWG1634 still open (CWG list revision 121c, issues up to CWG3270), the [I] unchanged.
 
 Potentially-constant references ([expr.const.init]/6: "it has reference ... type"): a reference declared with an
 initializer is classified as a constexpr variable's initialization is (`Env.potentialRef` with `constexprVerdict`):
@@ -6438,10 +6475,25 @@ Destructors and the end of lifetimes (`destroyObj`, `fullExprD` and `destroyAll`
   element from `{}`, a designator, a default member initializer: the storage's state, erroneous for automatic, zero for static,
   indeterminate for `new A{}`). What stops: the old member's bytes the new one does not cover (the ended-storage question,
   `later-union-pad-old-member-beyond-new.cpp`, the generic message), a union's copy (`later-union-pad-copy.cpp`, `-copy-member.cpp`,
-  `-copy-no-active-member-static.cpp`). No bug of earlier steps was found by the probes (every kijun outcome on them was a stop or
+  `-copy-no-active-member-static.cpp`; S88 lifted them). No bug of earlier steps was found by the probes (every kijun outcome on them was a stop or
   right). No event, read or schema field; every earlier outcome, message, layout and log of both tools unchanged but the lifted program's
   (the snapshot compared). Catalogue: `constexpr-union-active-member-switch-padding` (Clang's constant evaluator gives the byte 0, 4
   probes).
+- **[D]** (S88) A union's padding after its copy ([class.copy.ctor]/15, /16, [class.copy.assign]/12, /13, [basic.indet]/1; 9.1's S88
+  [D]). What runs: a read through `unsigned char` of a byte of a union's padding after a copy or an assignment from a union whose member
+  changed (`U v = u;`, `U v(u);`, `U v{u};`, `w = u` over another active member, `u = u`), of a class with a union member, an anonymous
+  union member, an array of unions, a union nested in a union, a base class with a union member and the copy of its base class
+  subobject, of a by-value parameter, a returned local or parameter, the exception object and a handler's variable, a conditional and a
+  reference, from static, automatic, dynamic and region sources, and the class's own padding after the memberwise copy (the destination's:
+  zero for static storage duration, `eb-union-pad-copy-class-own-padding.cpp` erroneous for automatic), also after the copy of a class
+  with a bit-field wider than its type (`bit-field-wide-copy-own-padding.cpp`); an automatic union without an active member copied
+  (`eb-union-pad-copy-no-active-member.cpp`), `new U`'s indeterminate byte copied (`ub-union-pad-copy-new-no-active-member.cpp`); the
+  constant mode's copies (`tests/deviations/constexpr-union-copy-padding*.sem.cpp`). What stops: a copy from a source whose padding
+  state is not known (`later-union-pad-copy-unknown-source.cpp`, the ended-storage question), the implicit move (rvalue references). Bug
+  of earlier steps found and fixed, in both tools (since S61): an assignment of a union left the ends of lifetimes of objects within the
+  destination's active member (9.1's S88 [D], `beginNested`; `union-copy-nested-lifetime*.cpp`). No event, read or schema field; every
+  earlier outcome, message, layout and log of both tools unchanged but the three lifted programs' (`later-union-pad-copy.cpp`,
+  `-copy-member.cpp`, `-copy-no-active-member-static.cpp`, now running). Catalogue: `constexpr-union-copy-padding` (Clang, 7 probes).
 - **[D]** (S86) Special member functions explicitly defaulted after their first declaration and deleted definitions that are not
   members ([dcl.fct.def.default], [dcl.fct.def.delete]; 3's and 9.2's S86 [D] and [I]). What runs: `S::S() = default;` (the draft's
   `nontrivial1`), `S::S(const S&) = default;`, `S::S(S&) = default;` (/4's example), `S& S::operator=(const S&) = default;` (and `S&`),

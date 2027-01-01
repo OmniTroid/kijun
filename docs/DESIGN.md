@@ -1166,6 +1166,14 @@ constant-evaluated, constant and not.
   switch by S84's `createdPads` over the old member's leaves (`Eval.memberPads`, `switchPads`; C++ `memberPadsOf`), the old member's other
   bytes not known (MODEL.md 9.1's S87 [D], 9.4's S87 [I]); the constant mode runs the same steps, so the folded form carries the byte
   (S85's boundary unchanged). A union's copy, which needs the source's padding to travel with the class prvalue, stays open.
+- **[D]** (S88) A union's copy in the same machinery: the class prvalue carries, beside its cells, the padding states of the bytes of its
+  outermost union subobjects as the source had them (`Val.obj`'s second field, `Eval.unionPads`, C++ `Val::pads` in `objPads`), which
+  `storeVal` writes over the destination's unions' bytes ([class.copy.ctor]/16, [class.copy.assign]/13), the class's own padding keeping
+  the destination's state (memberwise, /15, /12); the objects nested within the union begin their lifetimes (`beginNested`). Every copy
+  by cells reads the source through `readAt`, so parameters, returns, the exception object and the constant mode need nothing of their
+  own, and S85's boundary carries the copy's bytes through `foldedPads` unchanged (MODEL.md 9.1's S88 [D]). Considered: the copy evaluated
+  from the source's location (a node of semantic analysis, and the source's state at the store, not at the read), a side channel in the
+  state (unsound when other evaluations come between the read and the store).
 - **[D]** (S84) The padding of created objects in the same machinery: region allocations know their padding state per range from
   when the machine sets it (`padKnown`), a byte's state is read from the allocation of the storage root's family holding it
   (`familyPadAt`), and `viewChoose` gives each padding byte of a created object of a class type the state of the storage's bits at its
@@ -1678,7 +1686,7 @@ Where the work actually stands, and what was deliberately done out of order:
   (S85), and special member functions explicitly defaulted after their first declaration, implicitly defined where they are
   defaulted by the definitions implicitly declared ones have, with deleted definitions of functions that are not members and
   `= delete ( unevaluated-string )` (S86), and a union's padding after its active member changes and after its aggregate
-  initialization (S87), and so is
+  initialization (S87), and a union's padding after its copy (S88), and so is
   overloading of functions, member functions,
   constructors and assignment operators (S3, S4); templates are not.
 - Step 1 is built for what the subset uses (S6):
@@ -1739,7 +1747,8 @@ origin of each token and lacks the rest: 64-bit locations into a lossless token 
   since S84 a created class's padding from the storage's contents, region allocations' padding states and a byte's value among them;
   since S85 the padding of objects initialized through the constant mode (folded forms) and the bytes of records of the dynamic type
   opaque; since S87 a union's padding after its active member changes by an assignment (the new member's padding bits the storage's
-  before its creation) and after its aggregate initialization (the storage's state kept), a union's copy still open;
+  before its creation) and after its aggregate initialization (the storage's state kept); since S88 a union's padding after its copy
+  (the source's object representation);
   byte-level memory itself, with pointers' provenance, the bytes of storage whose objects ended, the extra bits of a wide bit-field
   after a store and modifications of another object's bytes, is still deferred. Meanwhile the evaluator must only execute what semantic
   analysis decided, explicit in the typed tree: conversions, the functions chosen, temporaries,

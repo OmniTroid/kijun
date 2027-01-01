@@ -177,7 +177,8 @@ DESIGN.md, build order).
   the padding of value-initialized objects, every such zero-initialization marked by semantic analysis (S83, below); and the padding of
   objects created over bytes, with S82's after-store stop named (S84, below); and the padding of folded forms, with the bytes of records
   of the dynamic type opaque (S85, below); and special member functions defaulted outside their class, with deleted functions that are
-  not members (S86, below); and a union's padding after its active member changes and after its aggregate initialization (S87, below).
+  not members (S86, below); and a union's padding after its active member changes and after its aggregate initialization (S87, below); and a union's padding
+  after its copy (S88, below).
   `tests/run/run.py` checks each
   program's result against its expectation and against binaries built by the
   compilers.
@@ -2729,10 +2730,44 @@ DESIGN.md, build order).
   [basic.types.general]/4 (probe 5), the ended-storage entry (probe 3, the old member's bytes), the two [obj.lifetime]/5 entries; rechecked
   2027-01-01 (revision 121c, issues up to CWG3270, no change, compilers unchanged): the partly reused entry, CWG3024, [expr.add]/6
   (CWG1701), [expr.assign]/2 (P1839), CWG1634.
-- Next: first S87's open item, a union's copy ([class.copy.ctor]/16, [class.copy.assign]/13: the destination's padding state over the
-  union's bytes the source's, byte by byte, where known; the class prvalue, `Val.obj`, would carry the source's padding states, or the copy
-  be evaluated from the source's location: `later-union-pad-copy.cpp`, `-copy-member.cpp`, `-copy-no-active-member-static.cpp`); then
-  S86's leftovers: a defaulted assignment operator with a ref-qualifier (`later-out-default-assign-ref-qualifier.cpp`), a destructor
+- A union's padding after its copy (S88, MODEL.md 9.1 and 14, DESIGN.md component 7 and step 4). Probes first (Clang 21.1.8, GCC 16.2.0,
+  both tools, 55 programs): every kijun outcome on the copies was a stop or right, but one false report, fixed in its own commit in both
+  tools: an assignment of a union (or of a class with a union member) left the ends of lifetimes of objects within the destination's active
+  member (`w.s.k.~I(); w = u;` then `w.s.k` called undefined, [basic.life]/8, since S61), where [class.copy.ctor]/16 and
+  [class.copy.assign]/13 create every object nested within the source in the destination and begin its lifetime (`beginNested`, C++
+  `beginNested`: the construction states, `Alloc.ended`, `vacant`, `reused`, `partly` and `unbegun` entries strictly below a union
+  subobject of the value stored go, `belowUnion`; Clang and GCC exit 0). Step 1, behaviour-preserving (its own commit, the snapshot
+  unchanged): the class prvalue carries, beside its cells, the padding states of the bytes of its outermost union subobjects
+  (`Val.obj cells pads`, C++ `Val::pads`, `padFrom`, `padN` in the machine's `objPads`): `readAt`'s class branch, through which every copy
+  by cells reads its source, gives each byte's `padAt` in the source's allocation, by offsets from the value's first byte, coalesced within
+  each union (`unionRanges`, `unionPads`; C++ `unionRangesOf`, `unionPadsOf`), `none` beyond 65536 such bytes; the machine's zero steps give
+  `none`. Step 2 (MODEL.md 9.1's S88 [D]): `storeVal`'s padding step (`storePads`) writes them at the destination's offset (`shiftPads`,
+  `setPadsAll`), so the destination's unions' bytes are the source's, byte by byte (a byte's value, `wideStore`, zero, erroneous,
+  indeterminate, or not known where the source's is not, `padKnown`); the class's own padding outside them keeps the destination's state
+  (memberwise, [class.copy.ctor]/15, [class.copy.assign]/12, S81's [I]; before, the whole class's range not known), also for a class with
+  a bit-field wider than its type, whose extra bits stay `wideStore` (S82's [I]); a value with `none` as before. So copy and move
+  constructors, assignments over another active member, self-assignment (which changes nothing), by-value parameters, returned locals and
+  parameters, the exception object and handlers' variables, conditionals and references, anonymous union members, arrays of unions,
+  nested unions, base classes with union members and slicing, static, automatic, dynamic and region sources all run, and the constant mode
+  runs the same copies, the folded form carrying the bytes (`foldedPads`, S85's boundary unchanged). Considered: the copy evaluated from
+  the source's location (a node of semantic analysis; the source's state at the store, not at the read), a side channel in the state
+  (unsound when evaluations come between the read and the store). [I] (docs/UNCLEAR.md's new [class.copy.ctor]/16, [class.copy.assign]/13
+  entry) a copied union's bits are the source's, erroneous and indeterminate values included. No event, read or schema field. Behaviour:
+  the snapshot of both tools on every earlier program and probe is unchanged but the three lifted programs (`later-union-pad-copy.cpp`,
+  `-copy-member.cpp`, `-copy-no-active-member-static.cpp`, now running, exit 9, 9 and 7). Tests: 3 run (`union-copy-nested-lifetime*.cpp`) and 1
+  ub- (`ub-union-copy-class-member-ended.cpp`) for the bug; 22 run (`union-pad-copy*.cpp`, `bit-field-wide-copy-own-padding.cpp`; Clang and GCC agree at
+  -O0 and -O2, no sanitizer report), 2 eb-, 1 ub-, 1 later- (`later-union-pad-copy-unknown-source.cpp`, the ended-storage question).
+  `Formal/UnionCopy.lean` (`S87.storePads`, `S87.storeVal`, `storePads_old`, `storeVal_old`, `storeVal_old_scalar`, `storePads_plain`, `coalescePads_state`,
+  `unionPads_source`, `unionPads_cover`, `shiftPads_source`, `unionPads_unknown`, `unionPads_lt`, `setPadsAll_run`, `padAt_setPadsAll_in`,
+  `padAt_setPadsAll_out`, `copy_union_byte`, `belowUnion_nil`, `belowUnion_union`, `beginNested_ended`, `beginNested_outside`, `beginNested_plain`) proves the cheap properties; `Formal/ConstMode.lean`'s
+  `resultVal_obj` restated for `Val.obj`'s arity; `constInit_mono`, `Formal/Angelic.lean`, `typeAccess_s79` and every other proof hold.
+  Catalogue: `constexpr-union-copy-padding` (Clang's constant evaluator gives the byte 0, 7 probes). docs/UNCLEAR.md: new,
+  [class.copy.ctor]/16, [class.copy.assign]/13 with [basic.indet]/1 (`tests/unclear/class-copy-ctor-16-union-padding.{1,2}.cpp`); updated,
+  [class.copy.assign]/12 (the class's own padding after a copy with a union member; its heading's [class.copy.ctor]/14 corrected to /15),
+  [class.union.general]/5 (probe 4), [dcl.init.general]/5's union entry, S82's extra-bits entry, the ended-storage entry; rechecked
+  2027-01-01 (revision 121c, issues up to CWG3270, no change, compilers unchanged): the partly reused entry, CWG3024, [expr.add]/6
+  (CWG1701), [expr.assign]/2 (P1839), CWG1634.
+- Next: first S86's leftovers: a defaulted assignment operator with a ref-qualifier (`later-out-default-assign-ref-qualifier.cpp`), a destructor
   declared and never defined (called ill-formed at the end, where [basic.def.odr]/12 needs a definition only if it is potentially
   invoked), the `= delete("...")` text in diagnostics ([dcl.fct.def.delete]/2's recommended practice), the [dcl.fct.def.delete]/4 message
   against a class whose constructor is defaulted in the class ("no constructor ... declared" for a redefinition); then the rest of object

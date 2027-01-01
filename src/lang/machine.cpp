@@ -4520,8 +4520,14 @@ struct Machine {
       if (any) {
         u64 lo, hi;
         subRange(l, lo, hi);
-        setPads(l.alloc, lo, hi, repr::Pad::Opaque);
-        if (!variant) wideExtras(l.alloc, vt, lo, 1000);
+        // S88 (storeVal in Machine.lean): a value read from an object carries its unions' padding states (Val::pads), which the
+        // destination's unions' bytes take ([class.copy.ctor]/16, [class.copy.assign]/13); the class's own padding outside them
+        // keeps the destination's (memberwise, [class.copy.ctor]/15, [class.copy.assign]/12, S81's [I]); without them as before
+        if (v.pads)
+          for (u32 k = 0; k < v.padN; k++) setPads(l.alloc, lo + objPads[v.padFrom + k].lo, lo + objPads[v.padFrom + k].hi, objPads[v.padFrom + k].p);
+        else
+          setPads(l.alloc, lo, hi, repr::Pad::Opaque);
+        if (!variant || v.pads) wideExtras(l.alloc, vt, lo, 1000);
       }
     }
     return true;
