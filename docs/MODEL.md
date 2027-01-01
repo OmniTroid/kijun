@@ -5860,6 +5860,39 @@ parsed by `methodBodies` in `formal/Cxx/Syntax/Parser.lean`):
   potentially-evaluated expression (/8), has a definition. No diagnostic is
   required; the reference gives one, found by walking the typed program, so a
   function that is declared and never called needs none.
+- **[D]** (S89) [basic.def.odr]/8, /9, /12 by odr-use: the functions that need a definition are a closure computed at the end of
+  translation (`finish`, `odrClosure`; C++ `Sema::finish`, `odrClosure`). Its roots are what the program's definitions and
+  initializations name in their potentially evaluated expressions and conversions, every definition whether or not it is called
+  (`TFun.odrFns` of every definition that is not an implicit one: bodies, mem-initializers and the other lists of constructors;
+  `TGlobal.odrFns`; the default arguments of functions that are not members, [dcl.fct.default]/9, and the default member
+  initializers, [class.mem.general]/15, whether or not a call or a constructor uses them), the destructors these potentially
+  invoke ([class.dtor]/14, read from the tree: each temporary materialized or extended, each variable with automatic storage
+  duration and each handler's variable, each variable with static storage duration, each parameter of class type of a function
+  called, in the caller, [expr.call]/7, the exception object, [except.throw]/5, the elements of an array new-expression,
+  [expr.new]/26, the destructor of a delete-expression and of an explicit destructor call, the result object of each return
+  statement with an operand, [stmt.return]/3, and each subobject an initialization knows to be initialized, `TExpr.done`, which
+  gives [dcl.init.aggr]/10 and [class.base.init]/14: `TExpr.odrFns`, `TStmt.odrFns`), and the virtual destructors that are not pure
+  (/8; other virtual functions keep their own clause). Each odr-used special member function that is implicitly defined (not
+  user-provided, [dcl.fct.def.default]/5: `Env.implicitDef`) adds what its definition odr-uses (`Env.implicitUses`: the definition
+  of a copy constructor or an assignment operator in `Env.methods`, [basic.def.odr]/9's first sentence; a destructor's plan's
+  subobjects, [class.dtor]/13); a default constructor performed in place has its initializations in the tree where it is used. A
+  function in the closure without a definition is ill-formed, with the old messages, and a destructor with "the destructor of 'S'
+  is odr-used but not defined ([basic.def.odr]/9, /12)"; one outside it needs none. Before S89, every function named in any
+  function body (implicit definitions included, whether odr-used or not, but no constructor's mem-initializers) and every
+  user-provided destructor needed a definition: false ill-formed reports (`struct M { M& operator=(const M&); }; struct S { M m;
+  };`, a destructor declared and never used) and internal errors where an undefined constructor was run (a mem-initializer's, an
+  implicit copy constructor's). Considered: a set semantic analysis records per definition where it checks the potential
+  invocations (`dtorCheck`), rejected because the analysis of an expression returns no `Env`; the tree gives every invocation the
+  draft lists, those no evaluation performs included, through `TExpr.done` steps (after the last subobject too) and the return
+  statement's result object.
+- **[I]** (S89) An unevaluated operand potentially invokes no destructor: the temporary of `sizeof(S{}.v)` or of `typeid(S{})` for
+  a class that is not polymorphic is not created ([class.temporary]/1's "as if ... created and later destroyed" is for the semantic
+  restrictions, which `dtorCheck` keeps), so its destructor is not odr-used, as a function named there is not (/8); the tree keeps
+  nothing of an unevaluated operand (docs/UNCLEAR.md's [basic.def.odr]/9 entry). Clang and GCC link such programs.
+- **[I]** (S89) The implicitly declared destructor of a class derived from a class with a virtual destructor is virtual and not
+  pure, so odr-used (/8) and implicitly defined whether or not an object of the class is created: it odr-uses its subobjects'
+  destructors, a base class's pure virtual destructor included ([class.dtor]/13), which then needs a definition although
+  [class.dtor]/12 asks one only if objects are created (docs/UNCLEAR.md's [class.dtor]/12 entry; Clang and GCC link).
 - **[I]** Not accepted yet: a default argument of a member
   function, pointers to member functions, and naming a constant of an enclosing function in a
   member function of a local class, which is not an odr-use where an
@@ -6510,8 +6543,8 @@ Destructors and the end of lifetimes (`destroyObj`, `fullExprD` and `destroyAll`
   [dcl.constexpr]/1's agreement. What stops: a defaulted assignment operator with a ref-qualifier (`later-out-default-assign-ref-qualifier.cpp`,
   as in the class), the address of a deleted function (pointers to functions stop). The check of [class.dtor]/13, /14 on a user-provided
   destructor's definition (a subobject whose destructor is deleted or inaccessible) moved from the class's closing brace to the definition
-  (`ClassInfo.dtorDestroysUnusable`), where the draft's invocations are; a destructor declared and never defined is still called ill-formed
-  at the end ("declared but not defined", an earlier simplification of [basic.def.odr]/12, MODEL's Next). No event, read or schema field;
+  (`ClassInfo.dtorDestroysUnusable`), where the draft's invocations are; a destructor declared and never defined was still called ill-formed
+  at the end ("declared but not defined", an earlier simplification of [basic.def.odr]/12, fixed by S89). No event, read or schema field;
   every earlier outcome, message, layout and log unchanged (no earlier test reached the four stops; the snapshot of both tools compared
   after each step). Catalogue: `deleted-definition-not-first-declaration` (GCC, 6 probes), `deleted-definition-block-scope` (GCC), probe 3
   of `unevaluated-string-numeric-escape` (GCC).

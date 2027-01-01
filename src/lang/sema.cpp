@@ -1262,6 +1262,29 @@ struct Sema {
     return false;
   }
 
+  // A message of the program at no line, as the reference's end-of-translation messages (finish in Elab.lean).
+  bool errNoLine(const char* msg) {
+    if (diag.ok) {
+      diag.ok = false;
+      snprintf(diag.msg, sizeof diag.msg, "%s", msg);
+    }
+    return false;
+  }
+  // Env.funName: a function's name, a constructor's its class's, a destructor's `~` and its class's.
+  void funNameInto(lookup::FunId f, char* out, u32 size) const {
+    out[0] = 0;
+    if (f.v >= prog.functions.size()) return;
+    const lookup::Fun& k = prog.functions.v[f.v];
+    if (k.tag == lookup::FunKind::Free || k.tag == lookup::FunKind::Method) {
+      snprintf(out, size, "%.*s", (int)k.name.n, k.name.p);
+      return;
+    }
+    const ClassInfo* c = nullptr;
+    for (u32 i = 0; i < classes.n; i++)
+      if (classes[i].id == k.cls) c = &classes[i];
+    snprintf(out, size, "%s%.*s", k.tag == lookup::FunKind::Dtor ? "~" : "", c ? (int)c->name.n : 0, c ? c->name.p : "");
+  }
+
   // [dcl.link]/7: a variable of the global scope and a function with C language linkage of one name.
   bool cLinkVarErr(Str n) {
     char m[300];
@@ -17567,34 +17590,86 @@ struct Sema {
       }
       return false;
     }
-    // [basic.def.odr]/12: every function that is odr-used is defined (no diagnostic is
-    // required; the reference gives one); first those of the program, then the functions the
-    // implementation's headers declare and do not define (type_info's members), whose call is not in the
-    // reference yet
-    for (implCallPass = false;; implCallPass = true) {
-      for (u32 i = 0; i < prog.funs.n; i++) {
-        const TFun& f = prog.funs[i];
-        for (u32 k = 0; k < f.bodyN; k++)
-          if (!stmtCalls(prog.lists[f.bodyFrom + k])) return false;
-        for (u32 k = 0; k < f.vbodyN; k++)
-          if (!stmtCalls(prog.lists[f.vbodyFrom + k])) return false;
+    // [basic.def.odr]/12: every function that is odr-used is defined (no diagnostic is required; the reference gives one).
+    // S89 (finish in Elab.lean): the functions named by the potentially evaluated expressions and conversions of the
+    // program's definitions, every one whether or not it is called, and of its variables' initializations, the destructors
+    // they potentially invoke (/9), and, closed under them, what the implicit definitions of the odr-used special members
+    // odr-use (odrClosure); first those of the program, then the functions the implementation's headers declare and do not
+    // define (type_info's members), whose call is not in the reference yet, then the destructors
+    Vec<lookup::FunId> roots, used;
+    for (u32 i = 0; i < prog.funs.n; i++)
+      if (!implicitDef(prog.funs[i].fn)) funOdr(prog.funs[i], roots);
+    for (u32 i = 0; i < prog.globals.n; i++) {
+      for (u32 k = 0; k < prog.globals[i].initN; k++) exprOdr(prog.inits[prog.globals[i].initFrom + k].e, roots);
+      dtorOfTy(prog.globals[i].ty, roots);
+    }
+    // the default arguments of functions that are not members ([dcl.fct.default]/9) and the default member initializers
+    // ([class.mem.general]/15), whether or not a call or a constructor uses them
+    for (u32 i = 0; i < funs.n; i++)
+      for (u32 k = 0; k < funs[i].defaults.n; k++) exprOdr(funs[i].defaults[k], roots);
+    for (u32 i = 0; i < classes.n; i++)
+      for (u32 k = 0; k < classes[i].n; k++) {
+        const MemberInfo& mi = memberInfos[classes[i].from + k];
+        if (mi.dmiDone)
+          for (u32 q = 0; q < mi.dmiN; q++) exprOdr(dmis[mi.dmiFrom + q].e, roots);
       }
-      for (u32 i = 0; i < prog.globals.n; i++)
-        for (u32 k = 0; k < prog.globals[i].initN; k++)
-          if (!exprCalls(prog.inits[prog.globals[i].initFrom + k].e)) return false;
+    odrClosure(roots, used);
+    for (implCallPass = false;; implCallPass = true) {
+      for (u32 i = 0; i < used.n; i++) {
+        lookup::FunId f = used[i];
+        if (f.v >= prog.functions.size()) continue;
+        const lookup::Fun& k = prog.functions.v[f.v];
+        if (k.tag == lookup::FunKind::Dtor || calledDefined(f) || implicitDef(f) || implFun(f) != implCallPass) continue;
+        if (implCallPass) {
+          // a function the implementation's headers declare and do not define (component 12)
+          const ClassInfo* ci = classAtEnd(k.cls);
+          char m[300];
+          snprintf(m, sizeof m, "a call of 'std::%.*s::%.*s', a function of the implementation's library its headers do not define (it needs the built-in hooks of typeid), is not in the reference yet",
+                   ci ? ci->name.n : 0, ci ? ci->name.p : "", k.name.n, k.name.p);
+          return errNoLine(m);
+        }
+        // [basic.def.odr]/13: a definition of an inline function odr-used is reachable from the end of the
+        // definition domain (a diagnostic is required); [dcl.constexpr]/1: a constexpr function is inline (S51)
+        bool inl = constexprFn(f);
+        for (u32 q = 0; q < funs.n; q++)
+          if (funs[q].fn == f && funs[q].isInline) inl = true;
+        char nm[200], m[400];
+        funNameInto(f, nm, sizeof nm);
+        if (inl)
+          snprintf(m, sizeof m, "the inline function '%s' is odr-used but not defined in the translation unit ([basic.def.odr]/13)", nm);
+        else
+          snprintf(m, sizeof m, "'%s' is called but not defined", nm);
+        return errNoLine(m);
+      }
       if (implCallPass) break;
     }
-    // a destructor is odr-used where it is potentially invoked ([basic.def.odr]/9); here every
-    // user-provided destructor must be defined
+    // [basic.def.odr]/8, /9: a destructor is odr-used where it is potentially invoked, and a virtual one that is not pure
+    // always (a pure virtual one through the destructors of the classes derived from it); only those need a definition
+    // (S89; before, every user-provided destructor)
     for (u32 i = 0; i < classes.n; i++)
-      if (classes[i].userDtor && !isDefined(classes[i].dtor))
-        return err("a destructor is declared but not defined");
+      if (classes[i].dtorVirtual && !classes[i].dtorPure) roots.push(classes[i].dtor);
+    used.n = 0;
+    odrClosure(roots, used);
+    for (u32 i = 0; i < classes.n; i++) {
+      bool odr = false;
+      for (u32 k = 0; k < used.n && !odr; k++) odr = used[k] == classes[i].dtor;
+      if (classes[i].userDtor && !isDefined(classes[i].dtor) && odr) {
+        char m[300];
+        snprintf(m, sizeof m, "the destructor of '%.*s' is odr-used but not defined ([basic.def.odr]/9, /12)", (int)classes[i].name.n, classes[i].name.p);
+        return errNoLine(m);
+      }
+    }
     // [basic.def.odr]/8: a virtual member function is odr-used if it is not pure, so /12 needs its
     // definition ([class.virtual]/12; no diagnostic is required, the reference gives one)
     for (u32 i = 0; i < classes.n; i++)
       for (u32 k = 0; k < classes[i].mN; k++) {
         const MethodInfo& m = methodInfos[classes[i].mFrom + k];
-        if (m.virt && !m.pure && !isDefined(m.fn)) return err("a virtual function is not pure and not defined");
+        if (m.virt && !m.pure && !isDefined(m.fn)) {
+          char msg[400];
+          snprintf(msg, sizeof msg, "the virtual function '%.*s::%.*s' is not pure and not defined", (int)classes[i].name.n,
+                   classes[i].name.p, (int)m.name.n, m.name.p);
+          return errNoLine(msg);
+        }
       }
     // [basic.def.odr]/12: a static data member that is odr-used is defined (no diagnostic
     // required; the reference gives one). One that is not has no object; the machine still gets
@@ -17614,7 +17689,12 @@ struct Sema {
         for (u32 g = 0; g < prog.globals.n && !used; g++)
           for (u32 j = 0; j < prog.globals[g].initN && !used; j++)
             used = odrUses(prog.inits[prog.globals[g].initFrom + j].e, si.id, 0, 1000000);
-        if (used) return err("a static data member is odr-used but not defined");
+        if (used) {
+          char msg[400];
+          snprintf(msg, sizeof msg, "'%.*s::%.*s' is odr-used but not defined", (int)classes[i].name.n, classes[i].name.p,
+                   (int)si.name.n, si.name.p);
+          return errNoLine(msg);
+        }
       }
     // [expr.typeid]/1: a type_info object whose name is not in the reference yet (typeInfoObjects)
     if (typeInfoStop[0]) {
@@ -17734,53 +17814,6 @@ struct Sema {
     for (u32 i = 0; i < funs.n; i++)
       if (funs[i].fn == f) return funs[i].defined;
     return isDefined(f);
-  }
-  // The functions a typed expression calls, those it odr-uses ([basic.def.odr]/8), must be
-  // defined (/12).
-  bool exprCalls(u32 e) {
-    if (e == NONE) return true;
-    const TExpr& x = prog.exprs[e];
-    // [basic.def.odr]/4, /8: a virtual call names the function it selects, which it odr-uses unless it
-    // is pure; the others are all odr-used, as every virtual function that is not pure is (finish)
-    if ((x.kind == TK::Call || (x.kind == TK::MCall && x.vcall == 0) || x.kind == TK::Ctor || x.kind == TK::Inherited) &&
-        !calledDefined(x.fn) && implFun(x.fn) == implCallPass) {
-      const lookup::Fun& k = prog.functions[x.fn];
-      if (implCallPass) {
-        // a function the implementation's headers declare and do not define (component 12)
-        // the class by its ID only: the parser's state, which completeness reads, is gone here
-        const ClassInfo* ci = nullptr;
-        for (u32 i = 0; i < classes.n; i++)
-          if (classes[i].id == k.cls) ci = &classes[i];
-        char m[300];
-        snprintf(m, sizeof m, "a call of 'std::%.*s::%.*s', a function of the implementation's library its headers do not define (it needs the built-in hooks of typeid), is not in the reference yet",
-                 ci ? ci->name.n : 0, ci ? ci->name.p : "", k.name.n, k.name.p);
-        return err(m);
-      }
-      // [basic.def.odr]/13: a definition of an inline function odr-used is reachable from the end of the
-      // definition domain (a diagnostic is required)
-      // [dcl.constexpr]/1: a constexpr function is inline, a member function too (S51)
-      for (u32 i = 0; i < funs.n; i++)
-        if (funs[i].fn == x.fn && funs[i].isInline)
-          return err("the inline function is odr-used but not defined in the translation unit ([basic.def.odr]/13)");
-      if (constexprFn(x.fn)) return err("the inline function is odr-used but not defined in the translation unit ([basic.def.odr]/13)");
-      return err(k.tag == lookup::FunKind::Ctor     ? "a constructor is called but not defined"
-                 : k.tag == lookup::FunKind::Free ? "a function is called but not defined"
-                 : k.isStatic                     ? "a static member function is called but not defined"
-                                                  : "a member function is called but not defined");
-    }
-    if (x.kind == TK::Call || x.kind == TK::MCall || x.kind == TK::Ctor || x.kind == TK::Inherit || x.kind == TK::AllocCall)
-      for (u32 i = 0; i < x.argsN; i++)
-        if (!exprCalls(prog.args[x.argsFrom + i])) return false;
-    if (x.kind == TK::Build || x.kind == TK::PlacementNew || x.kind == TK::NewObj || x.kind == TK::NewArray)
-      for (u32 i = 0; i < x.argsN; i++)
-        if (!exprCalls(prog.inits[x.argsFrom + i].e)) return false;
-    if (x.kind == TK::Inherit || x.kind == TK::NewArray) {
-      u64 lists[2] = {x.kind == TK::Inherit ? x.value : 0, x.value2};
-      for (u64 list : lists)
-        for (u32 i = 0; i < u32(list); i++)
-          if (!exprCalls(prog.inits[u32(list >> 32) + i].e)) return false;
-    }
-    return exprCalls(placeOf(x)) && exprCalls(x.a) && exprCalls(x.b) && exprCalls(x.c);
   }
   // The subobjects at `path` of type `ty` a destructor destroys, the last constructed first
   // (mirrors DtorPlan.partsOf in Elab.lean).
@@ -17960,26 +17993,118 @@ struct Sema {
     if (prog.badArrayNewLength != NONE) seqExpr(prog.badArrayNewLength, o, 1000000);
     return true;
   }
-  bool stmtCalls(u32 id) {
-    if (id == NONE) return true;
+  // S89 (Env.dtorOf, TExpr.odrFns, TStmt.odrFns, TFun.odrFns, TGlobal.odrFns, Env.implicitDef, Env.implicitUses, odrClosure in
+  // Elab.lean): the functions odr-used in the program ([basic.def.odr]/8, /9, /12). The class by its ID only: the parser's
+  // state, which completeness reads, is gone at the end.
+  const ClassInfo* classAtEnd(ClassId id) const {
+    for (u32 i = 0; i < classes.n; i++)
+      if (classes[i].id == id) return &classes[i];
+    return nullptr;
+  }
+  // the destructor that the destruction of an object of type `t` invokes, where it is not trivial ([class.dtor]/8)
+  void dtorOfTy(TypeId t, Vec<lookup::FunId>& out) const {
+    while (types[t].kind == TyKind::Array) t = types[t].inner;
+    if (types[t].kind != TyKind::Class) return;
+    const ClassInfo* c = classAtEnd(types[t].cls);
+    if (c && !c->trivialDtor) out.push(c->dtor);
+  }
+  // the destructors of the parameters of class type of a function called ([expr.call]/7)
+  void paramDtors(lookup::FunId f, Vec<lookup::FunId>& out) const {
+    if (f.v >= prog.functions.size()) return;
+    const lookup::Fun& k = prog.functions.v[f.v];
+    if (k.tag == lookup::FunKind::Dtor) return;
+    for (u32 i = 0; i < k.params.n; i++) dtorOfTy(prog.functions.poolTy.p[k.params.from + i], out);
+  }
+  void exprOdr(u32 e, Vec<lookup::FunId>& out, u32 fuel = 1000000) {
+    if (e == NONE || fuel == 0) return;
+    const TExpr& x = prog.exprs[e];
+    if (x.kind == TK::Call || (x.kind == TK::MCall && x.vcall == 0) || x.kind == TK::Ctor || x.kind == TK::Inherited) {
+      out.push(x.fn);
+      paramDtors(x.fn, out);
+    } else if (x.kind == TK::MCall || x.kind == TK::Inherit) {
+      paramDtors(x.fn, out);
+    } else if (x.kind == TK::Temp || x.kind == TK::Extend || x.kind == TK::ThrowE || x.kind == TK::Done) {
+      dtorOfTy(TypeId(x.value), out);
+    } else if (x.kind == TK::NewArray) {
+      dtorOfTy(prog.newArrs[x.value].elem, out);
+    } else if ((x.kind == TK::DeleteObj || x.kind == TK::DeleteArray) && x.flag) {
+      out.push(x.fn);
+    } else if (x.kind == TK::DtorCall) {
+      out.push(x.fn);
+    }
+    Vec<u32> ks;
+    kidsOf(e, ks);
+    for (u32 i = 0; i < ks.n; i++) exprOdr(ks[i], out, fuel - 1);
+  }
+  void stmtOdr(u32 id, TypeId ret, Vec<lookup::FunId>& out) {
+    if (id == NONE) return;
     const TStmt& x = prog.stmts[id];
+    if (x.kind == TS::StaticInit) return;   // a block variable's initializations and destruction are its global's
     if (x.kind == TS::Block || x.kind == TS::Group || x.kind == TS::Try)
-      for (u32 i = 0; i < x.listN; i++)
-        if (!stmtCalls(prog.lists[x.listFrom + i])) return false;
-    for (u32 i = 0; i < x.dN; i++)   // S79
-      if (!stmtCalls(prog.lists[x.dFrom + i])) return false;
+      for (u32 i = 0; i < x.listN; i++) stmtOdr(prog.lists[x.listFrom + i], ret, out);
+    for (u32 i = 0; i < x.dN; i++) stmtOdr(prog.lists[x.dFrom + i], ret, out);
     if (x.kind == TS::Try)
       for (u32 i = 0; i < x.hN; i++) {
         const THandler& h = prog.handlers[x.hFrom + i];
-        for (u32 k = 0; k < h.initN; k++)
-          if (!exprCalls(prog.inits[h.initFrom + k].e)) return false;
-        for (u32 k = 0; k < h.bodyN; k++)
-          if (!stmtCalls(prog.lists[h.bodyFrom + k])) return false;
+        for (u32 k = 0; k < h.initN; k++) exprOdr(prog.inits[h.initFrom + k].e, out);
+        if (h.hasVar) dtorOfTy(h.varTy, out);
+        if (h.hasTemp) dtorOfTy(h.tempTy, out);
+        for (u32 k = 0; k < h.bodyN; k++) stmtOdr(prog.lists[h.bodyFrom + k], ret, out);
       }
-    if (x.kind == TS::Decl)
-      for (u32 i = 0; i < x.listN; i++)
-        if (!exprCalls(prog.inits[x.listFrom + i].e)) return false;
-    return exprCalls(x.e) && exprCalls(x.e2) && stmtCalls(x.s1) && stmtCalls(x.s2) && stmtCalls(x.s3);
+    if (x.kind == TS::Decl) {
+      for (u32 i = 0; i < x.listN; i++) exprOdr(prog.inits[x.listFrom + i].e, out);
+      dtorOfTy(x.ty, out);
+    }
+    exprOdr(x.e, out);
+    // [stmt.return]/3: the destructor of the result object is potentially invoked
+    if (x.kind == TS::Return && x.e != NONE) dtorOfTy(ret, out);
+    exprOdr(x.e2, out);
+    stmtOdr(x.s1, ret, out);
+    stmtOdr(x.s2, ret, out);
+    stmtOdr(x.s3, ret, out);
+  }
+  void funOdr(const TFun& f, Vec<lookup::FunId>& out) {
+    for (u32 k = 0; k < f.vinitN; k++) exprOdr(prog.inits[f.vinitFrom + k].e, out);
+    for (u32 k = 0; k < f.initN; k++) exprOdr(prog.inits[f.initFrom + k].e, out);
+    for (u32 k = 0; k < f.finishN; k++) exprOdr(prog.inits[f.finishFrom + k].e, out);
+    for (u32 k = 0; k < f.vbodyN; k++) stmtOdr(prog.lists[f.vbodyFrom + k], f.ret, out);
+    for (u32 k = 0; k < f.bodyN; k++) stmtOdr(prog.lists[f.bodyFrom + k], f.ret, out);
+  }
+  // a special member function implicitly defined where it is odr-used: not user-provided ([dcl.fct.def.default]/5)
+  bool implicitDef(lookup::FunId f) const {
+    for (u32 i = 0; i < classes.n; i++) {
+      const ClassInfo& ci = classes[i];
+      for (u32 k = 0; k < ci.cN; k++)
+        if (ctorAt(ci, k).fn == f && !ctorAt(ci, k).user && !ctorAt(ci, k).inh) return true;
+      for (u32 k = 0; k < ci.aN; k++)
+        if (assignInfos[ci.aFrom + k].fn == f && !assignInfos[ci.aFrom + k].user) return true;
+      if (ci.dtor == f && !ci.userDtor) return true;
+    }
+    return false;
+  }
+  // what the implicit definition of `f` odr-uses: its definition's functions, a destructor's subobjects' destructors
+  void implicitUses(lookup::FunId f, Vec<lookup::FunId>& out) {
+    if (!implicitDef(f)) return;
+    for (u32 i = 0; i < prog.funs.n; i++)
+      if (prog.funs[i].fn == f) funOdr(prog.funs[i], out);
+    for (u32 i = 0; i < prog.dtors.n; i++) {
+      const DtorInfo& d = prog.dtors[i];
+      const ClassInfo* c = classAtEnd(d.cls);
+      if (!c || !(c->dtor == f)) continue;
+      for (u32 q = 0; q < d.partsN; q++) dtorOfTy(types.classT(prog.dtorParts[d.partsFrom + q].cls), out);
+      for (u32 q = 0; q < d.vpartsN; q++) dtorOfTy(types.classT(prog.dtorParts[d.vpartsFrom + q].cls), out);
+    }
+  }
+  // the closure of `todo` under implicitUses, each function once, in the order found
+  void odrClosure(Vec<lookup::FunId>& todo, Vec<lookup::FunId>& seen) {
+    for (u32 i = 0; i < todo.n; i++) {
+      lookup::FunId f = todo[i];
+      bool have = false;
+      for (u32 k = 0; k < seen.n && !have; k++) have = seen[k] == f;
+      if (have) continue;
+      seen.push(f);
+      implicitUses(f, todo);
+    }
   }
 };
 

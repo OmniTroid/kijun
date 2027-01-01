@@ -2072,3 +2072,41 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
 - **Status**: CWG2570 (CD7) added /3's note with intent (a), but left [class.dtor]/9, [class.default.ctor]/4, [class.copy.ctor]/13
   and [class.copy.assign] saying (b): candidate Core issue (the CWG list, revision 121c with issues up to CWG3270, has none on it;
   checked 2027-01-01). Probes: `tests/unclear/dcl-fct-def-default-3-out-of-class-constexpr.{1,...,5}.cpp`.
+
+### [basic.def.odr]/9, [class.dtor]/14, [class.temporary]/1: is the destructor of a temporary of an unevaluated operand potentially invoked?
+
+- **Wording**: [basic.def.odr]/9: "A destructor for a class is odr-used if it is potentially invoked"; [class.dtor]/14: "A
+  destructor is potentially invoked if it is invoked or as specified in [expr.new], [stmt.return], [dcl.init.aggr],
+  [class.base.init], and [except.throw]"; [class.temporary]/1: "Even when the creation of the temporary object is unevaluated
+  ..., all the semantic restrictions shall be respected as if the temporary object had been created and later destroyed." In
+  `sizeof(S{}.v)` and `typeid(S{})` (a class that is not polymorphic, [expr.typeid]/5) no temporary is created, so nothing
+  invokes `~S`. Readings: (a) not potentially invoked, so not odr-used, as a function named in an unevaluated operand is not
+  (/8's "potentially evaluated"); (b) the "as if" of [class.temporary]/1 makes it potentially invoked, so it needs a definition.
+  [class.dtor]/14's list names no unevaluated case, and its "invoked" is not defined for an evaluation that does not happen.
+- **kijun**: (a) (MODEL.md 14's S89 [I]): the typed tree keeps nothing of an unevaluated operand, so `finish`'s closure
+  (`TExpr.odrFns`) does not see the destructor; access and deletion are still checked there (`dtorCheck`, S34's
+  `unevaluated-prvalue-destructor`). `tests/run/odr-dtor-declared-sizeof.cpp`, `-sizeof-member.cpp`, `-typeid.cpp` run.
+- **Clang** (clang version 21.1.8, `-std=c++2c -pedantic-errors`, -O0 and -O2): probes 1 to 3 link and exit 0.
+- **GCC** (g++ (GCC) 16.2.0, same flags): probes 1 to 3 link and exit 0.
+- Clang and GCC agree with each other and with kijun; a link shows only that no reference is emitted (no diagnostic is required,
+  /12). Probes: `tests/unclear/basic-def-odr-9-unevaluated-temporary.{1,2,3}.cpp`.
+- **Status**: not checked against the CWG list beyond its table of contents (no issue names it, revision 121c); a note in
+  [class.dtor]/14 or [class.temporary]/1 would settle it.
+
+### [class.dtor]/12, [basic.def.odr]/8: is a pure virtual destructor odr-used by the implicit destructor of a derived class no object of which is created?
+
+- **Wording**: [basic.def.odr]/8: "A virtual member function is odr-used if it is not pure." The implicitly declared
+  destructor of `D : B` with `virtual ~B() = 0;` is virtual and not pure, so it is odr-used and implicitly defined
+  ([class.dtor]/11), and its definition calls `B`'s destructor ([class.dtor]/13), which is then potentially invoked, odr-used
+  (/9) and needs a definition (/12). [class.dtor]/12: "If the destructor of a class is virtual and any objects of that class or
+  any derived class are created in the program, the destructor shall be defined", which suggests a virtual destructor needs a
+  definition only if objects are created. Readings: (a) the letter of /8 and /9, a definition needed whenever a derived class
+  exists; (b) /12's condition, none while no object of the class or a derived class is created.
+- **kijun**: (a) (MODEL.md 14's S89 [I]): `ill-odr-dtor-pure-virtual-unused-derived.cpp` and `ill-odr-dtor-implicit-virtual-unused.cpp`
+  (the same through a member's destructor) are ill-formed, no diagnostic required; the reference diagnoses them.
+- **Clang** (clang version 21.1.8, `-std=c++2c -pedantic-errors`, -O0 and -O2): probes 1 and 2 link and exit 0 (the virtual table of
+  `D`, and so its destructor, is emitted only where used).
+- **GCC** (g++ (GCC) 16.2.0, same flags): probes 1 and 2 link and exit 0.
+- Clang and GCC agree with each other; whether they follow (b) or merely emit nothing is not observable (no diagnostic is
+  required). Probes: `tests/unclear/class-dtor-12-pure-virtual-unused-derived.{1,2}.cpp`.
+- **Status**: candidate Core issue (not in the CWG list's table of contents, revision 121c).

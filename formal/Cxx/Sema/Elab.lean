@@ -12476,6 +12476,109 @@ def _root_.Cxx.TStmt.calls : Nat → TStmt → List Lookup.FunId
     | .tryS b hs => b.flatMap (TStmt.calls fuel) ++
       hs.flatMap fun h => h.inits.flatMap (ex ·.2) ++ h.body.flatMap (TStmt.calls fuel)
 
+/-- S89, [basic.def.odr]/9, [class.dtor]/8: the destructor that the destruction of an object of type `t` invokes, of its class
+or of the class of its elements, where it is not trivial (a trivial destructor is implicitly defined, and invokes only trivial
+destructors). -/
+def Env.dtorOf (env : Env) : Ty → List Lookup.FunId
+  | .classT id => match env.classes.find? (·.id == id) with
+    | some ci => if ci.trivialDtor then [] else [ci.dtor]
+    | none => []
+  | .array _ e _ => env.dtorOf e
+  | _ => []
+
+/-- S89: the parameter types of the function `f`, by its key in the table of functions. -/
+def Env.paramTysOf (env : Env) (f : Lookup.FunId) : List Ty :=
+  match env.fns.get? f with
+  | some (.free _ ps _ _) | some (.method _ _ ps _ _ _ _) | some (.ctor _ ps) => ps
+  | _ => []
+
+/-- S89, [basic.def.odr]/8, /9: the functions a typed expression odr-uses, in the order it names them: those it names in a call
+(`TExpr.calls`: a virtual call's final overriders are odr-used as virtual functions, /8), and the destructors it potentially
+invokes ([class.dtor]/14): of each temporary it materializes or a reference extends ([class.temporary]/4, /6), of each parameter
+of class type of a function it calls, whose destruction is in the context of the call ([expr.call]/7), of the exception object
+([except.throw]/5), of the elements of an array new-expression ([expr.new]/26), the one a delete-expression or an explicit
+destructor call invokes ([expr.delete]/6, [class.dtor]/16), and of each subobject an initialization knows to be initialized
+(`TExpr.done`: the elements of an aggregate, [dcl.init.aggr]/10, and a non-delegating constructor's subobjects,
+[class.base.init]/14). Unevaluated operands leave nothing in the tree (MODEL.md 14's S89 [I]). -/
+def _root_.Cxx.TExpr.odrFns (env : Env) : Nat → TExpr → List Lookup.FunId
+  | 0, _ => []
+  | fuel + 1, e =>
+    (match e with
+     | .call f _ _ | .mcall _ f _ _ _ _ none | .ctor _ f _ _ | .inherited _ f => f :: (env.paramTysOf f).flatMap env.dtorOf
+     | .mcall _ f _ _ _ _ (some _) | .inherit _ f _ _ _ _ _ => (env.paramTysOf f).flatMap env.dtorOf
+     | .temp t _ | .extend _ _ t _ | .throwE t _ | .done t _ => env.dtorOf t
+     | .newArray t .. => env.dtorOf t
+     | .deleteObj _ (some (_, d, _)) _ _ | .deleteArray _ (some (_, d)) _ _ | .dtorCall _ d _ _ => [d]
+     | _ => []) ++ e.kids.flatMap (TExpr.odrFns env fuel)
+
+/-- S89: the same for a statement of a function whose return type is `ret`: the destructor of each variable it declares with
+automatic storage duration ([class.dtor]/14, [stmt.dcl]/2), of a handler's variable, and of the result object of each return
+statement with an operand ([stmt.return]/3: "potentially invoked", even where the copy is elided). -/
+def _root_.Cxx.TStmt.odrFns (env : Env) (ret : Ty) : Nat → TStmt → List Lookup.FunId
+  | 0, _ => []
+  | fuel + 1, s =>
+    let ex (e : TExpr) := e.odrFns env 1000000
+    let opt (o : Option TExpr) := (o.map ex).getD []
+    let st (o : Option TStmt) := (o.map (TStmt.odrFns env ret fuel)).getD []
+    match s with
+    | .expr _ e => ex e
+    | .decl _ _ t _ inits => inits.flatMap (ex ·.2) ++ env.dtorOf t
+    | .block ss | .group ss => ss.flatMap (TStmt.odrFns env ret fuel)
+    | .ifS c t e => ex c ++ TStmt.odrFns env ret fuel t ++ st e
+    | .whileS ds c b => ds.flatMap (TStmt.odrFns env ret fuel) ++ ex c ++ TStmt.odrFns env ret fuel b
+    | .doS b c => TStmt.odrFns env ret fuel b ++ ex c
+    | .forS i ds c it b => st i ++ ds.flatMap (TStmt.odrFns env ret fuel) ++ opt c ++ opt it ++ TStmt.odrFns env ret fuel b
+    | .ret _ e => opt e ++ (if e.isSome then env.dtorOf ret else [])
+    | .switchS c _ _ b => ex c ++ TStmt.odrFns env ret fuel b
+    | .caseL _ b | .defaultL b => TStmt.odrFns env ret fuel b
+    -- a block variable's initializations and destruction are its global's (`Program.globals`)
+    | .brk | .cont | .nop | .staticInit .. => []
+    | .tryS b hs => b.flatMap (TStmt.odrFns env ret fuel) ++
+      hs.flatMap fun h => h.inits.flatMap (ex ·.2) ++ ((h.var.toList ++ h.temp.toList).flatMap (env.dtorOf ·.2)) ++
+        h.body.flatMap (TStmt.odrFns env ret fuel)
+
+/-- S89: the functions a definition odr-uses: its body's, an implicitly-defined assignment operator's assignments of virtual
+base class subobjects, and a constructor's initializations (`TFun.inits`, `vinits`, `finish`, with their `TExpr.done` steps,
+[class.base.init]/14). -/
+def _root_.Cxx.TFun.odrFns (env : Env) (f : TFun) : List Lookup.FunId :=
+  (f.vinits ++ f.inits ++ f.finish).flatMap (·.2.odrFns env 1000000) ++
+    (f.vbody ++ f.body).flatMap (TStmt.odrFns env f.ret 1000000)
+
+/-- S89: the same for a variable with static storage duration: its initialization, and its destructor, invoked at termination
+([class.dtor]/14, [basic.start.term]/1). -/
+def _root_.Cxx.TGlobal.odrFns (env : Env) (g : TGlobal) : List Lookup.FunId :=
+  g.inits.flatMap (·.2.odrFns env 1000000) ++ env.dtorOf g.ty
+
+/-- S89: a special member function that is implicitly defined where it is odr-used ([class.default.ctor]/4, [class.copy.ctor]/12,
+[class.copy.assign]/10, [class.dtor]/11): implicitly declared or defaulted on its first declaration, so not user-provided
+([dcl.fct.def.default]/5); one defaulted after its first declaration is user-provided, and defined there. An inherited
+constructor is its base class's constructor. -/
+def Env.implicitDef (env : Env) (f : Lookup.FunId) : Bool :=
+  env.classes.any fun ci => ci.ctors.any (fun c => c.fn == f && !c.user && c.inh.isNone) ||
+    ci.assigns.any (fun a => a.fn == f && !a.user) || (ci.dtor == f && !ci.userDtor)
+
+/-- S89: what the implicit definition of `f` odr-uses, if `f` is implicitly defined: the functions its definition
+(`Env.methods`: a copy constructor's or an assignment operator's, [basic.def.odr]/9's first sentence) names, and for a
+destructor those of the subobjects it destroys ([class.dtor]/13, the plan's parts). A default constructor performed in place
+(`CtorInfo.inlined`) has no definition of its own: its initializations are in the tree where it is used. -/
+def Env.implicitUses (env : Env) (f : Lookup.FunId) : List Lookup.FunId :=
+  if !env.implicitDef f then [] else
+  let defs := (env.methods.filter (·.fn == f)).flatMap (TFun.odrFns env)
+  let dtors := (env.classes.filter fun ci => ci.dtor == f && !ci.trivialDtor).flatMap fun ci =>
+    let p := env.dtorPlanOf ci
+    (p.parts.map (·.2) ++ p.vparts.map (·.2)).flatMap fun c => env.dtorOf (.classT c)
+  defs ++ dtors
+
+/-- S89, [basic.def.odr]/8, /9, /12: the functions odr-used in the program, from `roots` (what its definitions and
+initializations name, and its virtual functions that are not pure), closed under the implicit definitions of the odr-used
+special member functions that are implicitly defined (`Env.implicitUses`), in the order they are found, each once. -/
+def odrClosure (uses : Lookup.FunId → List Lookup.FunId) : Nat → List Lookup.FunId → List Lookup.FunId → List Lookup.FunId
+  | 0, _, seen => seen.reverse
+  | _ + 1, [], seen => seen.reverse
+  | fuel + 1, f :: todo, seen =>
+    if seen.contains f then odrClosure uses fuel todo seen
+    else odrClosure uses fuel (todo ++ uses f) (f :: seen)
+
 /-- The types of the exception objects the throw-expressions in a typed expression throw ([expr.throw]/2). -/
 def _root_.Cxx.TExpr.throws : Nat → TExpr → List Ty
   | 0, _ => []
@@ -12945,16 +13048,29 @@ def finish (env : Env) (prog : Program) : Except Err Program := do
     (match env.fns.get? sg.fn with | some (.free _ _ _ none) => true | _ => false)).map (·.2.fn)
   if !(main.any fun m => funs.any (·.fn == m)) then .error "no definition of 'main'"
   else
-    -- [basic.def.odr]/12: every function that is odr-used is defined (no diagnostic is
-    -- required; the reference gives one)
-    let called := (funs.flatMap fun f => (f.vbody ++ f.body).flatMap (TStmt.calls 1000000)) ++
-      prog.globals.flatMap fun g => g.inits.flatMap (·.2.calls 1000000)
+    -- [basic.def.odr]/12: every function that is odr-used is defined (no diagnostic is required; the reference gives one).
+    -- S89: the functions odr-used are those named by the potentially evaluated expressions and conversions of the program's
+    -- definitions, every one of them whether or not it is called, and of its variables' initializations, the destructors
+    -- they potentially invoke (/9), and, closed under them, what the implicit definitions of the odr-used special members
+    -- that are implicitly defined odr-use (`odrClosure`, MODEL.md 14's S89 [D]); before S89, every function named in any
+    -- function body, implicit definitions included, and every user-provided destructor (false ill-formed reports)
+    let explicitDefs := funs.filter fun f => !env.implicitDef f.fn
+    -- the default arguments of functions that are not members ([dcl.fct.default]/9: potentially evaluated expressions, whether or
+    -- not a call uses them) and the default member initializers ([class.mem.general]/15), whether or not a constructor uses them
+    let defaults := env.funs.reverse.flatMap fun (_, sg) => sg.defaults.flatMap fun d => (d.map (·.odrFns env 1000000)).getD []
+    let dmis := env.classes.reverse.flatMap fun ci => ci.members.flatMap fun m =>
+      (m.dmi.map (·.flatMap (·.2.odrFns env 1000000))).getD []
+    let roots := explicitDefs.flatMap (TFun.odrFns env) ++ prog.globals.flatMap (TGlobal.odrFns env) ++ defaults ++ dmis
+    let used := odrClosure env.implicitUses 1000000 roots []
     let isDefined (f : Lookup.FunId) : Bool := match env.funs.find? (·.2.fn == f) with
       | some (_, s) => s.defined
-      | none => env.defined.contains f
+      | none => env.defined.contains f || env.implicitDef f
+    let isDtor (f : Lookup.FunId) : Bool := match env.fns.get? f with
+      | some (.dtor _) => true
+      | _ => false
     -- [dcl.constexpr]/1: a constexpr function is inline, a member function too (S51)
     let isInline (f : Lookup.FunId) : Bool := env.funs.any (fun (_, s) => s.fn == f && s.inline) || env.constexprFn f
-    match (called.filter (!isDefined ·)).partition (!env.implFun ·) with
+    match (used.filter fun f => !isDefined f && !isDtor f).partition (!env.implFun ·) with
     -- [basic.def.odr]/13: a definition of an inline function odr-used is reachable from the end of the
     -- definition domain (a diagnostic is required)
     | (f :: _, _) =>
@@ -12966,10 +13082,13 @@ def finish (env : Env) (prog : Program) : Except Err Program := do
       let cls := (((env.fns.get? f).bind Lookup.Fun.cls?).bind fun k => (env.classes.find? (·.id == k)).map (·.name)).getD ""
       .error s!"a call of 'std::{cls}::{env.funName f}', a function of the implementation's library its headers do not define (it needs the built-in hooks of typeid), is not in the reference yet"
     | ([], []) =>
-      -- a destructor is odr-used where it is potentially invoked ([basic.def.odr]/9); here
-      -- every user-provided destructor must be defined
-      match env.classes.find? fun ci => ci.userDtor && !env.defined.contains ci.dtor with
-      | some ci => .error s!"the destructor of '{ci.name}' is declared but not defined"
+      -- [basic.def.odr]/8, /9: a destructor is odr-used where it is potentially invoked, and a virtual one that is not pure
+      -- always ([class.dtor]/14: a pure virtual one through the destructors of the classes derived from it, MODEL.md 14's
+      -- S89 [I]); only those need a definition (S89; before, every user-provided destructor)
+      let vdtors := (env.classes.filter fun ci => ci.dtorVirtual && !ci.dtorPure).map (·.dtor)
+      let used := odrClosure env.implicitUses 1000000 (used ++ vdtors) []
+      match env.classes.find? fun ci => ci.userDtor && !env.defined.contains ci.dtor && used.contains ci.dtor with
+      | some ci => .error s!"the destructor of '{ci.name}' is odr-used but not defined ([basic.def.odr]/9, /12)"
       | none =>
       -- [basic.def.odr]/8: a virtual member function is odr-used if it is not pure, so /12 needs its
       -- definition ([class.virtual]/12; no diagnostic is required, the reference gives one)
