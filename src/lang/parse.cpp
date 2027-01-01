@@ -4221,6 +4221,7 @@ struct Parser {
           pos += 2;
           // S86: `= delete ( unevaluated-string )` too (before, "expected ';'", a false ill-formed report)
           if (m.deleted && !deleteReason()) return false;
+          if (m.deleted) { m.delHas = delHas; m.delFrom = delFrom; m.delN = delN; }
         }
         m.id = lk.next();
         // a member function's event, for [namespace.udecl]/8 (State.memberFns)
@@ -4354,7 +4355,12 @@ struct Parser {
   // deleteReason in Parser.lean (S86): the optional `( unevaluated-string )` of a deleted-function-body after `= delete`
   // ([dcl.fct.def.general]/1), without an encoding-prefix ([lex.string.uneval]/1) and without numeric or conditional escape
   // sequences (/2); the caller expects the `;`.
+  // S89 (deleteText in Parser.lean): the text of the last one's unevaluated-string, in ast.text, for the diagnostics of
+  // [dcl.fct.def.delete]/2's recommended practice; `delHas` false without one.
+  bool delHas = false;
+  u32 delFrom = 0, delN = 0;
   bool deleteReason() {
+    delHas = false;
     if (!isPunct("(")) return true;
     pos++;
     if (!(pos < ts.n && ts[pos].kind == TokKind::String && isPunct(")", pos + 1)))
@@ -4364,6 +4370,10 @@ struct Parser {
       return fail("the unevaluated-string of a deleted-function-body has an encoding-prefix ([lex.string.uneval]/1)");
     if (s.escapes)
       return fail("an unevaluated-string contains a numeric-escape-sequence or a conditional-escape-sequence ([lex.string.uneval]/2)");
+    delHas = true;
+    delFrom = ast.text.n;
+    for (u32 i = 0; i + 1 < s.units.n; i++) ast.text.push(static_cast<char>(s.units[i]));
+    delN = ast.text.n - delFrom;
     pos += 2;
     return true;
   }
@@ -4630,6 +4640,7 @@ struct Parser {
           m.deleted = !m.defaulted;
           pos += 2;
           if (m.deleted && !deleteReason()) return false;
+          if (m.deleted) { m.delHas = delHas; m.delFrom = delFrom; m.delN = delN; }
           if (!expect(";")) return false;
         } else if (isPunct(";")) {
           pos++;
@@ -4682,6 +4693,7 @@ struct Parser {
           m.deleted = true;
           pos += 2;
           if (!deleteReason() || !expect(";")) return false;
+          m.delHas = delHas; m.delFrom = delFrom; m.delN = delN;
         } else if (isPunct(";")) {
           pos++;
         } else if (isPunct("{")) {
@@ -6227,6 +6239,7 @@ struct Parser {
         if (sb == 1) {
           f.hasBody = true;
           f.deleted = true;
+          f.delHas = delHas; f.delFrom = delFrom; f.delN = delN;
           f.bodyFrom = f.bodyN = 0;
         } else if (isPunct("{")) {
           // [dcl.link]/2: the declaration of a linkage-specification is a function definition too
@@ -6581,6 +6594,7 @@ struct Parser {
         if (sb < 0) return false;
         if (sb == 1) {
           f.deleted = true;
+          f.delHas = delHas; f.delFrom = delFrom; f.delN = delN;
           f.bodyFrom = f.bodyN = 0;
         } else if (!expect("{") || !body(psc, f.bodyFrom, f.bodyN)) {
           return false;
@@ -6714,6 +6728,7 @@ struct Parser {
         if (sb == 1) {
           f.hasBody = true;
           f.deleted = true;
+          f.delHas = delHas; f.delFrom = delFrom; f.delN = delN;
           f.bodyFrom = f.bodyN = 0;
         } else if (isPunct(";")) {
           pos++;

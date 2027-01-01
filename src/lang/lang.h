@@ -224,6 +224,9 @@ struct MethodDef {
   bool ctor;                 // a constructor ([class.ctor.general]/1), named by its class
   bool explicit_;            // [class.conv.ctor]/2
   bool deleted, defaulted;   // `= delete`, `= default` on this, the first declaration
+  // S89 (MethodDef.deleteText): the text of its deleted-function-body's unevaluated-string, in Ast::text, if `delHas`
+  bool delHas = false;
+  u32 delFrom = 0, delN = 0;
   u32 memInitsFrom, memInitsN;   // the ctor-initializer ([class.base.init]/1), in `memInits`
   bool dtor;                 // a destructor ([class.dtor]/1)
   bool isStatic;             // a static member function ([class.static.mfct])
@@ -488,6 +491,9 @@ struct FunDef {
   // S86: its function-body is `= default ;` ([dcl.fct.def.default]/1) or a deleted-function-body ([dcl.fct.def.delete]/1): a
   // definition (hasBody) with an empty body and no block scope (FunDef.defaulted, .deleted)
   bool defaulted = false, deleted = false;
+  // S89 (FunDef.deleteText): the text of its deleted-function-body's unevaluated-string, in Ast::text, if `delHas`
+  bool delHas = false;
+  u32 delFrom = 0, delN = 0;
 };
 
 // A using-declarator at namespace or block scope ([namespace.udecl]): its terminal name, the events

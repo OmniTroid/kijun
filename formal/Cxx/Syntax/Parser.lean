@@ -2954,6 +2954,14 @@ def deleteReason (ts : List Token) : Except Err (List Token) :=
     | _ => fail rest "the parenthesized operand of a deleted-function-body is an unevaluated-string ([dcl.fct.def.general]/1)"
   | _ => pure ts
 
+/-- S89: the text of the unevaluated-string of a deleted-function-body, from the tokens after `= delete`, for the diagnostics of
+[dcl.fct.def.delete]/2's recommended practice ("should include the text of the unevaluated-string"): its code units as
+`unevaluatedText` gives them, as the static_assert-message's; `none` without one. -/
+def deleteText (ts : List Token) : Option String :=
+  match ts with
+  | { tok := .punct "(", .. } :: { tok := .string s, .. } :: _ => some (unevaluatedText s)
+  | _ => none
+
 /-- S86: a function-body `= default ;` or a deleted-function-body `= delete ;`, `= delete ( unevaluated-string ) ;`
 ([dcl.fct.def.general]/1) after a declarator: whether it is defaulted and whether deleted, and what follows the `;`; `none`
 where the function-body is another or there is none. -/
@@ -3112,9 +3120,11 @@ def memberDeclarators (st : State) (cid : Lookup.ClassId) (fuel : Nat) (c : Bool
         else if isPunct "=" ts && isKw "default" (ts.drop 1) then (false, true, ts.drop 2)
         else (false, false, ts)
       -- S86: `= delete ( unevaluated-string )` too (before, "expected ';'", a false ill-formed report)
+      let ts0 := ts
       let ts ← if del then deleteReason ts else pure ts
       let m : MethodDef := { name := n, ret := t, retConst := topConst dc t, params := ps, const := cq, access := acc, body := none, line := line,
-                             deleted := del, defaulted := dft, static := stc, refQual := rq, id := some st.len,
+                             deleted := del, deleteText := if del then deleteText ts0 else none, defaulted := dft, static := stc,
+                             refQual := rq, id := some st.len,
                              virt := virt, pure := isPure, override := ovr, final := fin, noexcept := nx,
                              place := (out.data.length, out.nested.length), constexpr := cx }
       -- a member function's event, for [namespace.udecl]/8 (`State.memberFns`)
@@ -3448,8 +3458,8 @@ def memberSpec (st : State) (cls : String) (cid : Lookup.ClassId) (fuel : Nat) (
           let (_, ts) ← expect ";" (ts.drop 2)
           memberSpec st cls cid fuel acc { out with methods := ({ m with defaulted := true }, none) :: out.methods } ts
         else if isPunct "=" ts && isKw "delete" (ts.drop 1) then do
-          let (_, ts) ← expect ";" (← deleteReason (ts.drop 2))
-          memberSpec st cls cid fuel acc { out with methods := ({ m with deleted := true }, none) :: out.methods } ts
+          let (_, ts') ← expect ";" (← deleteReason (ts.drop 2))
+          memberSpec st cls cid fuel acc { out with methods := ({ m with deleted := true, deleteText := deleteText (ts.drop 2) }, none) :: out.methods } ts'
         else if isPunct ";" ts then memberSpec st cls cid fuel acc { out with methods := (m, none) :: out.methods } (ts.drop 1)
         else if isKw "try" ts then fail ts "a function-try-block is not in the reference yet"
         else if isPunct ":" ts || isPunct "{" ts then do
@@ -3481,8 +3491,8 @@ def memberSpec (st : State) (cls : String) (cid : Lookup.ClassId) (fuel : Nat) (
             memberSpec st cls cid fuel acc { out with methods := ({ m with defaulted := true }, none) :: out.methods } ts
           else if isPunct "=" ts && isKw "delete" (ts.drop 1) then do
             -- [dcl.fct.def.delete]/1: a deleted definition
-            let (_, ts) ← expect ";" (← deleteReason (ts.drop 2))
-            memberSpec st cls cid fuel acc { out with methods := ({ m with deleted := true }, none) :: out.methods } ts
+            let (_, ts') ← expect ";" (← deleteReason (ts.drop 2))
+            memberSpec st cls cid fuel acc { out with methods := ({ m with deleted := true, deleteText := deleteText (ts.drop 2) }, none) :: out.methods } ts'
           else if isPunct ";" ts then memberSpec st cls cid fuel acc { out with methods := (m, none) :: out.methods } (ts.drop 1)
           else if isPunct "{" ts then do
             let (_, rest) ← balanced 0 [] ts
@@ -4591,10 +4601,10 @@ def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st
         let prior := priorRef st n
         let (st, id) := declareId st n .nonType
         -- S86: a deleted definition ([dcl.fct.def.delete]/1)
-        if let some ts ← freeSpecialBody ts then
+        if let some rest ← freeSpecialBody ts then
           let f : FunDef := { line := line, ret := t, retConst := topConst dc t, name := n, params := ps, body := some [], cLinkage := true, id := some id,
-                              prior := prior, ns := nsOf st.innermostNs, nsScope := st.innermostNs.id, inline := inl, constexpr := cx, deleted := true }
-          topLevel emit st fuel (← emit out (.func f) st) braces ts
+                              prior := prior, ns := nsOf st.innermostNs, nsScope := st.innermostNs.id, inline := inl, constexpr := cx, deleted := true, deleteText := deleteText (ts.drop 2) }
+          topLevel emit st fuel (← emit out (.func f) st) braces rest
         else
         if isPunct "{" ts then do
           -- [dcl.link]/2: the declaration of a linkage-specification is a function definition too
@@ -4832,11 +4842,11 @@ def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st
           funTail ts
           if isPunct ";" ts then fail ts "a redeclaration by a qualified name that is not a definition is not in the reference yet" else
           -- S86: a deleted definition ([dcl.fct.def.delete]/1), which redeclares the function (/4 in semantic analysis)
-          if let some ts ← freeSpecialBody ts then
+          if let some rest ← freeSpecialBody ts then
             let f : FunDef := { line := line, ret := qt, retConst := topConst qc qt, name := m, params := ps, body := some [], cLinkage := inC,
                                 prior := refOf prior, ns := nsOf sc, nsScope := sc.id, qualified := true, static := stat,
-                                inline := inl, constexpr := cx, deleted := true }
-            topLevel emit (st.after nst) fuel (← emit out (.func f) (st.after nst)) braces ts
+                                inline := inl, constexpr := cx, deleted := true, deleteText := deleteText (ts.drop 2) }
+            topLevel emit (st.after nst) fuel (← emit out (.func f) (st.after nst)) braces rest
           else
           let (_, ts) ← expect "{" ts
           let (body, inner, ts) ← block (bodyScope nst psc) depthLimit [] ts
@@ -4940,11 +4950,11 @@ def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st
         let prior := priorRef st n
         let (st, id) := declareId st n .nonType
         -- S86: a deleted definition ([dcl.fct.def.delete]/1)
-        if let some ts ← freeSpecialBody ts then
+        if let some rest ← freeSpecialBody ts then
           let f : FunDef := { line := line, ret := t, retConst := topConst dc t, name := n, params := ps, body := some [],
                               cLinkage := inC, id := some id, prior := prior, ns := nsOf st.innermostNs, nsScope := st.innermostNs.id,
-                              static := stat, inline := inl, constexpr := cx, noexcept := nx, deleted := true }
-          topLevel emit st fuel (← emit out (.func f) st) braces ts
+                              static := stat, inline := inl, constexpr := cx, noexcept := nx, deleted := true, deleteText := deleteText (ts.drop 2) }
+          topLevel emit st fuel (← emit out (.func f) st) braces rest
         else
         if isPunct ";" ts then
           let f : FunDef := { line := line, ret := t, retConst := topConst dc t, name := n, params := ps, body := none,

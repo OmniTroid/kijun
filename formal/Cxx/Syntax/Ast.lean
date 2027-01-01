@@ -635,6 +635,9 @@ structure MethodDef where
   [dcl.fct.def.default]). -/
   deleted : Bool := false
   defaulted : Bool := false
+  /-- S89: the text of the unevaluated-string of its deleted-function-body, if it has one, for the diagnostics of
+  [dcl.fct.def.delete]/2's recommended practice (`Parse.deleteText`). -/
+  deleteText : Option String := none
   /-- The ctor-initializer of a constructor definition ([class.base.init]/1). -/
   memInits : List MemInit := []
   /-- A destructor ([class.dtor]/1), named `~C`. -/
@@ -723,6 +726,8 @@ structure FunDef where
   `some []` and no block scope. -/
   defaulted : Bool := false
   deleted : Bool := false
+  /-- S89: the text of the unevaluated-string of its deleted-function-body, if it has one (`Parse.deleteText`). -/
+  deleteText : Option String := none
 
 inductive TopDecl where
   | func : FunDef → TopDecl

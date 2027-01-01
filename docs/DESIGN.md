@@ -1686,7 +1686,10 @@ Where the work actually stands, and what was deliberately done out of order:
   (S85), and special member functions explicitly defaulted after their first declaration, implicitly defined where they are
   defaulted by the definitions implicitly declared ones have, with deleted definitions of functions that are not members and
   `= delete ( unevaluated-string )` (S86), and a union's padding after its active member changes and after its aggregate
-  initialization (S87), and a union's padding after its copy (S88), and so is
+  initialization (S87), and a union's padding after its copy (S88), and [basic.def.odr]/12 by odr-use (a closure of the
+  functions the definitions name and the destructors they potentially invoke, under the odr-used implicit definitions), with
+  assignment operators defaulted with the `&` ref-qualifier, the texts of deleted-function-bodies in diagnostics and
+  [dcl.fct.def.delete]/4's redefinitions (S89), and so is
   overloading of functions, member functions,
   constructors and assignment operators (S3, S4); templates are not.
 - Step 1 is built for what the subset uses (S6):

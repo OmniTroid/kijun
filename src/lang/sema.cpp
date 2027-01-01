@@ -625,6 +625,9 @@ struct FunSig {
   bool isConstexpr = false;
   // S86: defined as deleted ([dcl.fct.def.delete]/1) by its first declaration (/4), kept by its redeclarations (FunSig.deleted)
   bool deleted = false;
+  // S89: the text of its deleted-function-body's unevaluated-string, in Ast::text, if `delHas` ([dcl.fct.def.delete]/2)
+  bool delHas = false;
+  u32 delFrom = 0, delN = 0;
 };
 // What a function's body declares that has a name relative to the function (<local-name>, Itanium C++
 // ABI 5.1.7; [class.local]/1, [stmt.dcl]/3): a class or an enumeration whose declaration inhabits one of
@@ -682,6 +685,9 @@ struct MethodInfo {
   bool virt = false, pure = false, final_ = false;
   bool retConst = false;     // its return type is const-qualified (FunDef::retConst)
   bool isConstexpr = false;  // declared `constexpr` ([dcl.constexpr]/2; MethodInfo.constexpr, S51)
+  // S89: the text of its deleted-function-body's unevaluated-string, in Ast::text, if `delHas` ([dcl.fct.def.delete]/2)
+  bool delHas = false;
+  u32 delFrom = 0, delN = 0;
 };
 // A virtual function of a class or of one of its base classes ([class.virtual]/1), with what
 // overriding asks of its declaration (/2, /4, /7, /8, /17; its key in the table of functions), and its
@@ -845,6 +851,10 @@ struct CtorInfo {
   bool planOk = false, omits = false;
   u32 fullFrom = 0, fullN = 0, subFrom = 0, subN = 0, msgFrom = 0;
   bool isConstexpr = false;  // declared `constexpr` ([dcl.constexpr]/2; CtorInfo.constexpr, S51)
+  // S89: the text of its deleted-function-body's unevaluated-string, in Ast::text, if `delHas` ([dcl.fct.def.delete]/2)
+  bool delHas = false;
+  u32 delFrom = 0, delN = 0;
+  bool declared = false;   // S89: declared in the member-specification (CtorInfo.declared)
 };
 // An assignment operator of a class ([over.assign], [class.copy.assign]), declared by the
 // program or implicitly.
@@ -866,6 +876,10 @@ struct AssignInfo {
   bool inlined = true;
   bool retConst = false;   // its return type is const-qualified (FunDef::retConst)
   bool isConstexpr = false;  // declared `constexpr` ([dcl.constexpr]/2; AssignInfo.constexpr, S51)
+  // S89: the text of its deleted-function-body's unevaluated-string, in Ast::text, if `delHas` ([dcl.fct.def.delete]/2)
+  bool delHas = false;
+  u32 delFrom = 0, delN = 0;
+  bool declared = false;   // S89: declared in the member-specification (CtorInfo.declared)
 };
 // A declaration the search for `operator=` in the scope of a class finds ([over.match.oper]/3,
 // [class.member.lookup]; AssignCand in Elab.lean): an assignment operator (an index in Sema::assignInfos),
@@ -914,6 +928,9 @@ struct ClassInfo {
   // Its destructor is deleted ([dcl.fct.def.delete], [class.dtor]/7), and the access of its
   // declaration ([class.access.general]/1; public if implicitly declared, [class.dtor]/2).
   bool dtorDeleted = false;
+  bool dtorDelHas = false;   // S89: its deleted destructor's unevaluated-string, in Ast::text
+  bool dtorDeclared = false;   // S89: its member-specification declares its destructor
+  u32 dtorDelFrom = 0, dtorDelN = 0;
   Access dtorAccess = Access::Public;
   // Its assignment operators, the implicitly declared ones included ([class.copy.assign]/2, /4),
   // in Sema::assignInfos.
@@ -1260,6 +1277,21 @@ struct Sema {
       snprintf(diag.msg, sizeof diag.msg, "line %u: %s", line, msg);
     }
     return false;
+  }
+  // S89 (redefinedInClass in Elab.lean): a definition outside its class of a special member function its first declaration in
+  // the class defines as defaulted or deleted ([basic.def.odr]/1, [dcl.fct.def.delete]/4)
+  bool redefinedInClass(const char* pre, Str n) {
+    char m[400];
+    snprintf(m, sizeof m, "redefinition of '%s%.*s': its first declaration in the class defines it as defaulted or deleted ([basic.def.odr]/1, [dcl.fct.def.delete]/4)", pre, (int)n.n, n.p);
+    return err(m);
+  }
+  // S89 (withReason in Elab.lean): the message of a selected or potentially invoked deleted function, with the text of its
+  // deleted-function-body's unevaluated-string after it ([dcl.fct.def.delete]/2's recommended practice)
+  char delBuf[900];
+  const char* withReason(const char* msg, bool has, u32 from, u32 n) {
+    if (!has) return msg;
+    snprintf(delBuf, sizeof delBuf, "%s: %.*s", msg, (int)n, ast.text.p + from);
+    return delBuf;
   }
 
   // A message of the program at no line, as the reference's end-of-translation messages (finish in Elab.lean).
@@ -1988,7 +2020,7 @@ struct Sema {
     }
     if (m.deleted) {
       snprintf(nm, sizeof nm, "the member function '%s' is deleted", n);   // [dcl.fct.def.delete]/2
-      return done(err(nm));
+      return done(err(withReason(nm, m.delHas, m.delFrom, m.delN)));
     }
     // /10: a rewritten operator== returns cv bool
     if (sel.rw.rewritten && !types.isBasic(m.ret, Basic::Bool))
@@ -2490,7 +2522,7 @@ struct Sema {
     if (types[t].kind != TyKind::Class) return true;
     const ClassInfo* ci = classById(types[t].cls);
     if (!ci || noNarrowing) return true;
-    if (ci->dtorDeleted) return err("the destructor of the class is deleted");
+    if (ci->dtorDeleted) return err(withReason("the destructor of the class is deleted", ci->dtorDelHas, ci->dtorDelFrom, ci->dtorDelN));
     if (!specialOk(ci->id, ci->dtorAccess)) return err("the destructor of the class is private or protected");
     return true;
   }
@@ -2622,6 +2654,7 @@ struct Sema {
       for (u32 i = 0; i < m.paramsN; i++) methodParams.push(ast.params[m.paramsFrom + i].ty);
       mi.retConst = m.retConst;
       mi.isConstexpr = m.isConstexpr;
+      mi.delHas = m.delHas; mi.delFrom = m.delFrom; mi.delN = m.delN;
       mi.virt = m.virt;
       for (u32 b = 0; b < d.nbases && !mi.virt; b++)
         if (const ClassInfo* bci = classById(d.bases[b]))
@@ -2736,6 +2769,16 @@ struct Sema {
     return c && c->constDefault;
   }
   // Default-initialization of an object of the type calls a deleted constructor.
+  // Env.defaultText: the message for the deleted default constructor of the class of `ty` (or of its elements), with the text of
+  // its deleted-function-body's unevaluated-string (S89)
+  bool errDefault(const char* msg, TypeId ty) {
+    while (types[ty].kind == TyKind::Array) ty = types[ty].inner;
+    const ClassInfo* c = types[ty].kind == TyKind::Class ? classById(types[ty].cls) : nullptr;
+    for (u32 k = 0; c && k < c->cN; k++)
+      if (ctorAt(*c, k).paramsN == 0 && ctorAt(*c, k).deleted)
+        return err(withReason(msg, ctorAt(*c, k).delHas, ctorAt(*c, k).delFrom, ctorAt(*c, k).delN));
+    return err(msg);
+  }
   bool defaultDeleted(TypeId ty) const {
     const ClassInfo* c = clsOf(scalarOf(ty));
     return c && c->defaultDeleted;
@@ -3334,7 +3377,7 @@ struct Sema {
     if (ch.kind == Choice::None) return err("no constructor of the class can copy this object");
     if (ch.kind == Choice::Ambiguous) return err("the choice of constructor is ambiguous");  // [over.match.best.general]/3
     const CtorInfo c = ctorAt(ci, ch.k);
-    if (c.deleted) return err("the selected constructor is deleted");  // [dcl.fct.def.delete]/2
+    if (c.deleted) return err(withReason("the selected constructor is deleted", c.delHas, c.delFrom, c.delN));  // [dcl.fct.def.delete]/2
     if (!ctorAccessOk(ci, c)) return err(ctorAccessMessage(c));
     if (c.paramsN != 1) return err("internal: a copy by a constructor");
     if (c.inh) {
@@ -3545,7 +3588,7 @@ struct Sema {
     // then the default constructor, which must not be deleted
     if (!checkTy(ty) || !prvalueOk(ty)) return false;   // [basic.lval]/9
     if (!complete(ty)) return err("the type is incomplete");
-    if (defaultDeleted(ty)) return err("the default constructor of the class is deleted");
+    if (defaultDeleted(ty)) return errDefault("the default constructor of the class is deleted", ty);
     if (types.isBasic(ty, Basic::Void)) return err("void() is not in the reference yet");
     if (isClass(ty)) {
       const ClassInfo c = *clsOf(ty);
@@ -3770,7 +3813,7 @@ struct Sema {
       if (!conv(ctorParam(c, i), i, v)) return false;
       vs.push(v);
     }
-    if (c.deleted) return err("the selected constructor is deleted");  // [dcl.fct.def.delete]/2
+    if (c.deleted) return err(withReason("the selected constructor is deleted", c.delHas, c.delFrom, c.delN));  // [dcl.fct.def.delete]/2
     if (!ctorAccessOk(ci, c)) return err(ctorAccessMessage(c));  // [class.access.base]/5
     if (ctx == Ctx::ListCopy && c.explicit_) return err("copy-list-initialization selects an explicit constructor");  // [over.match.list]/1
     return true;
@@ -4076,7 +4119,7 @@ struct Sema {
     const AssignCand c = assignAt(ci, chosen);
     const AssignInfo a = assignInfos[c.a];
     if (a.deleted) {
-      bad = "the selected assignment operator is deleted";   // [dcl.fct.def.delete]/2
+      bad = withReason("the selected assignment operator is deleted", a.delHas, a.delFrom, a.delN);   // [dcl.fct.def.delete]/2
       return true;
     }
     // [class.access.base]/5, [class.protected]/1: the object of an assignment of a base class
@@ -4958,7 +5001,10 @@ struct Sema {
     // the access of the selected function ([class.access.general]/4, [class.access.base]/5, /6),
     // applied to the using-declarator if one named it
     if (!memberOkIn(sel.homesFrom, sel.homesN, desig, m.isStatic || !obj ? ClassId{} : oc)) return done(named("'", "' is a private or protected member"));
-    if (m.deleted) return done(named("the member function '", "' is deleted"));   // [dcl.fct.def.delete]/2
+    if (m.deleted) {   // [dcl.fct.def.delete]/2
+      snprintf(nm, sizeof nm, "the member function '%.*s' is deleted", (int)n.n, n.p);
+      return done(err(withReason(nm, m.delHas, m.delFrom, m.delN)));
+    }   // [dcl.fct.def.delete]/2
     // [expr.call]/15: a prvalue result has a complete type
     if (isClass(m.ret) && !complete(m.ret)) return done(named("'", "' returns an incomplete class type"));
     // [expr.call]/7: no parameter of abstract class type; [basic.lval]/9: nor a prvalue result
@@ -5096,7 +5142,8 @@ struct Sema {
       }
       const ClassInfo* ci = classById(dc);
       if (!ci) return err("the destructor of an incomplete class is called");
-      if (ci->dtorDeleted) return err("the destructor called is deleted ([class.dtor]/14, [dcl.fct.def.delete]/2)");
+      if (ci->dtorDeleted)
+        return err(withReason("the destructor called is deleted ([class.dtor]/14, [dcl.fct.def.delete]/2)", ci->dtorDelHas, ci->dtorDelFrom, ci->dtorDelN));
       if (!memberOk(dc, ci->dtorAccess, dc, oc))
         return err("the destructor called is private or protected ([class.dtor]/14, [class.access.base]/5, [class.protected]/1)");
       u32 oe = obj.e;
@@ -8045,6 +8092,7 @@ struct Sema {
                     classFns[fnsFrom + k], m.id};
       mi.retConst = m.retConst;
       mi.isConstexpr = m.isConstexpr;
+      mi.delHas = m.delHas; mi.delFrom = m.delFrom; mi.delN = m.delN;
       mi.virt = m.virt;
       mi.pure = m.pure;
       mi.final_ = m.final_;
@@ -8179,6 +8227,8 @@ struct Sema {
     // [class.dtor]/4: one destructor; /2: else one implicitly declared
     u32 nDtor = 0;
     bool userDtor = false, dtorDeclDeleted = false, dtorConstexpr = false;
+    bool dtorDelHas = false;   // S89: its deleted destructor's unevaluated-string
+    u32 dtorDelFrom = 0, dtorDelN = 0;
     Access dtorAccess = Access::Public;
     for (u32 k = 0; k < d.methodsN; k++) {
       const MethodDef& m = ast.methods[d.methodsFrom + k];
@@ -8188,7 +8238,7 @@ struct Sema {
       if (++nDtor > 1) return err("a destructor is declared twice");   // [class.mem.general]/8
       // user-provided: not defaulted or deleted on its first declaration ([dcl.fct.def.default]/5)
       if (!m.defaulted && !m.deleted) userDtor = true;
-      if (m.deleted) dtorDeclDeleted = true;
+      if (m.deleted) { dtorDeclDeleted = true; dtorDelHas = m.delHas; dtorDelFrom = m.delFrom; dtorDelN = m.delN; }
       dtorAccess = m.access;
     }
     // [class.virtual]/2: the destructor, declared or implicitly declared, corresponds to the
@@ -8328,7 +8378,9 @@ struct Sema {
             (o.rq == m.rq || o.rq < 0 || m.rq < 0))
           return err("an assignment operator is declared twice");
       }
-      if (m.defaulted && m.rq >= 0) return err("a defaulted assignment operator with a ref-qualifier is not in the reference yet");
+      // [dcl.fct.def.default]/2: an explicitly defaulted assignment operator may have the `&` ref-qualifier, not `&&` (S89)
+      if (m.defaulted && m.rq == 1)
+        return err("a defaulted assignment operator has the ref-qualifier '&&', which the implicitly declared one does not have ([dcl.fct.def.default]/2: it may have '&')");
       // [dcl.fct.def.default]/2: a defaulted copy assignment operator has the type of the implicit
       // one, `X& (const X&)`, but for a parameter `X&`
       if (m.defaulted && !(m.ret == types.ref(false, cty) && !m.c && (pt == types.ref(true, cty) || pt == types.ref(false, cty))))
@@ -8578,6 +8630,8 @@ struct Sema {
       if (const ClassInfo* mc = clsOf(scalarOf(ms[k].ty)); mc && ms[k].anon && mc->dtorDeleted) unionDtorDeleted = true;
     }
     ci.dtorDeleted = dtorDeclDeleted || (!userDtor && (subDtorUnusable || unionDtorDeleted));
+    ci.dtorDelHas = dtorDelHas; ci.dtorDelFrom = dtorDelFrom; ci.dtorDelN = dtorDelN;
+    ci.dtorDeclared = nDtor > 0;
     ci.dtorAccess = dtorAccess;
     // [class.dtor]/13, /14: checked where a user-provided destructor is defined (S86; ClassInfo.dtorDestroysUnusable)
     ci.dtorDestroysUnusable = destroyedUnusable;
@@ -8614,6 +8668,8 @@ struct Sema {
       CtorInfo c{methodParams.n, m.paramsN, m.explicit_, m.deleted, m.access, isCopyParams(m), !m.defaulted && !m.deleted,
                  classFns[fnsFrom + k]};
       c.isConstexpr = m.isConstexpr;
+      c.delHas = m.delHas; c.delFrom = m.delFrom; c.delN = m.delN;
+      c.declared = true;
       for (u32 i = 0; i < m.paramsN; i++) methodParams.push(ast.params[m.paramsFrom + i].ty);
       if (m.defaulted) {
         c.inlined = m.paramsN == 0 || ci.trivialCopy;
@@ -8692,6 +8748,8 @@ struct Sema {
       AssignInfo a{pt, m.ret, m.c, m.access, m.deleted, isCopyParam(pt), false, !m.deleted && !m.defaulted, m.rq,
                    classFns[fnsFrom + k], m.deleted};
       a.retConst = m.retConst;
+      a.delHas = m.delHas; a.delFrom = m.delFrom; a.delN = m.delN;
+      a.declared = true;
       a.isConstexpr = m.isConstexpr;
       if (m.defaulted) {
         // [dcl.fct.def.default]/2: `const X&` where the implicit one takes `X&` defines it as deleted
@@ -12346,6 +12404,7 @@ struct Sema {
     lookup::FunId fn;
     bool declCx = false;   // whether its declaration in the class is declared `constexpr`
     if (dtor) {
+      if (!ci.userDtor && ci.dtorDeclared) return redefinedInClass("~", ci.name);   // S89: [basic.def.odr]/1
       if (!ci.userDtor) return err("no destructor is declared in the class");  // [dcl.meaning.general]/3
       fn = ci.dtor;
       declCx = ci.dtorConstexpr;
@@ -12361,6 +12420,13 @@ struct Sema {
           declCx = ck.isConstexpr;
         }
       }
+      for (u32 k = 0; k < ci.cN && fn.v == NONE; k++) {
+        const CtorInfo& ck = ctorAt(ci, k);
+        if (!ck.declared || ck.paramsN != paramsN) continue;
+        bool same = true;
+        for (u32 i = 0; same && i < paramsN; i++) same = ctorParam(ck, i) == ast.params[paramsFrom + i].ty;
+        if (same) return redefinedInClass("", ci.name);   // S89: [basic.def.odr]/1
+      }
       if (fn.v == NONE) return err("no constructor with these parameters is declared in the class");  // [dcl.meaning.general]/3
     }
     if (!ctor && !dtor && name == Str("operator=")) {
@@ -12373,6 +12439,11 @@ struct Sema {
           declCx = a.isConstexpr;
           found = true;
         }
+      }
+      for (u32 k = 0; k < ci.aN && !found; k++) {
+        const AssignInfo& a = assignInfos[ci.aFrom + k];
+        if (a.declared && paramsN == 1 && a.param == ast.params[paramsFrom].ty && a.c == c && a.rq == rq)
+          return redefinedInClass("", Str("operator="));   // S89: [basic.def.odr]/1
       }
       if (!found) return err("no assignment operator with these parameters is declared in the class");   // [dcl.meaning.general]/3
     }
@@ -12449,7 +12520,9 @@ struct Sema {
         if (paramsN != 1) return notSpecial();
         TypeId p = ast.params[paramsFrom].ty;
         if (!(p == cty || p == types.ref(true, cty) || p == types.ref(false, cty))) return notSpecial();
-        if (rq >= 0) return err("a defaulted assignment operator with a ref-qualifier is not in the reference yet");
+        // [dcl.fct.def.default]/2: it may have the `&` ref-qualifier, not `&&` (S89)
+        if (rq == 1)
+          return err("a defaulted assignment operator has the ref-qualifier '&&', which the implicitly declared one does not have ([dcl.fct.def.default]/2: it may have '&')");
         if (!(ret == types.ref(false, cty) && !c && (p == types.ref(true, cty) || p == types.ref(false, cty))))
           return err("a defaulted assignment operator does not have the type of the implicitly declared one ([dcl.fct.def.default]/2)");
         bool pc = p == types.ref(true, cty);
@@ -12793,7 +12866,7 @@ struct Sema {
       // [class.default.ctor]/2, [dcl.fct.def.delete]/2: the implicit default constructor of a base
       // class subobject, which does not initialize its virtual base classes, may still be deleted by
       // one of them (dmiInits in Elab.lean)
-      if (sub && c.defaultDeleted) return err("the default constructor of the class is deleted");
+      if (sub && c.defaultDeleted) return errDefault("the default constructor of the class is deleted", ty);
       return true;
     }
     // default-initialization calls the default constructor, selected by overload resolution
@@ -13697,7 +13770,8 @@ struct Sema {
       if (ctorAt(c, i).paramsN == 0) { k = i; count++; }
     if (count == 0) return err("the class has no default constructor");
     if (count > 1) return err("the class has several default constructors");
-    if (ctorAt(c, k).deleted) return err("the default constructor of the class is deleted");
+    if (ctorAt(c, k).deleted)
+      return err(withReason("the default constructor of the class is deleted", ctorAt(c, k).delHas, ctorAt(c, k).delFrom, ctorAt(c, k).delN));
     if (!ctorAccessOk(c, ctorAt(c, k)))
       return err(ctorAt(c, k).inh ? ctorAccessMessage(ctorAt(c, k)) : "the default constructor of the class is private or protected");
     return true;
@@ -13964,7 +14038,7 @@ struct Sema {
     if (funs[fi].deleted) {
       char dm[300];
       snprintf(dm, sizeof dm, "the function '%.*s' is deleted", (int)funs[fi].name.n, funs[fi].name.p);
-      return done(err(dm));
+      return done(err(withReason(dm, funs[fi].delHas, funs[fi].delFrom, funs[fi].delN)));
     }
     // [expr.call]/15: a prvalue result has a complete type
     if (isClass(ret) && !complete(ret)) return done(err("the function returns an incomplete class type"));
@@ -14130,7 +14204,7 @@ struct Sema {
   // without a new-initializer, else direct-initialization by it.
   bool newInitsOf(const Expr& x, TypeId ty, bool& zero, Vec<TInit>& v) {
     if (x.b == NONE) {
-      if (defaultDeleted(ty)) return err("the default constructor of the allocated type of the new-expression is deleted ([dcl.init.general]/7, [class.default.ctor]/2)");
+      if (defaultDeleted(ty)) return errDefault("the default constructor of the allocated type of the new-expression is deleted ([dcl.init.general]/7, [class.default.ctor]/2)", ty);
       if (x.tyConst && !constDefault(ty))
         return err("a new-expression default-initializes a const object whose type is not const-default-constructible ([dcl.init.general]/7)");
       return dmiInits(ty, Path(), v);
@@ -14242,7 +14316,8 @@ struct Sema {
       ClassId id = types[t].cls;
       const ClassInfo* ci = classById(id);
       if (!ci) return err("the object being deleted has incomplete class type at the point of deletion ([expr.delete]/4)");
-      if (ci->dtorDeleted) return err("the destructor the delete-expression invokes is deleted ([expr.delete]/5, [class.dtor]/14, [dcl.fct.def.delete]/2)");
+      if (ci->dtorDeleted)
+        return err(withReason("the destructor the delete-expression invokes is deleted ([expr.delete]/5, [class.dtor]/14, [dcl.fct.def.delete]/2)", ci->dtorDelHas, ci->dtorDelFrom, ci->dtorDelN));
       if (!specialOk(id, ci->dtorAccess))
         return err("the destructor the delete-expression invokes is not accessible from the point where it appears ([expr.delete]/5, [class.dtor]/14, [class.access.base]/5)");
       prog.exprs[e].flag = true;
@@ -14609,7 +14684,8 @@ struct Sema {
       ClassId id = types[scalarOf(t)].cls;
       const ClassInfo* ci = classById(id);
       if (!ci) return err("the object being deleted has incomplete class type at the point of deletion ([expr.delete]/4)");
-      if (ci->dtorDeleted) return err("the destructor the delete-expression invokes is deleted ([expr.delete]/5, [class.dtor]/14, [dcl.fct.def.delete]/2)");
+      if (ci->dtorDeleted)
+        return err(withReason("the destructor the delete-expression invokes is deleted ([expr.delete]/5, [class.dtor]/14, [dcl.fct.def.delete]/2)", ci->dtorDelHas, ci->dtorDelFrom, ci->dtorDelN));
       if (!specialOk(id, ci->dtorAccess))
         return err("the destructor the delete-expression invokes is not accessible from the point where it appears ([expr.delete]/5, [class.dtor]/14, [class.access.base]/5)");
       prog.exprs[e].flag = true;
@@ -15689,7 +15765,7 @@ struct Sema {
     if (isClass(ty)) {
       const ClassInfo* ci = clsOf(ty);
       if (!ci) return err("the class is incomplete here");
-      if (ci->defaultDeleted) return err("the default constructor of the class is deleted");
+      if (ci->defaultDeleted) return errDefault("the default constructor of the class is deleted", ty);
       u32 before = out.n;
       if (!dmiInits(ty, path, out, false, false)) return false;
       if (wholeIn(out, before, path.n)) return true;
@@ -15789,7 +15865,7 @@ struct Sema {
       }
       if (in.n == 0) {
         // [dcl.init.general]/9: value-initialization
-        if (ci->defaultDeleted) return err("the default constructor of the class is deleted");
+        if (ci->defaultDeleted) return errDefault("the default constructor of the class is deleted", ty);
         if (!dmiInits(ty, path, out, false, sub)) return false;
         zeroed();
         // S83: its zero-initialization marked (markZero)
@@ -16278,7 +16354,11 @@ struct Sema {
     if (d.init == NONE) {
       // [dcl.init.general]/6: default-initialization of a class calls its default constructor,
       // which must not be deleted ([class.default.ctor]/2)
-      if (defaultDeleted(ty)) return err("the default constructor is deleted");
+      if (defaultDeleted(ty)) {
+        char dm[300];
+        snprintf(dm, sizeof dm, "the default constructor for '%.*s' is deleted", (int)d.name.n, d.name.p);
+        return errDefault(dm, ty);
+      }
       // [dcl.init.general]/7: a const object needs a const-default-constructible type
       if ((isArray(ty) ? types[ty].c : d.c) && !constDefault(ty)) return err("a const variable needs an initializer");
       // the default member initializers of its members and of theirs ([class.base.init]/9)
@@ -17481,6 +17561,7 @@ struct Sema {
         s.isInline = f.isInline || f.isConstexpr || f.deleted;
         s.isConstexpr = f.isConstexpr;
         s.deleted = f.deleted;
+        s.delHas = f.delHas; s.delFrom = f.delFrom; s.delN = f.delN;
         // [except.spec]/2: `noexcept` (only the implementation's <new> has it on a function that is not a member, S62)
         if (f.noexcept_ && !isNothrow(fid)) nothrowFns.push(fid);
         funs.push(s);

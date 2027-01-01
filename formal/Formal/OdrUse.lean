@@ -12,7 +12,12 @@ import Cxx.Translate
   functions it required only in implicit definitions that are not odr-used (S89's false ill-formed reports) no longer do.
 - `dtorOf_trivial`, `dtorOf_scalar`: a class whose destructor is trivial, or a type that is no class, adds no destructor.
 - `implicitUses_user`: a function that is not implicitly defined (user-provided, or not a special member) adds nothing beyond its
-  own definition, which is a root. -/
+  own definition, which is a root.
+- `icsObject_lref_rvalue`: the implicit object parameter of an assignment operator with the `&` ref-qualifier, the record of one
+  explicitly defaulted with it keeps (S89, [dcl.fct.def.default]/2), binds no rvalue object ([over.match.funcs.general]/5):
+  `S{} = b` has no viable candidate for it.
+- `deleteText_string`, `deleteText_nil`, `withReason_none`, `withReason_some`: the text of a deleted-function-body's
+  unevaluated-string is its `unevaluatedText`, and a message without one is the message before S89. -/
 namespace Cxx
 namespace Elab
 
@@ -165,5 +170,26 @@ theorem stmt_calls_sub_odrFns (env : Env) (ret : Ty) :
       | none => simp at h
       | some e => simp only [List.mem_append, Option.map, Option.getD] at h ⊢; exact Or.inl (ce _ f h)
 
+theorem icsObject_lref_rvalue (env : Env) (x : Lookup.ClassId) (obj : R) (h : obj.cat ≠ .lvalue) :
+    icsObject env x false (some false) obj = none := by
+  have hb : (obj.cat != .lvalue) = true := by
+    cases hc : obj.cat <;> first | (exact absurd hc h) | rfl
+  unfold icsObject
+  split
+  · simp only [hb]
+    split <;> simp
+  · rfl
+
+theorem withReason_none (m : String) : withReason m none = m := rfl
+
+theorem withReason_some (m t : String) : withReason m (some t) = s!"{m}: {t}" := rfl
+
 end Elab
+
+open Parse in
+theorem deleteText_string (s : Lex.StrLit) (l l' : Nat) (rest : List Lex.Token) :
+    deleteText ({ tok := .punct "(", line := l } :: { tok := .string s, line := l' } :: rest) = some (unevaluatedText s) := rfl
+
+open Parse in
+theorem deleteText_nil : deleteText [] = none := rfl
 end Cxx

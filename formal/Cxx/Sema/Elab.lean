@@ -1271,6 +1271,8 @@ structure MethodInfo where
   access : Access
   /-- Defined as deleted ([dcl.fct.def.delete]). -/
   deleted : Bool := false
+  /-- S89: the text of its deleted-function-body's unevaluated-string, for the diagnostics ([dcl.fct.def.delete]/2). -/
+  deleteText : Option String := none
   /-- A static member function ([class.static.mfct]): it has no `this`. -/
   static : Bool := false
   /-- Its ref-qualifier: `some false` for `&`, `some true` for `&&` ([dcl.fct]/1). -/
@@ -1463,9 +1465,14 @@ structure Inherited where
 
 /-- A constructor ([class.ctor]), declared by the program or implicitly. -/
 structure CtorInfo where
+  /-- S89: declared in the member-specification ([class.mem.general]/1), so a definition outside the class of one defaulted or
+  deleted there is a redefinition (`Env.methodKey`). -/
+  declared : Bool := false
   params : List Ty
   explicit : Bool := false
   deleted : Bool := false
+  /-- S89: the text of its deleted-function-body's unevaluated-string, for the diagnostics ([dcl.fct.def.delete]/2). -/
+  deleteText : Option String := none
   /-- The function it is ([basic.link]/8). -/
   fn : Lookup.FunId := ⟨0⟩
   /-- Performed without a definition, where it is used: a deleted one, or one implicitly declared
@@ -1488,6 +1495,9 @@ structure CtorInfo where
 /-- An assignment operator of a class ([over.assign], [class.copy.assign]), declared by the
 program or implicitly. -/
 structure AssignInfo where
+  /-- S89: declared in the member-specification ([class.mem.general]/1), so a definition outside the class of one defaulted or
+  deleted there is a redefinition (`Env.methodKey`). -/
+  declared : Bool := false
   /-- The type of its one non-object parameter. The implicitly declared move assignment
   operator takes `X&&` (/4), which the subset has no type for: it is `X` with `move`. -/
   param : Ty
@@ -1499,6 +1509,8 @@ structure AssignInfo where
   refQual : Option Bool := none
   access : Access := .pub
   deleted : Bool := false
+  /-- S89: the text of its deleted-function-body's unevaluated-string, for the diagnostics ([dcl.fct.def.delete]/2). -/
+  deleteText : Option String := none
   /-- A copy assignment operator ([class.copy.assign]/1). -/
   copy : Bool := false
   /-- The implicitly declared move assignment operator `X& operator=(X&&)` (/4, /5). -/
@@ -1583,6 +1595,10 @@ structure ClassInfo where
   /-- Its destructor is deleted ([dcl.fct.def.delete], [class.dtor]/7), and the access of its
   declaration ([class.access.general]/1; public if implicitly declared, [class.dtor]/2). -/
   dtorDeleted : Bool := false
+  /-- S89: the text of its deleted destructor's unevaluated-string ([dcl.fct.def.delete]/2). -/
+  dtorDeleteText : Option String := none
+  /-- S89: its member-specification declares its destructor (`Env.methodKey`). -/
+  dtorDeclared : Bool := false
   dtorAccess : Access := .pub
   layout : ClassLayout
   /-- [dcl.init.aggr]/1: no private or protected direct non-static data members. -/
@@ -1684,6 +1700,8 @@ structure FunSig where
   /-- S86: defined as deleted ([dcl.fct.def.delete]/1), which only its first declaration can be (/4): a construct that
   designates it, other than to declare it, is ill-formed (/2); kept by its redeclarations (`FunSig.redeclared`). -/
   deleted : Bool := false
+  /-- S89: the text of its deleted-function-body's unevaluated-string, for the diagnostics ([dcl.fct.def.delete]/2). -/
+  deleteText : Option String := none
 
 /-- [dcl.link]/5: the language linkage a declaration in a linkage-specification (`inSpec`) gives a
 function: C language linkage only if its name has external linkage (`internal` false). -/
@@ -2216,10 +2234,16 @@ structure R where
 
 def err {α : Type} (env : Env) (msg : String) : Except Err α := .error s!"line {env.line}: {msg}"
 
+/-- S89, [dcl.fct.def.delete]/2's recommended practice ("The resulting diagnostic message should include the text of the
+unevaluated-string"): the message for a selected or potentially invoked deleted function, with that text after it. -/
+def withReason (msg : String) : Option String → String
+  | some t => s!"{msg}: {t}"
+  | none => msg
+
 /-- S86: [dcl.fct.def.delete]/2: a call that selects a deleted function that is not a member is ill-formed (in an unevaluated operand
 too, its note); one that selects another is not affected, whatever else the overload set holds. -/
 def Env.selectedOk (env : Env) (sig : FunSig) (n : String) : Except Err Unit :=
-  if sig.deleted then err env s!"the function '{n}' is deleted" else pure ()
+  if sig.deleted then err env (withReason s!"the function '{n}' is deleted" sig.deleteText) else pure ()
 
 /-- [expr.type]/2: the const of a prvalue whose type is initially `const t` (`c`): kept for a class type,
 dropped for the other types (non-class, non-array; the subset has no prvalue of array type). -/
@@ -2414,6 +2438,13 @@ def ClassInfo.assignSet (ci : ClassInfo) : List AssignCand :=
 /-- A class, if it is complete here ([class.mem.general]/8), with what analysis recorded of it. -/
 def Env.cls? (env : Env) (id : ClassId) : Option ClassInfo :=
   if env.classComplete id then env.classes.find? (·.id == id) else none
+
+/-- S89: the text of the deleted-function-body of the default constructor of the class of a type (or of its elements), if it
+is deleted by one (`withReason`). -/
+def Env.defaultText (env : Env) : Ty → Option String
+  | .classT id => (env.cls? id).bind fun ci => (ci.ctors.find? fun c => c.params.isEmpty && c.deleted).bind (·.deleteText)
+  | .array _ e _ => env.defaultText e
+  | _ => none
 
 /-- [expr.ref]/5: the class of an object expression is complete, unless the class member access
 appears in the definition of that class (`Env.beingDefined`), which the definition of a class nested
@@ -2724,7 +2755,7 @@ def Env.dtorCheck (env : Env) (t : Ty) : Except Err Unit :=
     match env.cls? id with
     | some ci =>
       if env.noNarrowing then pure ()
-      else if ci.dtorDeleted then err env "the destructor of the class is deleted"
+      else if ci.dtorDeleted then err env (withReason "the destructor of the class is deleted" ci.dtorDeleteText)
       else if !env.specialOk id ci.dtorAccess then err env "the destructor of the class is private or protected"
       else pure ()
     | none => pure ()
@@ -2899,7 +2930,7 @@ not be deleted ([dcl.fct.def.delete]/2) and must be accessible ([class.access.ge
 def defaultCtor (env : Env) (ci : ClassInfo) : Except Err CtorInfo :=
   match ci.ctors.filter (·.params.isEmpty) with
   | [c] =>
-    if c.deleted then err env "the default constructor of the class is deleted"
+    if c.deleted then err env (withReason "the default constructor of the class is deleted" c.deleteText)
     else if !env.ctorAccessOk ci c then
       err env (if c.inh.isSome then ctorAccessMessage c else "the default constructor of the class is private or protected")
     else pure c
@@ -3198,7 +3229,7 @@ def dmiInits (env : Env) (fuel : Nat) (ty : Ty) (path : List Nat) (copyList : Bo
           -- [class.default.ctor]/2, [dcl.fct.def.delete]/2: the implicit default constructor of a base
           -- class subobject, which does not initialize its virtual base classes, may still be deleted
           -- by one of them
-          if sub && ci.defaultDeleted then err env "the default constructor of the class is deleted" else pure r)
+          if sub && ci.defaultDeleted then err env (withReason "the default constructor of the class is deleted" (env.defaultText (.classT ci.id))) else pure r)
     | _ => pure []
 where
   /-- The members of the object of class `ci` at `path`, initialized by its implicitly
@@ -3758,7 +3789,7 @@ def copyFrom (env : Env) (id : ClassId) (r : R) (direct : Bool) : Except Err TEx
       | .ambiguous => err env "the choice of constructor is ambiguous"                 -- [over.match.best.general]/3
       | .best k =>
         let some c := ci.ctors[k]? | err env "internal: the selected constructor"
-        if c.deleted then err env "the selected constructor is deleted"               -- [dcl.fct.def.delete]/2
+        if c.deleted then err env (withReason "the selected constructor is deleted" c.deleteText)               -- [dcl.fct.def.delete]/2
         else if !env.ctorAccessOk ci c then err env (ctorAccessMessage c)
         else match c.params with
           | [pt] =>
@@ -4159,7 +4190,7 @@ def selectCtor (env : Env) (ci : ClassInfo) (n : Nat) (ctx : InitCtx)
   | .best k =>
     let some c := ci.ctors[k]? | err env "internal: the selected constructor"
     let vs ← c.params.zipIdx.mapM fun (pt, i) => conv pt i
-    if c.deleted then err env "the selected constructor is deleted"                         -- [dcl.fct.def.delete]/2
+    if c.deleted then err env (withReason "the selected constructor is deleted" c.deleteText)                         -- [dcl.fct.def.delete]/2
     else if !env.ctorAccessOk ci c then err env (ctorAccessMessage c)                       -- [class.access.base]/5
     else if ctx == .list false && c.explicit then
       err env "copy-list-initialization selects an explicit constructor"                    -- [over.match.list]/1
@@ -4405,7 +4436,7 @@ def selectAssign (env : Env) (ci : ClassInfo) (obj : R) (arg : Arg) : Except Err
   | .best k =>
     let some c := set[k]? | err env "internal: the selected assignment operator"
     let a := c.a
-    if a.deleted then return .error "the selected assignment operator is deleted"           -- [dcl.fct.def.delete]/2
+    if a.deleted then return .error (withReason "the selected assignment operator is deleted" a.deleteText)           -- [dcl.fct.def.delete]/2
     -- [class.access.base]/5, [class.protected]/1: the object of an assignment of a base class
     -- subobject by an implicitly defined assignment operator is `*this`, of the derived class ([I]);
     -- [class.access.general]/4: for one a using-declarator names, the using-declarator's access
@@ -6280,7 +6311,7 @@ def Env.dtorCallOf (env : Env) (obj : R) (q : Option Ty) (n : String) (found : O
       | err env s!"the destructor name '~{n}' names the pseudo-destructor of a scalar type, which is not a member of the object expression's class ([expr.ref]/5)"
     if !env.reaches oc dc then return ← err env s!"'~{n}' is not a member of the object's class ([class.dtor]/16, [class.access.base]/6)"
     let some ci := env.cls? dc | err env "the destructor of an incomplete class is called"
-    if ci.dtorDeleted then return ← err env "the destructor called is deleted ([class.dtor]/14, [dcl.fct.def.delete]/2)"
+    if ci.dtorDeleted then return ← err env (withReason "the destructor called is deleted ([class.dtor]/14, [dcl.fct.def.delete]/2)" ci.dtorDeleteText)
     if !env.memberOk dc ci.dtorAccess dc (some oc) then
       return ← err env "the destructor called is private or protected ([class.dtor]/14, [class.access.base]/5, [class.protected]/1)"
     if obj.cat == .prvalue then env.dtorCheck obj.ty        -- [class.temporary]/1
@@ -6689,7 +6720,7 @@ def eqOperator (env : Env) (op : String) (x y : R) : Except Err R := do
     let oc := match o.ty with | .classT k => k | _ => c.obj
     if !env.memberOkIn c.homes oc (if m.static then none else some oc) then
       return ← err env s!"'{n}' is a private or protected member"
-    if m.deleted then return ← err env s!"the member function '{n}' is deleted"          -- [dcl.fct.def.delete]/2
+    if m.deleted then return ← err env (withReason s!"the member function '{n}' is deleted" m.deleteText)          -- [dcl.fct.def.delete]/2
     -- /10: a rewritten operator== returns cv bool
     if rw.rewritten && !(match m.ret with | .basic .bool => true | _ => false) then
       return ← err env "a rewritten operator== candidate selected for this operator does not return bool ([over.match.oper]/10)"
@@ -7645,7 +7676,7 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
           | .classT id =>
             match env.cls? id with
             | some ci =>
-              if ci.dtorDeleted then err env "the destructor the delete-expression invokes is deleted ([expr.delete]/5, [class.dtor]/14, [dcl.fct.def.delete]/2)"
+              if ci.dtorDeleted then err env (withReason "the destructor the delete-expression invokes is deleted ([expr.delete]/5, [class.dtor]/14, [dcl.fct.def.delete]/2)" ci.dtorDeleteText)
               else if !env.specialOk id ci.dtorAccess then
                 err env "the destructor the delete-expression invokes is not accessible from the point where it appears ([expr.delete]/5, [class.dtor]/14, [class.access.base]/5)"
               else pure (some (id, ci.dtor, if ci.dtorVirtual then some { cls := id, explicit := false } else none))
@@ -7684,7 +7715,7 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
           | .classT id =>
             match env.cls? id with
             | some ci =>
-              if ci.dtorDeleted then err env "the destructor the delete-expression invokes is deleted ([expr.delete]/5, [class.dtor]/14, [dcl.fct.def.delete]/2)"
+              if ci.dtorDeleted then err env (withReason "the destructor the delete-expression invokes is deleted ([expr.delete]/5, [class.dtor]/14, [dcl.fct.def.delete]/2)" ci.dtorDeleteText)
               else if !env.specialOk id ci.dtorAccess then
                 err env "the destructor the delete-expression invokes is not accessible from the point where it appears ([expr.delete]/5, [class.dtor]/14, [class.access.base]/5)"
               else pure (some (id, ci.dtor))
@@ -7772,7 +7803,7 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
           -- applied to the using-declarator if one named it
           if !env.memberOkIn c.homes desig (if m.static then none else obj.map (·.2)) then
             return ← err env s!"'{n}' is a private or protected member"
-          if m.deleted then return ← err env s!"the member function '{n}' is deleted"        -- [dcl.fct.def.delete]/2
+          if m.deleted then return ← err env (withReason s!"the member function '{n}' is deleted" m.deleteText)        -- [dcl.fct.def.delete]/2
           if !(match m.ret with | .classT _ => env.complete m.ret | _ => true) then
             return ← err env s!"'{n}' returns an incomplete class type"                     -- [expr.call]/15
           -- [expr.call]/7: no parameter of abstract class type; [basic.lval]/9: nor a prvalue result
@@ -8011,7 +8042,7 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
       checkTy env ty
       env.prvalueOk ty   -- [basic.lval]/9
       if !env.complete ty then err env "the type is incomplete"
-      else if env.defaultDeleted ty then err env "the default constructor of the class is deleted"
+      else if env.defaultDeleted ty then err env (withReason "the default constructor of the class is deleted" (env.defaultText ty))
       else match ty with
         | .classT id =>
           match env.cls? id with
@@ -8620,7 +8651,7 @@ def newInits (fuel : Nat) (env : Env) (ty : Ty) (c : Bool) (init : Option Init) 
     match init with
     | none =>
       -- [dcl.init.general]/7: default-initialization calls the default constructor ([class.default.ctor]/2: not deleted)
-      if env.defaultDeleted ty then err env "the default constructor of the allocated type of the new-expression is deleted ([dcl.init.general]/7, [class.default.ctor]/2)"
+      if env.defaultDeleted ty then err env (withReason "the default constructor of the allocated type of the new-expression is deleted ([dcl.init.general]/7, [class.default.ctor]/2)" (env.defaultText ty))
       else if c && !env.constDefault ty then
         err env "a new-expression default-initializes a const object whose type is not const-default-constructible ([dcl.init.general]/7)"
       else do pure (false, ← dmiInits env 1000 ty [])
@@ -9655,7 +9686,7 @@ def elabVar (env : Env) (d : VarDecl) (global : Bool) (key : VarKey) :
   | none =>
     -- [dcl.init.general]/6: default-initialization of a class calls its default constructor,
     -- which must not be deleted ([class.default.ctor]/2)
-    if env.defaultDeleted ty then err env s!"the default constructor for '{d.name}' is deleted"
+    if env.defaultDeleted ty then err env (withReason s!"the default constructor for '{d.name}' is deleted" (env.defaultText ty))
     else
       -- [dcl.init.general]/7: a const object needs a const-default-constructible type
       let constElem := match ty with | .array c _ _ => c | _ => d.const
@@ -9944,7 +9975,7 @@ return and parameter types, cv- and ref-qualifiers, `static`, access, `deleted` 
 it is declared `virtual`. -/
 def methodRecord (m : MethodDef) (f : Lookup.FunId) : MethodInfo :=
   { name := m.name, ret := m.ret, retConst := m.retConst, params := m.params.map (·.ty), const := m.const, access := m.access,
-    deleted := m.deleted, static := m.static, refQual := m.refQual, fn := f, id := m.id, virt := m.virt,
+    deleted := m.deleted, deleteText := m.deleteText, static := m.static, refQual := m.refQual, fn := f, id := m.id, virt := m.virt,
     constexpr := m.constexpr }
 
 /-- The virtual functions of the direct base classes of class `d` that are complete at the point `p` of the
@@ -10454,7 +10485,7 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
       -- [dcl.fct.def.default]/1: only a special member function is explicitly defaulted
       if m.defaulted then return ← err env s!"'{m.name}' is not a special member function and cannot be defaulted"
       checkM ({ name := m.name, ret := m.ret, retConst := m.retConst, params := m.params.map (·.ty), const := m.const, access := m.access,
-                deleted := m.deleted, static := m.static, refQual := m.refQual, fn := f, id := m.id,
+                deleted := m.deleted, deleteText := m.deleteText, static := m.static, refQual := m.refQual, fn := f, id := m.id,
                 virt := m.virt, pure := m.pure, final := m.final, constexpr := m.constexpr } :: seen) ms
   let methodDefs := (withFn.filter fun (m, _) => !m.ctor && !m.dtor && m.name != "operator=").map (·.1)
   let methods ← checkM [] (withFn.filter fun (m, _) => !m.ctor && !m.dtor && m.name != "operator=")
@@ -10750,8 +10781,9 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
         -- [basic.scope.scope]/3, /4, [class.mem.general]/8, as for the other member functions
         if seen.any fun (t, c, rq) => t == p.ty && c == m.const && (rq == m.refQual || rq.isNone || m.refQual.isNone) then
           return ← err env "an assignment operator is declared twice"
-        if m.defaulted && m.refQual.isSome then
-          return ← err env "a defaulted assignment operator with a ref-qualifier is not in the reference yet"
+        -- [dcl.fct.def.default]/2: an explicitly defaulted assignment operator may have the `&` ref-qualifier, not `&&` (S89)
+        if m.defaulted && m.refQual == some true then
+          return ← err env "a defaulted assignment operator has the ref-qualifier '&&', which the implicitly declared one does not have ([dcl.fct.def.default]/2: it may have '&')"
         -- [dcl.fct.def.default]/2: a defaulted copy assignment operator has the type of the
         -- implicit one, `X& (const X&)`, but for a parameter `X&`
         if m.defaulted && !(m.ret == .ref false cty && !m.const && (p.ty == .ref true cty || p.ty == .ref false cty)) then
@@ -10816,9 +10848,11 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
       -- [dcl.fct.def.default]/2: `const X&` where the implicit one takes `X&` defines it as deleted
       let pc := pt == .ref true cty
       let (del, triv) ← defaultedOp false pc
-      pure ({ param := pt, ret := m.ret, retConst := m.retConst, access := m.access, copy := true, deleted := del || (pc && !constForm),
-              fn := f, inlined := triv } : AssignInfo)
+      -- S89: with its `&` ref-qualifier, which its implicit object parameter has ([over.match.funcs.general]/5)
+      pure ({ param := pt, ret := m.ret, retConst := m.retConst, refQual := m.refQual, access := m.access, copy := true,
+              deleted := del || (pc && !constForm), fn := f, inlined := triv, constexpr := m.constexpr, declared := true } : AssignInfo)
     else pure { param := pt, ret := m.ret, retConst := m.retConst, const := m.const, refQual := m.refQual, access := m.access, deleted := m.deleted,
+                deleteText := m.deleteText, declared := true,
                 copy := isCopyParam pt, user := !m.deleted, fn := f, inlined := m.deleted, constexpr := m.constexpr }
   -- /2: implicitly declared if the class declares no copy assignment operator; /4: the move
   -- assignment operator if it declares no copy constructor, copy assignment operator or
@@ -10837,7 +10871,7 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
     let del ← if !m.defaulted then pure false else if ps.isEmpty then pure implicitDefaultDeleted
       else copyDeleted (match ps with | [Ty.ref c _] => c | _ => true)
     pure { params := ps, explicit := m.explicit, access := m.access, copy := isCopyParams ps,
-           deleted := m.deleted || del,
+           deleted := m.deleted || del, deleteText := m.deleteText, declared := true,
            fn := f, inlined := if m.defaulted then ps.isEmpty || trivialCopy else m.deleted
            user := !m.defaulted && !m.deleted, constexpr := m.constexpr }
   -- [class.default.ctor]/1, [class.copy.ctor]/6, /7: the implicitly declared ones
@@ -10890,7 +10924,8 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
       outer := d.outer, nsScope := env.classNs 1000 d.id, linkName := d.linkName.map (·.1), linkRoot := env.linkRoot d
       alignSpec := calign
       userCtors := userCtors, userDefault := userDefault, trivialCopy := trivialCopy
-      userDtor := userDtor, trivialDtor := trivialDtor, dtorDeleted := dtorDeleted, dtorAccess := dtorAccess, dtor := dtorFn
+      userDtor := userDtor, trivialDtor := trivialDtor, dtorDeleted := dtorDeleted,
+      dtorDeleteText := (dtorDefs.find? (·.deleted)).bind (·.deleteText), dtorDeclared := !dtorDefs.isEmpty, dtorAccess := dtorAccess, dtor := dtorFn
       dtorConstexpr := dtorDefs.any (·.constexpr)
       layout := layout, bases := d.bases, ownFields := !fields.isEmpty
       owners := if layout.dynamic then Layouts.owners { env.layouts with classes := env.layouts.classes ++ [layout] } 1000 d.id else []
@@ -11295,7 +11330,7 @@ def Env.valueInitSub (env : Env) : Nat → Ty → List Nat → Except Err Inits
       match env.cls? id with
       | none => err env "the class is incomplete here"
       | some ci =>
-        if ci.defaultDeleted then err env "the default constructor of the class is deleted"
+        if ci.defaultDeleted then err env (withReason "the default constructor of the class is deleted" (env.defaultText (.classT ci.id)))
         else do
           let inits ← dmiInits env 1000 ty path false false
           match wholeInit path inits with
@@ -11342,7 +11377,7 @@ def memberInit (env : Env) (path : List Nat) (ty : Ty) (args : List Init) (paren
       else match args with
         | [] =>
           -- [dcl.init.general]/9: value-initialization
-          if ci.defaultDeleted then err env "the default constructor of the class is deleted"
+          if ci.defaultDeleted then err env (withReason "the default constructor of the class is deleted" (env.defaultText (.classT ci.id)))
           -- S83: its zero-initialization marked (`markZero`)
           else do pure (asSub (markZero path ty (zeroed (← dmiInits env 1000 ty path false sub))))
         | _ => do
@@ -11615,6 +11650,12 @@ def Env.condValue (env : Env) : Cond → Except Err (Env × List TStmt × TExpr)
       if isNotYet e then .error e
       else err env "the decision variable of the condition is not contextually converted to bool ([stmt.pre]/6)"
 
+/-- S89, [basic.def.odr]/1: the message for a definition outside its class of a special member function defaulted or deleted on its
+first declaration in the class, a definition ([dcl.fct.def.general]/1): a second definition, also where it is deleted
+([dcl.fct.def.delete]/4: a deleted definition is the function's first declaration). -/
+def redefinedInClass (n : String) : String :=
+  s!"redefinition of '{n}': its first declaration in the class defines it as defaulted or deleted ([basic.def.odr]/1, [dcl.fct.def.delete]/4)"
+
 /-- The function an out-of-class definition `m` of a member function of the complete class `ci` defines: the one the class
 declares with its key ([dcl.meaning.general]/3, [basic.link]/8), with whether its declaration in the class is declared `constexpr`.
 S86: factored out of `elabMethod`; it reads neither `m.defaulted` nor `m.deleted`, so an explicitly-defaulted or deleted definition
@@ -11622,17 +11663,24 @@ names the function a `{}` definition names (`Formal/OutDefault.lean`'s `methodKe
 def Env.methodKey (env : Env) (ci : ClassInfo) (m : MethodDef) : Except Err (Lookup.FunId × Bool) :=
   if m.dtor then
     if ci.userDtor then pure (ci.dtor, ci.dtorConstexpr)
+    -- S89: [basic.def.odr]/1: one defaulted or deleted on its first declaration in the class is defined there
+    else if ci.dtorDeclared then err env (redefinedInClass s!"~{ci.name}")
     else err env "no destructor is declared in the class"                              -- [dcl.meaning.general]/3
   else if m.ctor then
     match ci.ctors.find? (fun c => c.params == m.params.map (·.ty) && c.user) with
     | some c => pure (c.fn, c.constexpr)
-    | none => err env "no constructor with these parameters is declared in the class"   -- [dcl.meaning.general]/3
+    | none =>
+      if ci.ctors.any (fun c => c.params == m.params.map (·.ty) && c.declared) then err env (redefinedInClass ci.name)
+      else err env "no constructor with these parameters is declared in the class"   -- [dcl.meaning.general]/3
   else if m.name == "operator=" then
     match ci.assigns.find? (fun a => a.user && [a.param] == m.params.map (·.ty) && a.const == m.const && a.refQual == m.refQual) with
     | some a =>
       if a.ret == m.ret && a.retConst == m.retConst then pure (a.fn, a.constexpr)
       else err env "the definition of 'operator=' does not match its declaration"
-    | none => err env "no assignment operator with these parameters is declared in the class"   -- [dcl.meaning.general]/3
+    | none =>
+      if ci.assigns.any (fun a => a.declared && [a.param] == m.params.map (·.ty) && a.const == m.const && a.refQual == m.refQual) then
+        err env (redefinedInClass "operator=")
+      else err env "no assignment operator with these parameters is declared in the class"   -- [dcl.meaning.general]/3
   else
     -- [basic.scope.scope]/4: the overload with this parameter-type-list and these qualifiers
     match ci.methods.find? (fun o => o.name == m.name && o.params == m.params.map (·.ty) && o.const == m.const &&
@@ -12058,7 +12106,9 @@ def elabMethod (fuel : Nat) (env : Env) (cls : ClassId) (m : MethodDef) (body : 
         match m.params.map (·.ty) with
         | [p] =>
           if !(p == cty || p == .ref true cty || p == .ref false cty) then return ← err env notSpecial
-          if m.refQual.isSome then return ← err env "a defaulted assignment operator with a ref-qualifier is not in the reference yet"
+          -- [dcl.fct.def.default]/2: it may have the `&` ref-qualifier, not `&&` (S89)
+          if m.refQual == some true then
+            return ← err env "a defaulted assignment operator has the ref-qualifier '&&', which the implicitly declared one does not have ([dcl.fct.def.default]/2: it may have '&')"
           if !(m.ret == .ref false cty && !m.const && (p == .ref true cty || p == .ref false cty)) then
             return ← err env "a defaulted assignment operator does not have the type of the implicitly declared one ([dcl.fct.def.default]/2)"
           let pc := p == .ref true cty
@@ -12392,7 +12442,7 @@ def elabDecl1 (env : Env) (prog : Program) : TopDecl → Except Err (Env × Prog
                                                -- [dcl.constexpr]/1: declared constexpr on its first declaration, it
                                                -- is implicitly inline (S51); [dcl.fct.def.delete]/4: a deleted function too (S86)
                                                inline := f.inline || f.constexpr || f.deleted, constexpr := f.constexpr,
-                                               deleted := f.deleted }) :: env.funs }
+                                               deleted := f.deleted, deleteText := f.deleteText }) :: env.funs }
       -- [dcl.fct.default]/4: in a declaration, each parameter after one with a default argument has
       -- one, supplied by it or an earlier declaration
       let sig := ((env.funs.find? fun (_, s) => s.fn == fid).map (·.2)).getD

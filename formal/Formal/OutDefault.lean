@@ -64,7 +64,7 @@ theorem methodKey_dtor (env : Env) (ci : ClassInfo) (m : MethodDef) (hd : m.dtor
   simp [Env.methodKey, hd, hu, pure, Except.pure]
 
 theorem selectedOk_deleted (env : Env) (sig : FunSig) (n : String) (h : sig.deleted = true) :
-    env.selectedOk sig n = err env s!"the function '{n}' is deleted" := by
+    env.selectedOk sig n = err env (withReason s!"the function '{n}' is deleted" sig.deleteText) := by
   simp [Env.selectedOk, h]
 
 theorem selectedOk_plain (env : Env) (sig : FunSig) (n : String) (h : sig.deleted = false) :

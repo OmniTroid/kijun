@@ -178,7 +178,8 @@ DESIGN.md, build order).
   objects created over bytes, with S82's after-store stop named (S84, below); and the padding of folded forms, with the bytes of records
   of the dynamic type opaque (S85, below); and special member functions defaulted outside their class, with deleted functions that are
   not members (S86, below); and a union's padding after its active member changes and after its aggregate initialization (S87, below); and a union's padding
-  after its copy (S88, below).
+  after its copy (S88, below); and [basic.def.odr]/12 by odr-use, with defaulted assignment operators with the `&` ref-qualifier
+  (S89, below).
   `tests/run/run.py` checks each
   program's result against its expectation and against binaries built by the
   compilers.
@@ -2767,11 +2768,46 @@ DESIGN.md, build order).
   [class.union.general]/5 (probe 4), [dcl.init.general]/5's union entry, S82's extra-bits entry, the ended-storage entry; rechecked
   2027-01-01 (revision 121c, issues up to CWG3270, no change, compilers unchanged): the partly reused entry, CWG3024, [expr.add]/6
   (CWG1701), [expr.assign]/2 (P1839), CWG1634.
-- Next: first S86's leftovers: a defaulted assignment operator with a ref-qualifier (`later-out-default-assign-ref-qualifier.cpp`), a destructor
-  declared and never defined (called ill-formed at the end, where [basic.def.odr]/12 needs a definition only if it is potentially
-  invoked), the `= delete("...")` text in diagnostics ([dcl.fct.def.delete]/2's recommended practice), the [dcl.fct.def.delete]/4 message
-  against a class whose constructor is defaulted in the class ("no constructor ... declared" for a redefinition); then the rest of object
-  representations: pointer arithmetic through `char*` and
+- [basic.def.odr]/12 by odr-use, defaulted assignment operators with the `&` ref-qualifier, and deleted functions' messages (S89,
+  MODEL.md 14, DESIGN.md step 5). Probes first (Clang 21.1.8, GCC 16.2.0, both tools, 69 programs) found false ill-formed reports: S88's
+  `finish` required a definition of every function named in any function body, implicit definitions included whether or not odr-used
+  (`struct M { M& operator=(const M&); }; struct S { M m; };`, through a base class and a virtual base class too), and of every
+  user-provided destructor (a destructor declared and never defined: unused, through a pointer, a member of a class never used, `new
+  S`, `sizeof(S{})`, `typeid(S{})`, `S f();` never called, a parameter of a function never called), and internal errors where the
+  machine ran an undefined constructor (a mem-initializer's, an implicit copy constructor's, whose lists it never checked). Now the
+  functions that need a definition are a closure (`finish`, `odrClosure`; C++ `Sema::finish`): the roots are what every definition
+  that is not an implicit one names in its potentially evaluated expressions and conversions, called or not (`TFun.odrFns`: bodies and
+  constructors' lists), the variables' initializations (`TGlobal.odrFns`), the default arguments of functions that are not members
+  ([dcl.fct.default]/9) and the default member initializers ([class.mem.general]/15), and the destructors potentially invoked there
+  ([class.dtor]/14, read from the tree by `TExpr.odrFns` and `TStmt.odrFns`: temporaries, automatic, static and handlers' variables,
+  parameters of functions called, [expr.call]/7, the exception object, array new-expressions, delete-expressions, explicit destructor
+  calls, return statements' result objects, [stmt.return]/3, and `TExpr.done` steps, which give [dcl.init.aggr]/10 and
+  [class.base.init]/14), and the virtual destructors that are not pure; closed under what the implicit definitions of odr-used special
+  members that are not user-provided odr-use (`Env.implicitDef`, `Env.implicitUses`: a copy constructor's or an assignment
+  operator's definition, a destructor's plan). [D] considered: a set recorded per definition at `dtorCheck` (rejected: the analysis
+  of an expression returns no `Env`). [I]s (docs/UNCLEAR.md): an unevaluated operand potentially invokes no destructor; a derived
+  class's implicit virtual destructor odr-uses a pure virtual base destructor whether or not objects are created ([class.dtor]/12).
+  Messages: "the destructor of 'S' is odr-used but not defined ([basic.def.odr]/9, /12)"; the C++ tool's end-of-translation messages
+  are the reference's, at no line. [dcl.fct.def.default]/2: an assignment operator defaulted with `&`, in its class and outside it,
+  keeps the qualifier in its record (`AssignInfo.refQual`), so `S{} = b` has no viable function; `&&` is ill-formed with the rule
+  (catalogue `defaulted-assignment-rvalue-ref-qualifier`, Clang and GCC accept). [dcl.fct.def.delete]/2's recommended practice: the
+  unevaluated-string's text (`Parse.deleteText`, as the static_assert-message's) on `FunDef`, `MethodDef`, `FunSig`, `MethodInfo`,
+  `CtorInfo`, `AssignInfo`, `ClassInfo.dtorDeleteText` (C++ `delHas`, `delFrom`, `delN`), appended to every deleted-function message
+  (`withReason`, `Env.defaultText`). [basic.def.odr]/1, [dcl.fct.def.delete]/4: a definition outside the class of a special member
+  defaulted or deleted in the class is a redefinition (`redefinedInClass`, `CtorInfo.declared`, `AssignInfo.declared`,
+  `ClassInfo.dtorDeclared`). No event, read or schema field. Behaviour: the snapshot of both tools on every earlier program and probe is
+  unchanged but the C++ messages of ten ill- programs of the end-of-translation clauses and seventeen of "the default constructor for
+  'x' is deleted" (now the reference's), the messages of `ill-deleted-free-call-reason.cpp` and `ill-deleted-reason-member-call.cpp`
+  (the text added), and `later-out-default-assign-ref-qualifier.cpp` (now `out-default-assign-ref-qualifier.cpp`, exit 0). Tests: 15 run
+  and 19 ill- for odr-use (`odr-*.cpp`, `ill-odr-*.cpp`), 9 run and 4 ill- for `&` (`default-assign-ref-qualifier*.cpp`), 12 ill- for the
+  deleted functions (`ill-deleted-reason-*.cpp`, `ill-out-delete-after-default*.cpp`); Clang and GCC agree at -O0 and -O2.
+  `Formal/OdrUse.lean` (`odrClosure_seen`, `odrClosure_step`, `odrClosure_roots`, `odrClosure_mono`, `dtorOf_trivial`, `dtorOf_scalar`,
+  `implicitUses_user`, `calls_sub_odrFns`, `stmt_calls_sub_odrFns`, `icsObject_lref_rvalue`, `withReason_none`, `withReason_some`,
+  `deleteText_string`, `deleteText_nil`); `Formal/OutDefault.lean`'s `selectedOk_deleted` restated. docs/UNCLEAR.md: new,
+  [basic.def.odr]/9 (unevaluated temporaries) and [class.dtor]/12 (pure virtual destructors of unused derived classes); rechecked
+  2027-01-01 (revision 121c, issues up to CWG3270, no change, compilers unchanged): the partly reused and ended-storage entries,
+  CWG3024, [expr.add]/6 (CWG1701), [expr.assign]/2 (P1839), CWG1634 (MODEL.md).
+- Next: first the rest of object representations: pointer arithmetic through `char*` and
   `unsigned char*` into an object's representation if the draft settles
   [expr.add]/6 (CWG1701; `later-repr-arithmetic-into-int.cpp`, and with it the bytes of a union beyond its active member and a padding
   byte after byte 0, which only arithmetic reaches), modifications through `char` and `unsigned char` of another type if P1839 lands
@@ -2787,7 +2823,10 @@ DESIGN.md, build order).
   `later-repr-read-padding-folded-reference-temporary-user-constructor.cpp`); the bytes of records of the dynamic type with pointers' bytes
   (`later-repr-read-record-*.cpp`, `later-repr-read-padding-folded-polymorphic.cpp`); and, if another stop needs it, a reason on each
   not-known padding range (S84 gave one to the wide bit-field's; S87's old member's bytes beyond the new one have the generic message,
-  `later-union-pad-old-member-beyond-new.cpp`, the ended-storage question); then
+  `later-union-pad-old-member-beyond-new.cpp`, the ended-storage question); then the implicit move of
+  a union (and of other classes) once rvalue references enter the subset (`static_cast<U&&>(u)` stops), with the `&&`-qualified
+  defaulted assignment operators the catalogue's `defaulted-assignment-rvalue-ref-qualifier` is about; the address of a deleted
+  function with pointers to functions; then
   what of S70's stops S76 leaves: an object the maximal array would end beyond its first element and unions among the objects a creation ends
   (`later-operator-new-non-allocating-beyond-first-element.cpp`, `-union-member`), if a sound rule appears; a past-the-end argument beyond
   the complete object (`later-operator-new-non-allocating-past-end-beyond-object.cpp`); then S69's (a region beyond the complete object,

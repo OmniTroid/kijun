@@ -3384,7 +3384,7 @@ automatic storage duration with temporaries without saying which; CWG1634). `Not
 `Env.constStop` stop, naming the case; `constInit` never accepts it (`CRoot.static` is false for such a root, so
 `staticPtr` fails, `Formal/ClassTemp.lean`'s `constInit_addr_temp`), and no value pointing into one is kept. Clang and GCC
 reject the constexpr variable and initialize the other dynamically (`later-constexpr-class-temporary-dangling-order.cpp`).
-Rechecked 2027-01-01 (S88): CWG1634 still open (CWG list revision 121c, issues up to CWG3270), the [I] unchanged.
+Rechecked 2027-01-01 (S88): CWG1634 still open (CWG list revision 121c, issues up to CWG3270), the [I] unchanged. Rechecked again 2027-01-01 (S89): the same.
 
 Potentially-constant references ([expr.const.init]/6: "it has reference ... type"): a reference declared with an
 initializer is classified as a constexpr variable's initialization is (`Env.potentialRef` with `constexprVerdict`):
@@ -5893,6 +5893,24 @@ parsed by `methodBodies` in `formal/Cxx/Syntax/Parser.lean`):
   pure, so odr-used (/8) and implicitly defined whether or not an object of the class is created: it odr-uses its subobjects'
   destructors, a base class's pure virtual destructor included ([class.dtor]/13), which then needs a definition although
   [class.dtor]/12 asks one only if objects are created (docs/UNCLEAR.md's [class.dtor]/12 entry; Clang and GCC link).
+- **[D]** (S89) [dcl.fct.def.default]/2: an assignment operator explicitly defaulted with the `&` ref-qualifier keeps it in its
+  record (`AssignInfo.refQual`; in its class and, as before, outside it), so [over.match.funcs.general]/5 makes it not viable for an
+  rvalue object (`S{} = b`, `f() = b`: no viable function, `icsObject`), and the implicit assignment operators of enclosing and
+  derived classes select it on their lvalue subobjects. Defaulted on its first declaration it is not user-provided (trivial by
+  [class.copy.assign]/9 where the rest holds, constexpr by [dcl.fct.def.default]/3); defaulted after it, user-provided (S86's [I]).
+  `&&` is not among /2's allowed differences: ill-formed with the rule in the message, in the class and outside it (catalogue
+  `defaulted-assignment-rvalue-ref-qualifier`: Clang and GCC accept both). /2's last bullet (`const C&` where the implicit one takes
+  `C&`) is as S86 made it: defined as deleted in the class, ill-formed outside.
+- **[D]** (S89) [dcl.fct.def.delete]/2's recommended practice: the text of a deleted-function-body's unevaluated-string
+  (`Parse.deleteText`, the code units as the static_assert-message's, `unevaluatedText`: simple escape sequences evaluated, as Clang
+  prints them; GCC prints the spelling) is kept on the definition (`FunDef.deleteText`, `MethodDef.deleteText`; C++ `delHas`,
+  `delFrom`, `delN` into `Ast::text`) and the records (`FunSig`, `MethodInfo`, `CtorInfo`, `AssignInfo`, `ClassInfo.dtorDeleteText`),
+  and every message reporting a selected or potentially invoked deleted function ends with `: ` and the text (`withReason`; a
+  default constructor's through `Env.defaultText`). No event, read or schema field.
+- **[D]** (S89) [basic.def.odr]/1, [dcl.fct.def.delete]/4: a definition outside its class of a special member function defaulted or
+  deleted on its first declaration in the class (`CtorInfo.declared`, `AssignInfo.declared`, `ClassInfo.dtorDeclared`) is a second
+  definition: "redefinition of 'S': its first declaration in the class defines it as defaulted or deleted" (`redefinedInClass`;
+  before, "no constructor with these parameters is declared in the class").
 - **[I]** Not accepted yet: a default argument of a member
   function, pointers to member functions, and naming a constant of an enclosing function in a
   member function of a local class, which is not an odr-use where an
@@ -6540,8 +6558,8 @@ Destructors and the end of lifetimes (`destroyObj`, `fullExprD` and `destroyAll`
   declaration and in an unevaluated operand). What is ill-formed, with the rule in the message: [dcl.fct.def.default]/1, /2, /5 (the
   implicit definition deleted), [dcl.fct.def.delete]/4 (members outside their class, `void f(); void f() = delete;`, `void N::f() =
   delete;`), [dcl.fct.def.general]/2 (a deleted or defaulted definition in a block), [basic.start.main]/3 (`main` deleted), and
-  [dcl.constexpr]/1's agreement. What stops: a defaulted assignment operator with a ref-qualifier (`later-out-default-assign-ref-qualifier.cpp`,
-  as in the class), the address of a deleted function (pointers to functions stop). The check of [class.dtor]/13, /14 on a user-provided
+  [dcl.constexpr]/1's agreement. What stopped: a defaulted assignment operator with a ref-qualifier (`later-out-default-assign-ref-qualifier.cpp`,
+  as in the class; S89 lifted it); what stops: the address of a deleted function (pointers to functions stop). The check of [class.dtor]/13, /14 on a user-provided
   destructor's definition (a subobject whose destructor is deleted or inaccessible) moved from the class's closing brace to the definition
   (`ClassInfo.dtorDestroysUnusable`), where the draft's invocations are; a destructor declared and never defined was still called ill-formed
   at the end ("declared but not defined", an earlier simplification of [basic.def.odr]/12, fixed by S89). No event, read or schema field;
