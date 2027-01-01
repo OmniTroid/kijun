@@ -4219,6 +4219,8 @@ struct Parser {
           m.deleted = isKw("delete", pos + 1);
           m.defaulted = !m.deleted;
           pos += 2;
+          // S86: `= delete ( unevaluated-string )` too (before, "expected ';'", a false ill-formed report)
+          if (m.deleted && !deleteReason()) return false;
         }
         m.id = lk.next();
         // a member function's event, for [namespace.udecl]/8 (State.memberFns)
@@ -4314,6 +4316,23 @@ struct Parser {
       if (!expect(";")) return false;
       break;
     }
+    return true;
+  }
+
+  // deleteReason in Parser.lean (S86): the optional `( unevaluated-string )` of a deleted-function-body after `= delete`
+  // ([dcl.fct.def.general]/1), without an encoding-prefix ([lex.string.uneval]/1) and without numeric or conditional escape
+  // sequences (/2); the caller expects the `;`.
+  bool deleteReason() {
+    if (!isPunct("(")) return true;
+    pos++;
+    if (!(pos < ts.n && ts[pos].kind == TokKind::String && isPunct(")", pos + 1)))
+      return fail("the parenthesized operand of a deleted-function-body is an unevaluated-string ([dcl.fct.def.general]/1)");
+    const lex::StrLit& s = ts[pos].strLit;
+    if (s.kind != lex::CharKind::Ordinary)
+      return fail("the unevaluated-string of a deleted-function-body has an encoding-prefix ([lex.string.uneval]/1)");
+    if (s.escapes)
+      return fail("an unevaluated-string contains a numeric-escape-sequence or a conditional-escape-sequence ([lex.string.uneval]/2)");
+    pos += 2;
     return true;
   }
 
@@ -4578,6 +4597,7 @@ struct Parser {
           m.defaulted = isKw("default", pos + 1);
           m.deleted = !m.defaulted;
           pos += 2;
+          if (m.deleted && !deleteReason()) return false;
           if (!expect(";")) return false;
         } else if (isPunct(";")) {
           pos++;
@@ -4629,7 +4649,7 @@ struct Parser {
           // [dcl.fct.def.delete]/1: a deleted definition
           m.deleted = true;
           pos += 2;
-          if (!expect(";")) return false;
+          if (!deleteReason() || !expect(";")) return false;
         } else if (isPunct(";")) {
           pos++;
         } else if (isPunct("{")) {

@@ -1245,7 +1245,7 @@ def catalogue : List Entry := [
     switch := none
     clang := .lacks probed, gcc := .has probed, msvc := .unknown },
   { id := "unevaluated-string-numeric-escape", kind := .extension, rules := ["[lex.string.uneval]/2", "[dcl.pre]/12"]
-    standard := "An unevaluated-string that contains a numeric-escape-sequence or a conditional-escape-sequence is ill-formed; a static_assert-message that is a string-literal without an encoding-prefix is one: `static_assert(true, \"\\x41\");` (probe 1) and `static_assert(true, \"\\101\");` (probe 2) are ill-formed."
+    standard := "An unevaluated-string that contains a numeric-escape-sequence or a conditional-escape-sequence is ill-formed; a static_assert-message that is a string-literal without an encoding-prefix is one: `static_assert(true, \"\\x41\");` (probe 1) and `static_assert(true, \"\\101\");` (probe 2) are ill-formed; so is the unevaluated-string of a deleted-function-body ([dcl.fct.def.general]/1), `S() = delete(\"\\x41\");` (probe 3, S86)."
     behavior := "GCC 16 accepts them; Clang rejects them."
     switch := none
     clang := .lacks probed, gcc := .has probed, msvc := .unknown },

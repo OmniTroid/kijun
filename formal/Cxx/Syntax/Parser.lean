@@ -2938,6 +2938,22 @@ structure Pending where
   bodies : List (Option (Option Lookup.Scope × Body))
   nested : List Pending
 
+/-- S86: the optional `( unevaluated-string )` of a deleted-function-body after `= delete` ([dcl.fct.def.general]/1): the
+unevaluated-string without an encoding-prefix ([lex.string.uneval]/1) and without numeric or conditional escape sequences
+(/2), as a static_assert-message's. What follows is the `;`, which the caller expects. -/
+def deleteReason (ts : List Token) : Except Err (List Token) :=
+  match ts with
+  | { tok := .punct "(", .. } :: rest =>
+    match rest with
+    | { tok := .string s, .. } :: r@({ tok := .punct ")", .. } :: _) =>
+      if s.kind != Lex.CharKind.ordinary then
+        fail rest "the unevaluated-string of a deleted-function-body has an encoding-prefix ([lex.string.uneval]/1)"
+      else if s.escapes then
+        fail rest "an unevaluated-string contains a numeric-escape-sequence or a conditional-escape-sequence ([lex.string.uneval]/2)"
+      else pure (r.drop 1)
+    | _ => fail rest "the parenthesized operand of a deleted-function-body is an unevaluated-string ([dcl.fct.def.general]/1)"
+  | _ => pure ts
+
 /-- static_assert-declaration after its keyword ([dcl.pre]/1): `( constant-expression )` or `( constant-expression
 , static_assert-message )`, then `;`. A static_assert-message that matches the syntactic requirements of an
 unevaluated-string is one ([dcl.pre]/12): a string-literal (after the concatenation of phase 6) before the `)`;
@@ -3069,6 +3085,8 @@ def memberDeclarators (st : State) (cid : Lookup.ClassId) (fuel : Nat) (c : Bool
         if isPunct "=" ts && isKw "delete" (ts.drop 1) then (true, false, ts.drop 2)
         else if isPunct "=" ts && isKw "default" (ts.drop 1) then (false, true, ts.drop 2)
         else (false, false, ts)
+      -- S86: `= delete ( unevaluated-string )` too (before, "expected ';'", a false ill-formed report)
+      let ts ← if del then deleteReason ts else pure ts
       let m : MethodDef := { name := n, ret := t, retConst := topConst dc t, params := ps, const := cq, access := acc, body := none, line := line,
                              deleted := del, defaulted := dft, static := stc, refQual := rq, id := some st.len,
                              virt := virt, pure := isPure, override := ovr, final := fin, noexcept := nx,
@@ -3404,7 +3422,7 @@ def memberSpec (st : State) (cls : String) (cid : Lookup.ClassId) (fuel : Nat) (
           let (_, ts) ← expect ";" (ts.drop 2)
           memberSpec st cls cid fuel acc { out with methods := ({ m with defaulted := true }, none) :: out.methods } ts
         else if isPunct "=" ts && isKw "delete" (ts.drop 1) then do
-          let (_, ts) ← expect ";" (ts.drop 2)
+          let (_, ts) ← expect ";" (← deleteReason (ts.drop 2))
           memberSpec st cls cid fuel acc { out with methods := ({ m with deleted := true }, none) :: out.methods } ts
         else if isPunct ";" ts then memberSpec st cls cid fuel acc { out with methods := (m, none) :: out.methods } (ts.drop 1)
         else if isKw "try" ts then fail ts "a function-try-block is not in the reference yet"
@@ -3437,7 +3455,7 @@ def memberSpec (st : State) (cls : String) (cid : Lookup.ClassId) (fuel : Nat) (
             memberSpec st cls cid fuel acc { out with methods := ({ m with defaulted := true }, none) :: out.methods } ts
           else if isPunct "=" ts && isKw "delete" (ts.drop 1) then do
             -- [dcl.fct.def.delete]/1: a deleted definition
-            let (_, ts) ← expect ";" (ts.drop 2)
+            let (_, ts) ← expect ";" (← deleteReason (ts.drop 2))
             memberSpec st cls cid fuel acc { out with methods := ({ m with deleted := true }, none) :: out.methods } ts
           else if isPunct ";" ts then memberSpec st cls cid fuel acc { out with methods := (m, none) :: out.methods } (ts.drop 1)
           else if isPunct "{" ts then do
