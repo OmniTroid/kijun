@@ -1183,12 +1183,12 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
   `tests/run/indeterminate-unsigned-char-return.cpp`, `erroneous-unsigned-char-parameter.cpp`,
   `ub-indeterminate-unsigned-char-call-result.cpp`, `eb-unsigned-char-call-result.cpp`.
 
-### [class.copy.ctor]/14, [basic.indet]/2: is the implicit copy of a trivially copyable class with an indeterminate `int` member undefined?
+### [class.copy.ctor]/15, [basic.indet]/2: is the implicit copy of a trivially copyable class with an indeterminate `int` member undefined?
 
-- **Wording**: [class.copy.ctor]/14: "The implicitly-defined copy/move constructor for a non-union class `X` performs a
+- **Wording**: [class.copy.ctor]/15: "The implicitly-defined copy/move constructor for a non-union class `X` performs a
   memberwise copy/move of its bases and members ... the base or member is direct-initialized with the corresponding base or
   member of x"; [basic.indet]/2 makes producing an indeterminate value of a type other than an unsigned ordinary character type
-  undefined (an erroneous one erroneous). [class.copy.ctor]/15: a union's copy "copies the object representation". Readings:
+  undefined (an erroneous one erroneous). [class.copy.ctor]/16: a union's copy "copies the object representation". Readings:
   (a) the letter: copying a class whose `int` member holds an indeterminate value is undefined; (b) the copy of a trivially
   copyable class copies its object representation, as for a union, and carries the indeterminate value.
 - **kijun**: (a) (MODEL.md 9.1's S72 [I]; `copyCells` in `formal/Cxx/Eval/Machine.lean`, the class copy of `readAt` in
@@ -1940,11 +1940,11 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
 - **Status**: candidate Core issue (not checked beyond the CWG list: revision 121c, issues up to CWG3270, 2027-01-01, no issue on
   it; related CWG3219, open). Probes: `tests/unclear/dcl-constexpr-4-folded-padding.{1,2,3}.cpp`.
 
-### [class.copy.elision]/1, [class.copy.ctor]/14, [basic.indet]/1: what padding has the result object of a constexpr call whose return statement copies a local?
+### [class.copy.elision]/1, [class.copy.ctor]/15, [basic.indet]/1: what padding has the result object of a constexpr call whose return statement copies a local?
 
 - **Wording**: [class.copy.elision]/1: "Copy elision is not permitted where an expression is evaluated in a context requiring a constant
   expression ([expr.const.const]) and in constant initialization ([basic.start.static])", with [dcl.constexpr]/4's second bullet; a
-  constexpr variable "shall be constant-initializable" ([dcl.constexpr]/6). [class.copy.ctor]/14: the implicitly-defined copy
+  constexpr variable "shall be constant-initializable" ([dcl.constexpr]/6). [class.copy.ctor]/15: the implicitly-defined copy
   constructor "performs a memberwise copy of its bases and members", which leaves the destination's padding (S81's [I],
   docs/UNCLEAR.md's [class.copy.assign]/12 entry). Readings: (a) the initializer of an automatic constexpr variable is such a context
   (its full-expression must be a constant expression), so `S s = S(); return s;` copies the local into the result object, the

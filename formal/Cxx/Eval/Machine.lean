@@ -224,7 +224,7 @@ with the state of the storage of the variable it stands for, `resultPad`). Paddi
   pad : Repr.Pad := .opaque
   /-- S81: the byte ranges `[lo, hi)` of its storage whose padding state changed since it was obtained, the latest first: zeroed
   by a zero-initialization (`padZero`), or not known where the machine cannot tell what replaced it (a union's active member
-  changing, a copy of a union, which copies the object representation, [class.copy.ctor]/15, a placement new-expression reusing
+  changing, a copy of a union, which copies the object representation, [class.copy.ctor]/16, a placement new-expression reusing
   storage, a zero step of the machine that may or may not be a zero-initialization; `padUnknown`). -/
   pads : List (Nat × Nat × Repr.Pad) := []
 
@@ -2348,12 +2348,12 @@ the object's type, the behavior is undefined" (CWG2899's example: a `bool` given
 def invalidBoolRead : Stop :=
   .undefined "read of a bool whose object representation (a byte implicit object creation created it over) is no value representation of bool, whose only values are false (byte 0) and true (byte 1) [conv.lval]/3"
 
-/-- The cells of a class object being copied. [class.copy.ctor]/14, [class.copy.assign]/12:
+/-- The cells of a class object being copied. [class.copy.ctor]/15, [class.copy.assign]/12:
 the copy of a non-union class is memberwise, so each scalar is read; an erroneous value is erroneous behavior
 ([basic.indet]/2) except in an unsigned ordinary character type, which carries it, and a std::nullptr_t is
 not read ([conv.lval]/3). S72: so is an indeterminate value (`indet`, `Alloc.indet`), carried as `some (.unset true)`,
 undefined in a scalar of another type ([basic.indet]/2; MODEL.md 9.1's S72 [I], docs/UNCLEAR.md, CWG2264). The copy of a
-union copies its object representation ([class.copy.ctor]/15, [class.copy.assign]/13): its cells as they are, the marks of
+union copies its object representation ([class.copy.ctor]/16, [class.copy.assign]/13): its cells as they are, the marks of
 indeterminate values with them. -/
 def copyCells (tg : Target) (cells : Array (Option Val)) (indet : List Nat) (i : Nat) :
     List (Ty × Bool) → Nat → List (Option Val) → Except Stop (List (Option Val))
@@ -2371,7 +2371,7 @@ def copyCells (tg : Target) (cells : Array (Option Val)) (indet : List Nat) (i :
       else copyCells tg cells indet i ts (k + 1) (some v :: acc)
     | some none =>
       if t == .basic .nullptrT then copyCells tg cells indet i ts (k + 1) (some (.ptr .null) :: acc)
-      -- the copy of a union copies its object representation ([class.copy.ctor]/15,
+      -- the copy of a union copies its object representation ([class.copy.ctor]/16,
       -- [class.copy.assign]/13): a member that is not active carries no value
       else if Elab.ucharLike tg t || variant then copyCells tg cells indet i ts (k + 1) (none :: acc)
       else .error (.erroneous "read of an uninitialized object [basic.indet]/2")

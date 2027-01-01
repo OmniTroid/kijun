@@ -2489,7 +2489,7 @@ erroneous one erroneous as before; any other consumer meeting a carried value (`
 (`unsetStop`). The draft's conversion sentence ("Converting an indeterminate or erroneous value ... produces an indeterminate or
 erroneous value") is the reason a promotion, a conversion to `bool`, `int` or `signed char`, a comparison, an arithmetic operand
 and a condition are undefined (indeterminate) or erroneous (erroneous) at the read: `int e = d;` and `b ? d : 0` of /2's example
-`f`. *Copies of class objects* ([class.copy.ctor]/14, /15, [class.copy.assign]/12, /13; `copyCells`): memberwise, an unsigned
+`f`. *Copies of class objects* ([class.copy.ctor]/15, /16, [class.copy.assign]/12, /13; `copyCells`): memberwise, an unsigned
 ordinary character type's indeterminate value carried, a union's cells copied as they are with their marks (its object
 representation), a `std::nullptr_t` not read, an indeterminate value of another scalar type undefined (an erroneous one
 erroneous, as before); trivial copies are not told apart. **[I]** (docs/UNCLEAR.md) An unsigned ordinary character type is `unsigned
@@ -3001,7 +3001,7 @@ root's (`padAt`), so nested creations read the padding of the region that holds 
 with a value (`later-operator-new-non-allocating-class-padding-over-nonzero-byte.cpp` of S83, now running: 5, as Clang and GCC read).
 Considered: (b) keeping such a byte not known, a stop naming the case; (a) stays within the padding state's functions (`regionBytesP`,
 `regionBits`, `padAllZero`, `padMaybeZero`, `termCopy` unchanged but for the bit's index) and never reaches a value representation:
-the class's members are read from their cells, never from padding, and a memberwise copy ([class.copy.ctor]/14) leaves the
+the class's members are read from their cells, never from padding, and a memberwise copy ([class.copy.ctor]/15) leaves the
 destination's padding its own (S81's [D]); a union's copy makes it not known. **[D]** (S84) `Repr.Pad.wideStore`, not known as `opaque`,
 for the extra bits of a bit-field wider than its type after a store to it or a copy of a class with one (`storeVal`; S82's [I] kept):
 a created object's cell whose bytes hold such a byte is marked (`Alloc.reprWide`, C++ `Cell::reprWide`, `createdWide`, `markWide`), so

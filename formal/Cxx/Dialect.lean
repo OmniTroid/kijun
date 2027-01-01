@@ -1549,18 +1549,18 @@ def catalogue : List Entry := [
     behavior := "Clang 21 and GCC 16 reject every such static_assert: Clang \"read of uninitialized object is not allowed in a constant expression\", GCC \"the value of 'c' is not usable in a constant expression\" (automatic storage) and \"the content of uninitialized storage is not usable in a constant expression\" (dynamic storage)."
     switch := none
     clang := .has probed, gcc := .has probed, msvc := .unknown },
-  { id := "constexpr-unsigned-char-indeterminate-member-copy", kind := .missing, rules := ["[basic.indet]/2", "[class.copy.ctor]/14", "[expr.const.core]/2"]
-    standard := "The implicit copy constructor of a class whose unsigned char member has an erroneous or indeterminate value copies it memberwise ([class.copy.ctor]/14), which [basic.indet]/2 allows for an unsigned char, so the copy in a constant evaluation is constant; a discarded-value cast to unsigned char of such a value is too (S72)."
+  { id := "constexpr-unsigned-char-indeterminate-member-copy", kind := .missing, rules := ["[basic.indet]/2", "[class.copy.ctor]/15", "[expr.const.core]/2"]
+    standard := "The implicit copy constructor of a class whose unsigned char member has an erroneous or indeterminate value copies it memberwise ([class.copy.ctor]/15), which [basic.indet]/2 allows for an unsigned char, so the copy in a constant evaluation is constant; a discarded-value cast to unsigned char of such a value is too (S72)."
     behavior := "Clang 21 rejects the static_assert (\"read of uninitialized object is not allowed in a constant expression\"); GCC 16 accepts it."
     switch := none
     clang := .has probed, gcc := .lacks probed, msvc := .unknown },
-  { id := "constexpr-trivial-copy-indeterminate-member", kind := .extension, rules := ["[class.copy.ctor]/14", "[basic.indet]/2", "[expr.const.core]/2"]
-    standard := "The implicit copy constructor of a non-union class copies each member as by direct-initialization ([class.copy.ctor]/14), so copying an `int` member with an indeterminate or erroneous value produces it, undefined or erroneous behavior ([basic.indet]/2), and the evaluation is not a core constant expression ([expr.const.core]/2). MODEL.md 9.1's S72 [I] on CWG2264 (drafting): the letter, though implementations copy the bytes of a trivially copyable class (S72)."
+  { id := "constexpr-trivial-copy-indeterminate-member", kind := .extension, rules := ["[class.copy.ctor]/15", "[basic.indet]/2", "[expr.const.core]/2"]
+    standard := "The implicit copy constructor of a non-union class copies each member as by direct-initialization ([class.copy.ctor]/15), so copying an `int` member with an indeterminate or erroneous value produces it, undefined or erroneous behavior ([basic.indet]/2), and the evaluation is not a core constant expression ([expr.const.core]/2). MODEL.md 9.1's S72 [I] on CWG2264 (drafting): the letter, though implementations copy the bytes of a trivially copyable class (S72)."
     behavior := "GCC 16 accepts the static_assert (it copies the object representation); Clang 21 rejects it (\"read of uninitialized object is not allowed in a constant expression\")."
     switch := none
     clang := .lacks probed, gcc := .has probed, msvc := .unknown },
-  { id := "constexpr-union-copy-indeterminate", kind := .missing, rules := ["[class.copy.ctor]/15", "[basic.indet]/2", "[expr.const.core]/2"]
-    standard := "The implicit copy constructor of a union copies its object representation ([class.copy.ctor]/15), so copying a union whose member's value is indeterminate reads no value and the constant evaluation is constant (S72)."
+  { id := "constexpr-union-copy-indeterminate", kind := .missing, rules := ["[class.copy.ctor]/16", "[basic.indet]/2", "[expr.const.core]/2"]
+    standard := "The implicit copy constructor of a union copies its object representation ([class.copy.ctor]/16), so copying a union whose member's value is indeterminate reads no value and the constant evaluation is constant (S72)."
     behavior := "GCC 16 rejects the static_assert (\"non-constant condition for static assertion\"); Clang 21 accepts it."
     switch := none
     clang := .lacks probed, gcc := .has probed, msvc := .unknown },

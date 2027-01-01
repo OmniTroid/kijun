@@ -2133,7 +2133,7 @@ DESIGN.md, build order).
   `Formal/AllocCall.lean`'s `whyNot_allocCall` restated. Catalogue: `constexpr-unsigned-char-indeterminate-use` (Clang and GCC, 8
   probes), `constexpr-unsigned-char-indeterminate-member-copy` (Clang, 3 probes), `constexpr-trivial-copy-indeterminate-member` (GCC, 2
   probes), `constexpr-union-copy-indeterminate` (GCC). docs/UNCLEAR.md: [basic.indet]/2 with [basic.fundamental]/7 (`char`), with [stmt.return]/2 (the return statement),
-  [class.copy.ctor]/14 (CWG2264); the partly reused subobject's entry rechecked (revision 121c).
+  [class.copy.ctor]/15 (CWG2264); the partly reused subobject's entry rechecked (revision 121c).
 - S68's remaining stops (S73, MODEL.md 9.1, 9.4 and 14, DESIGN.md component 7 and step 5). Commit 1, behaviour-preserving (snapshot
   unchanged): `TExpr.decay` carries its operand's array type (C++ `TK::Decay`'s `value`), every walker ignoring it. Commit 2: the machine
   checks [conv.array]/1 (CWG3067) against the object a glvalue designates (`decayAt`; a glvalue of type `int[2]` designating an `int`
@@ -2660,7 +2660,7 @@ DESIGN.md, build order).
   the payload; `constInit_mono`, `Formal/Angelic.lean`, `typeAccess_s79` and every other proof hold. Catalogue:
   `constexpr-value-initialization-user-member` (GCC rejects `constexpr T t = T();` for an aggregate with a member of a class with a
   user-provided constexpr default constructor). docs/UNCLEAR.md: new, [dcl.constexpr]/4 with [basic.indet]/1 (an automatic constexpr
-  object's padding) and [class.copy.elision]/1 with [class.copy.ctor]/14 (a copy from a local in a constant evaluation); updated, the
+  object's padding) and [class.copy.elision]/1 with [class.copy.ctor]/15 (a copy from a local in a constant evaluation); updated, the
   [basic.indet]/1 initialized-padding and [class.copy.assign]/12 entries; rechecked 2027-01-01 (revision 121c, issues up to CWG3270, no
   change, compilers unchanged): the ended-storage and partly reused entries, CWG3024, [expr.add]/6 (CWG1701), [expr.assign]/2 (P1839).
 - Special member functions defaulted outside their class, and deleted functions that are not members (S86, MODEL.md 3, 9.2 and 14,

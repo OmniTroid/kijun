@@ -1,5 +1,5 @@
 // expect: exit 13
-// [dcl.fct.def.default]/5, [class.copy.ctor]/14: a copy constructor explicitly defaulted after its first declaration copies
+// [dcl.fct.def.default]/5, [class.copy.ctor]/15: a copy constructor explicitly defaulted after its first declaration copies
 // the base class subobject and the members in order, each by its selected constructor (S86); it is user-provided, so not
 // trivial ([class.copy.ctor]/12)
 extern "C" int putchar(int);

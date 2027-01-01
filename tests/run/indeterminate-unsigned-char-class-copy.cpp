@@ -1,5 +1,5 @@
 // expect: exit 0
-// [class.copy.ctor]/14, [class.copy.assign]/12 with [basic.indet]/2: the implicit copy constructor and copy assignment are
+// [class.copy.ctor]/15, [class.copy.assign]/12 with [basic.indet]/2: the implicit copy constructor and copy assignment are
 // memberwise, and an unsigned char member and the elements of an unsigned char array member carry their indeterminate values
 // (before S72, a stop)
 struct U { unsigned char c; unsigned char a[2]; int i; };

@@ -4466,8 +4466,8 @@ struct Machine {
   }
   // Store a value in the object at `l`, which an initialization or assignment designates. S81 (storeVal in Machine.lean): a
   // class value with a union is a copy or a class prvalue's result, and the copy of a union copies its object representation
-  // ([class.copy.ctor]/15, [class.copy.assign]/13), which the cells do not carry: the padding state of the object stored is not
-  // known. storeValRaw: without that, for the machine's zero steps (padMaybeZero).
+  // ([class.copy.ctor]/16, [class.copy.assign]/13), which the cells do not carry: the padding state of the object stored was not
+  // known (S88: a value read from an object carries its unions' padding states, Val::pads). storeValRaw: without that, for the machine's zero steps (padMaybeZero).
   // S82 (hasWideField in Machine.lean): whether an object of type `ty` has a bit-field wider than its type among its subobjects.
   bool hasWideField(TypeId ty) const {
     Vec<TypeId> cts;
