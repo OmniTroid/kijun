@@ -578,9 +578,13 @@ storage duration are zero (also for a constant-initialized object, which [basic.
 9.1's S81 [I], docs/UNCLEAR.md), of a variable or parameter with automatic storage duration erroneous, of storage a new-expression or an
 allocation function call obtained indeterminate; a zero-initialization makes them zero; the machine knows no other padding (MODEL.md 9.1's
 S81 [D]). The erroneous values are not chosen: an erroneous padding bit makes the byte's value erroneous, and its use erroneous behavior.
-S83: every zero-initialization a value-initialization performs zeroes them, as semantic analysis marks it (`TExpr.padding true`); an
+S83: every zero-initialization a value-initialization performs zeroes them, as semantic analysis marks it (`TExpr.padding .zero`); an
 aggregate initialization, a default-initialization and a user-provided default constructor leave them; a folded form (a constant
-mode's result) leaves them zero where they were zero, else not known (MODEL.md 9.1's S83 [D]). S84: a region allocation has a state of
+mode's result) leaves them zero where they were zero, else not known (MODEL.md 9.1's S83 [D]). S85: a folded form gives the padding
+states its initialization gave in the constant mode, whose result object begins with the state of the variable's storage (zero for
+static, erroneous for automatic storage duration, not known for a temporary a reference extends), and leaves every other byte as the
+storage has it (MODEL.md 9.1's and 9.2's S85 [D]s); S83's rule remains only where the constant mode does not know the result object's
+padding. The bytes of a record of the dynamic type are opaque, as the S80 entry says (S85 fixed their reading as padding). S84: a region allocation has a state of
 its own, not known when made (MODEL.md 9.1's S84 [D]); the padding bits of an object implicit object creation creates are the storage's
 contents before the creation (MODEL.md 9.4's S84 [I]), including a byte's value (`Repr.Pad.byte`); the extra bits of a wide bit-field
 after a store are not known, with a state of their own that names the case in the stop (`Repr.Pad.wideStore`).
@@ -1144,11 +1148,17 @@ constant-evaluated, constant and not.
   zero-initialization (the first step of its `build`), so the machine tells it from its own zero-initialization before an aggregate
   initialization (`trickPad`). Considered: a list of the paths of the subobjects zero-initialized, bytes kept per allocation (step 4).
 - **[D]** (S83) Every zero-initialization the draft performs as a value-initialization's is a mark beside its zero step in the lists of
-  initializations (`TExpr.padding true`, `Elab.markZero`: `T()`, a mem-initializer `m()` of a class, a base class subobject or an array,
+  initializations (`TExpr.padding .zero`, S83's `true`, `Elab.markZero`: `T()`, a mem-initializer `m()` of a class, a base class subobject or an array,
   `{}` of a class that is not an aggregate), which the machine reads as the padding state's zero (`padMark`); every unmarked zero step
   stands for an aggregate initialization's subobjects (`trickPad`), and `padMaybeZero` remains for the machine's own union steps and a
-  folded form's padding (`TExpr.padding false`). Semantic analysis decides, the machine follows (MODEL.md 9.1's S83 [D]; considered: a node
+  folded form's padding where the constant mode does not give it (`PadStep.maybeZero`, S83's `false`; S85's `PadStep.fold`). Semantic analysis decides, the machine follows (MODEL.md 9.1's S83 [D]; considered: a node
   `.zeroInit` beside `.zero`, which every walker of the tree would have to know).
+- **[D]** (S85) The padding of folded forms in the same machinery: the constant mode's result object begins with the padding state of
+  the storage the folded initialization runs in (`Eval.resultPad`), and the boundary returns beside the constituent values the ranges
+  of padding states the initialization set (`Eval.foldedPads`), which `Env.foldObject` writes as the form's last step
+  (`PadStep.fold`); the machine's `.build` drops its own steps' padding ranges and writes them, a byte in none keeping the storage's
+  state. Considered: the full state of the subobject's bytes at the boundary (needs the exact run-time state before a subobject's
+  initialization), a `CVal` case per padding byte (every consumer of a constant value would learn it).
 - **[D]** (S84) The padding of created objects in the same machinery: region allocations know their padding state per range from
   when the machine sets it (`padKnown`), a byte's state is read from the allocation of the storage root's family holding it
   (`familyPadAt`), and `viewChoose` gives each padding byte of a created object of a class type the state of the storage's bits at its
@@ -1657,7 +1667,8 @@ Where the work actually stands, and what was deliberately done out of order:
   `unsigned char`, with the values of objects created over bytes with values (S80), and the bytes of bit-fields and padding, with
   objects of class types created over bytes with values (S81), and bit-fields wider than their type, their layout, values, constant
   evaluation and bytes (S82), and the padding of value-initialized objects, every such zero-initialization marked by semantic analysis
-  (S83), and the padding of objects created over bytes, with S82's after-store stop named (S84), and so is
+  (S83), and the padding of objects created over bytes, with S82's after-store stop named (S84), and the padding of folded forms
+  (S85), and so is
   overloading of functions, member functions,
   constructors and assignment operators (S3, S4); templates are not.
 - Step 1 is built for what the subset uses (S6):
@@ -1716,6 +1727,8 @@ origin of each token and lacks the rest: 64-bit locations into a lossless token 
   state (component 7's S81 entry), and objects of class types created over bytes; since S82 the value bits and padding bits of
   bit-fields wider than their type; since S83 the padding of every value-initialization's zero-initialization, marked by semantic analysis;
   since S84 a created class's padding from the storage's contents, region allocations' padding states and a byte's value among them;
+  since S85 the padding of objects initialized through the constant mode (folded forms) and the bytes of records of the dynamic type
+  opaque;
   byte-level memory itself, with pointers' provenance, the bytes of storage whose objects ended, the extra bits of a wide bit-field
   after a store and modifications of another object's bytes, is still deferred. Meanwhile the evaluator must only execute what semantic
   analysis decided, explicit in the typed tree: conversions, the functions chosen, temporaries,

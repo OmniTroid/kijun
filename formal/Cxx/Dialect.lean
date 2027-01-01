@@ -1234,6 +1234,11 @@ def catalogue : List Entry := [
     behavior := "GCC 16 rejects them, calling the variable incompletely initialized, and the static_assert's condition non-constant; Clang accepts them."
     switch := none
     clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "constexpr-value-initialization-user-member", kind := .missing, rules := ["[dcl.constexpr]/6", "[dcl.init.general]/9", "[class.default.ctor]/4"]
+    standard := "Value-initialization `T()` of an aggregate `T { S s; int k; }` whose member's class has a user-provided constexpr default constructor zero-initializes the object and then default-initializes it by its implicitly defined default constructor, which is constexpr: `constexpr T t = T();` is well-formed, `t.k` zero (probe 1, S85)."
+    behavior := "GCC 16 rejects it (\"'T{S{2}}' is not a constant expression\", \"because it refers to an incompletely initialized variable\"); Clang accepts it."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
   { id := "union-bit-field-narrowing", kind := .missing, rules := ["[dcl.init.list]/7.4", "[dcl.init.aggr]/4", "[class.bit]/4"]
     standard := "The list-initialization of a union's bit-field member `unsigned b : 3` from the constant `9` converts an `int` to `unsigned int`, the bit-field's type; the source is a constant expression whose value fits into the target type, so it is not narrowing, and the bit-field's value is implementation-defined ([dcl.init.general]/15.9): `union U { unsigned b : 3; int i; }; U u{9};` (probe 1) and `union V { int i; unsigned b : 3; }; V v{.b = 9};` (probe 2) are well-formed (S49)."
     behavior := "GCC 16 rejects both, calling the conversion from `int` to `unsigned char:3` narrowing (it does not for the same member of a class that is not a union); Clang accepts them, the bit-field holding 1."

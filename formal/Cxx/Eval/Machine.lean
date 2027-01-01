@@ -213,7 +213,8 @@ structure Alloc where
   erroneous for a variable or parameter with automatic storage duration and indeterminate for storage of dynamic storage duration
   a new-expression or an allocation function call obtained ([basic.indet]/1: "the bytes comprising the storage for the object have
   the following initial value"); not known (opaque) for every other allocation (temporaries, whose storage duration CWG1634 leaves
-  open, the exception object, region allocations, the constant mode's). Padding retains it "until that value is replaced"
+  open, the exception object, region allocations, the constant mode's; S85: but the result object of `Eval.constEvalObj`, which begins
+with the state of the storage of the variable it stands for, `resultPad`). Padding retains it "until that value is replaced"
   ([basic.indet]/1) except where `pads` says otherwise. -/
   pad : Repr.Pad := .opaque
   /-- S81: the byte ranges `[lo, hi)` of its storage whose padding state changed since it was obtained, the latest first: zeroed
@@ -698,8 +699,11 @@ other becomes not known. S83 (MODEL.md 9.1's S83 [D]): since semantic analysis m
 (`TExpr.padding true`), only the machine's own steps whose padding the draft's initialization does not settle in the padding
 state's vocabulary remain here: a union in the zero-initialization before an aggregate initialization (`trickPad`: its members'
 initialization from `{}`, [dcl.init.aggr]/5.1, not modelled for padding), the member the machine's zero step made active in an
-initialization (`setActive`'s `init`) or a folded form ended (`endActive`'s `fold`), and a folded form's padding bits
-(`TExpr.padding false`, `padMark`), whose initialization the fold does not record. -/
+initialization (`setActive`'s `init`) or a folded form ended (`endActive`'s `fold`), and a folded form's padding bits where the
+constant mode does not give them (`PadStep.maybeZero`, `padMark`). S85: a folded form with the constant mode's padding states
+(`PadStep.fold`, its last step) drops what its own union steps (`trickPad`'s union, `setActive`'s `init`, `endActive`'s `fold`) did
+here (`evalInto`'s `.build`), so those uses remain observable only in aggregate initializations' unions and in the folded forms of
+`PadStep.maybeZero`. -/
 def padMaybeZero (i lo hi : Nat) : M Unit := do
   let al ← getAlloc i
   if padAllZero al lo hi then return
@@ -1420,6 +1424,13 @@ def padMark (loc : Loc) (s : PadStep) : M Unit := do
   | .zero => setPads loc.alloc lo hi .zero
   | .maybeZero => padMaybeZero loc.alloc lo hi
   | .fold rs => setFoldPads loc.alloc lo hi rs
+
+/-- S85: a folded form's list of initializations whose last step is its padding step (`PadStep.fold`, `Env.foldObject`): the
+steps before it and the step's ranges; `none` for any other list. -/
+def foldLast (inits : List (List Nat × TExpr)) : Option (List (List Nat × TExpr) × List (Nat × Nat × Repr.Pad)) :=
+  match inits.getLast? with
+  | some ([], .padding (.fold rs)) => some (inits.dropLast, rs)
+  | _ => none
 
 /-- S69: the objects within their lifetime of allocation `al` that overlap the bytes from `s` to `e` of its storage root, from
 the object at `path` of type `ty` at offset `off` of the root's storage, with whether a subobject within its lifetime of that
@@ -6712,15 +6723,28 @@ def evalInto (fuel : Nat) (c : Ctx) (e : TExpr) (loc : Loc) : M Unit :=
   | fuel + 1 =>
     match e with
     | .build ty inits => do
-      -- zero-initialized, then the values written in element order ([dcl.init.aggr]/8); S65: unless a subobject is not
-      -- zero-initialized (`buildZeroes`), the rest then zeroed by the list's own `zero` steps (`Env.buildInits`)
-      if buildZeroes inits then storeValRaw loc (.obj (zeroList (← get).layouts 1000 ty))
-      -- S81: the padding: the machine's zero-initialization before an aggregate initialization is `trickPad`'s; S83: a
-      -- value-initialization's zero-initialization is a step of the list, its mark (`TExpr.padding .zero`, `padMark`), and so is
-      -- a folded form's (`TExpr.padding .maybeZero`; before S83 both were decided here, `zeroInitMarked`, `foldMarked`)
-      let a ← getAlloc loc.alloc
-      if buildZeroes inits then trickPad loc.alloc a.ty loc.path 1000 [] ty
-      initKnown fuel c (initList fuel c loc inits)
+      match foldLast inits with
+      | some (body, rs) => do
+        -- S85 (MODEL.md 9.1's S85 [D]): a folded form whose last step gives the padding states its initialization gave: its
+        -- other steps (the literals, the union steps, the records) stand for no step of that initialization, so the padding
+        -- ranges they set (`trickPad`'s union, `setActive`'s `init`, `endActive`'s `fold`, a wide bit-field's store) are dropped,
+        -- the storage's padding state as before the form, then the step's ranges written (`padMark`); a byte in none keeps its
+        -- state ([basic.indet]/1: "until that value is replaced")
+        let before := (← getAlloc loc.alloc).pads
+        evalInto fuel c (.build ty body) loc
+        let al ← getAlloc loc.alloc
+        modify fun s => { s with allocs := s.allocs.set! loc.alloc { al with pads := before } }
+        padMark loc (.fold rs)
+      | none => do
+        -- zero-initialized, then the values written in element order ([dcl.init.aggr]/8); S65: unless a subobject is not
+        -- zero-initialized (`buildZeroes`), the rest then zeroed by the list's own `zero` steps (`Env.buildInits`)
+        if buildZeroes inits then storeValRaw loc (.obj (zeroList (← get).layouts 1000 ty))
+        -- S81: the padding: the machine's zero-initialization before an aggregate initialization is `trickPad`'s; S83: a
+        -- value-initialization's zero-initialization is a step of the list, its mark (`TExpr.padding .zero`, `padMark`), and so is
+        -- a folded form's (`TExpr.padding .maybeZero`, S85's `.fold`; before S83 both were decided here, `zeroInitMarked`, `foldMarked`)
+        let a ← getAlloc loc.alloc
+        if buildZeroes inits then trickPad loc.alloc a.ty loc.path 1000 [] ty
+        initKnown fuel c (initList fuel c loc inits)
     | .cond _ cnd a b => do
       let cv ← asInt (← evalR fuel c cnd)
       evalInto fuel c (if cv != 0 then a else b) loc

@@ -817,7 +817,7 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
   still revision 121c, issues up to CWG3270, no issue on partial reuse; compilers unchanged (21.1.8, 16.2.0), probes not rerun; kijun
   keeps its stops.
   partly (`tests/run/ub-operator-new-non-allocating-subobject-other-type-block-exit.cpp`), and `p.a` then stops as after the placement;
-  kijun keeps the stop.
+  kijun keeps the stop. Rechecked in S85 (2027-01-01): still revision 121c (issues up to CWG3270), no issue on it, still not decided; compilers unchanged (Clang 21.1.8, GCC 16.2.0), probes not rerun.
 
 ### [basic.life]/2, [intro.object]/8: does a reuse of storage at the address of a base class subobject of zero size end its lifetime?
 
@@ -950,7 +950,7 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
   sequence can be indexed, as `memcpy` needs) is the open question. kijun keeps the stop (since S80 also
   `tests/run/later-repr-arithmetic-into-int.cpp`); reads of byte 0 now run (the entry on char access above). Rechecked in S81
   (2026-12-31): still no P1839 wording, the CWG list unchanged (revision 121c, issues up to CWG3270, CWG1701 open); kijun keeps the
-  stop; compilers unchanged, probes not rerun. Rechecked in S82 (2027-01-01): still revision 121c (issues up to CWG3270), CWG1701 still open, no P1839 wording in the tracked draft; compilers unchanged (21.1.8, 16.2.0), probes not rerun; kijun keeps its reading. Rechecked in S83 (2027-01-01): still revision 121c (issues up to CWG3270), CWG1701 still open, no P1839 wording; compilers unchanged, probes not rerun. Rechecked in S84 (2027-01-01): still revision 121c (issues up to CWG3270), CWG1701 still open, no P1839 wording; compilers unchanged, probes not rerun. Probes: `tests/unclear/expr-add-6-char-arithmetic.{1,2}.cpp`.
+  stop; compilers unchanged, probes not rerun. Rechecked in S82 (2027-01-01): still revision 121c (issues up to CWG3270), CWG1701 still open, no P1839 wording in the tracked draft; compilers unchanged (21.1.8, 16.2.0), probes not rerun; kijun keeps its reading. Rechecked in S83 (2027-01-01): still revision 121c (issues up to CWG3270), CWG1701 still open, no P1839 wording; compilers unchanged, probes not rerun. Rechecked in S84 (2027-01-01): still revision 121c (issues up to CWG3270), CWG1701 still open, no P1839 wording; compilers unchanged, probes not rerun. Probes: `tests/unclear/expr-add-6-char-arithmetic.{1,2}.cpp`. Rechecked in S85 (2027-01-01): still revision 121c (issues up to CWG3270), CWG1701 still open; compilers unchanged (Clang 21.1.8, GCC 16.2.0), probes not rerun.
 
 ### [intro.object]/14, [new.delete.placement]/2: what is "the returned region of storage" of the non-allocating form, and what does it return when it creates no object?
 
@@ -1358,7 +1358,7 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
   probes not rerun; kijun keeps its stop. Rechecked in S80 (2026-12-31): still revision 121c (issues up to
   CWG3270), CWG3024 still open; compilers unchanged (21.1.8, 16.2.0), probes not rerun; kijun keeps its stop. Rechecked in S81
   (2026-12-31): still revision 121c (issues up to CWG3270), CWG3024 still open, compilers unchanged, probes not rerun; kijun keeps
-  its stop. Rechecked in S82 (2027-01-01): still revision 121c (issues up to CWG3270), CWG3024 still open; compilers unchanged (21.1.8, 16.2.0), probes not rerun; kijun keeps its reading. Rechecked in S83 (2027-01-01): still revision 121c (issues up to CWG3270), CWG3024 still open; compilers unchanged, probes not rerun. Rechecked in S84 (2027-01-01): still revision 121c (issues up to CWG3270), CWG3024 still open; compilers unchanged, probes not rerun. Probes: `tests/unclear/dcl-align-1-reference.{1,2}.cpp`.
+  its stop. Rechecked in S82 (2027-01-01): still revision 121c (issues up to CWG3270), CWG3024 still open; compilers unchanged (21.1.8, 16.2.0), probes not rerun; kijun keeps its reading. Rechecked in S83 (2027-01-01): still revision 121c (issues up to CWG3270), CWG3024 still open; compilers unchanged, probes not rerun. Rechecked in S84 (2027-01-01): still revision 121c (issues up to CWG3270), CWG3024 still open; compilers unchanged, probes not rerun. Probes: `tests/unclear/dcl-align-1-reference.{1,2}.cpp`. Rechecked in S85 (2027-01-01): still revision 121c (issues up to CWG3270), CWG3024 still open; compilers unchanged (Clang 21.1.8, GCC 16.2.0), probes not rerun.
 
 ### [dcl.align]/4, /6: does a declaration whose only alignment-specifier is `alignas(0)` "have an alignment-specifier" for /6?
 
@@ -1508,7 +1508,7 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
   wording, CWG list unchanged.
 - **Status**: candidate Core issue (the congruence bullets of CWG2901, CD7, applied to char access; P1839 not adopted). CWG list read
   2026-12-31 (revision 121c, dated 2026-12-10, issues up to CWG3270): no issue on it; related CWG350 (open, signed char and object
-  representations), CWG1701 (open, "Array vs sequence in object representation"). Rechecked in S82 (2027-01-01): still revision 121c (issues up to CWG3270), no issue on char access, no P1839 wording for [expr.assign]/2 (CWG350, CWG1701 open); compilers unchanged (21.1.8, 16.2.0), probes not rerun; kijun keeps its reading. Rechecked in S83 (2027-01-01): still revision 121c (issues up to CWG3270), no P1839 wording for [expr.assign]/2; compilers unchanged, probes not rerun. Rechecked in S84 (2027-01-01): still revision 121c (issues up to CWG3270), no P1839 wording for [expr.assign]/2; compilers unchanged, probes not rerun. Probes: `tests/unclear/conv-lval-3-char-access.{1,2,3}.cpp`.
+  representations), CWG1701 (open, "Array vs sequence in object representation"). Rechecked in S82 (2027-01-01): still revision 121c (issues up to CWG3270), no issue on char access, no P1839 wording for [expr.assign]/2 (CWG350, CWG1701 open); compilers unchanged (21.1.8, 16.2.0), probes not rerun; kijun keeps its reading. Rechecked in S83 (2027-01-01): still revision 121c (issues up to CWG3270), no P1839 wording for [expr.assign]/2; compilers unchanged, probes not rerun. Rechecked in S84 (2027-01-01): still revision 121c (issues up to CWG3270), no P1839 wording for [expr.assign]/2; compilers unchanged, probes not rerun. Probes: `tests/unclear/conv-lval-3-char-access.{1,2,3}.cpp`. Rechecked in S85 (2027-01-01): still revision 121c (issues up to CWG3270), no P1839 wording in the tracked draft; compilers unchanged (Clang 21.1.8, GCC 16.2.0), probes not rerun.
 
 ### [basic.life]/2, [intro.object]/3, /4: do the elements of an array of unsigned char providing storage for an object end their lifetimes, and may they be read then?
 
@@ -1552,7 +1552,7 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
   still revision 121c (dated 2026-12-10), issues up to CWG3270, no issue on it (CWG2821, review, "Lifetime, zero-initialization, and
   dynamic initialization", is about when a statically zero-initialized variable's lifetime begins); kijun keeps the stop.
 - **Status**: candidate Core issue. CWG list read 2026-12-31 (revision 121c): no issue; related CWG3219 (open, acquiring value representations
-  and indeterminate values), CWG2960 (open, discontiguous object lifetime). Rechecked in S82 (2027-01-01): still revision 121c (issues up to CWG3270), no issue on the bytes of ended storage or padding in reused storage (CWG3219, CWG2960 open); not decided; compilers unchanged (21.1.8, 16.2.0), probes not rerun; kijun keeps its reading. Rechecked in S83 (2027-01-01): still revision 121c (issues up to CWG3270), CWG3219 and CWG2960 still open; not decided; compilers unchanged, probes not rerun. Rechecked in S84 (2027-01-01): still revision 121c (issues up to CWG3270), CWG3219 and CWG2960 still open; not decided. S84 probed it again for the padding of a created class: an S created where an S whose lifetime an explicit destructor call ended is (S76's exact object), then an unsigned char over its padding byte (`tests/run/later-operator-new-non-allocating-class-padding-over-ended-object.cpp`): Clang 21.1.8 and GCC 16.2.0 exit 7 at -O0 and -O2 (the byte read 0, the old padding), no sanitizer report; kijun stops (the root's padding state not known after the end of a lifetime, `padKnown`). Probes: `tests/unclear/basic-life-2-ended-storage-bytes.{1,2}.cpp`.
+  and indeterminate values), CWG2960 (open, discontiguous object lifetime). Rechecked in S82 (2027-01-01): still revision 121c (issues up to CWG3270), no issue on the bytes of ended storage or padding in reused storage (CWG3219, CWG2960 open); not decided; compilers unchanged (21.1.8, 16.2.0), probes not rerun; kijun keeps its reading. Rechecked in S83 (2027-01-01): still revision 121c (issues up to CWG3270), CWG3219 and CWG2960 still open; not decided; compilers unchanged, probes not rerun. Rechecked in S84 (2027-01-01): still revision 121c (issues up to CWG3270), CWG3219 and CWG2960 still open; not decided. S84 probed it again for the padding of a created class: an S created where an S whose lifetime an explicit destructor call ended is (S76's exact object), then an unsigned char over its padding byte (`tests/run/later-operator-new-non-allocating-class-padding-over-ended-object.cpp`): Clang 21.1.8 and GCC 16.2.0 exit 7 at -O0 and -O2 (the byte read 0, the old padding), no sanitizer report; kijun stops (the root's padding state not known after the end of a lifetime, `padKnown`). Probes: `tests/unclear/basic-life-2-ended-storage-bytes.{1,2}.cpp`. Rechecked in S85 (2027-01-01): still revision 121c (issues up to CWG3270), no issue on the bytes of ended storage or padding in reused storage, still not decided; compilers unchanged (Clang 21.1.8, GCC 16.2.0), probes not rerun.
 
 ### [basic.start.static]/2, [basic.indet]/1: what are the padding bits of a constant-initialized object with static storage duration?
 
@@ -1602,6 +1602,10 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
 - **Status**: candidate Core issue. CWG list read 2026-12-31 (revision 121c): no issue; related CWG3219 (open, "Acquiring value
   representations and indeterminate or erroneous values"). Rechecked in S83 (2027-01-01): still revision 121c (issues up to CWG3270),
   CWG3219 open. Probe: `tests/unclear/basic-indet-1-initialized-padding.1.cpp`, and S83's `tests/run/eb-repr-read-padding-meminit-*.cpp`.
+- **S85**: the same forms through the constant mode's folded forms (an automatic constexpr object initialized by a user-provided
+  constexpr constructor, by `return S{{}, 2};`, by `e{}` of a union's empty member; `tests/run/eb-repr-read-padding-folded-*.cpp`) keep the
+  erroneous padding under (a), as their run-time forms do; Clang 21.1.8 exits 7 at -O0 and -O2 (a constant image), GCC 16.2.0 the stack's
+  byte at -O0 for the last two (8, 86), 7 at -O2. See the [dcl.constexpr]/4 entry; rechecked 2027-01-01 (revision 121c, CWG3219 open).
 
 ### [dcl.init.list]/3, [dcl.init.aggr]/6, [dcl.init.general]/8: are the padding bits of `B b{}` zero, as those of `B b = B();` are?
 
@@ -1792,6 +1796,60 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
 - Clang and GCC differ at -O0; GCC's result follows (b); kijun gives exit 0 (reading (a)), so no test of tests/run depends on it.
 - **Status**: candidate Core issue. CWG list read 2026-12-31 (revision 121c): no issue on padding; related CWG2264 (drafting, "Memberwise
   copying with indeterminate value"). Probe: `tests/unclear/class-copy-assign-12-padding.1.cpp`.
+- **S85**: a copy in a constant evaluation, `S s = S(); return s;` initializing an automatic constexpr variable, leaves the variable's
+  erroneous padding under (a) (the [class.copy.elision]/1 entry: no elision there); Clang 21.1.8 and GCC 16.2.0 read 0 at -O0 and -O2,
+  GCC -O0 the stack's bytes where the variable's initializer is an aggregate local (`tests/unclear/class-copy-elision-1-constexpr-result-padding.2.cpp`).
+  Rechecked 2027-01-01: revision 121c, CWG2264 unchanged.
+
+### [dcl.constexpr]/4, [basic.indet]/1: are the padding bits of an automatic constexpr object what its initialization leaves in its storage?
+
+- **Wording**: [dcl.constexpr]/4: "An invocation of a constexpr function in a given context produces the same result as an invocation
+  of an equivalent non-constexpr function in the same context in all respects except that" it can appear in a constant expression and
+  copy elision is not performed; [basic.indet]/1: the bytes of automatic storage have erroneous values, and "If no initialization is
+  performed for an object (including subobjects), such a byte retains its initial value until that value is replaced"; what a constant
+  expression determines of a class prvalue is its constituent values ([intro.object]/12, [expr.const.const]/4), which padding is not.
+  Readings: (a) the object of a constexpr variable with automatic storage duration is initialized as by the same initialization at run
+  time, so its padding bits keep the storage's erroneous values where no step of the initialization (a zero-initialization,
+  [dcl.init.general]/5) replaced them; (b) the constant evaluation determines the object's value only, and its padding bits are
+  unspecified (or what the implementation emits, zero in a constant image).
+- **kijun**: (a) (MODEL.md 9.2's S85 [I]; `resultPad`, `foldedPads` in `formal/Cxx/Eval/Const.lean`, `PadStep.fold` in
+  `formal/Cxx/Sema/Elab.lean`, comments naming [dcl.constexpr]/4 and [basic.indet]/1): the constant mode's result object begins with the
+  padding state of the variable's storage (erroneous for automatic, zero for static storage duration), and the folded form writes the
+  states the initialization gave (a value-initialization's zero) and leaves the others: `constexpr W w;` with a user-provided
+  constructor reads an erroneous byte (`tests/run/eb-repr-read-padding-folded-user-constructor.cpp`, `-user-constructor-member`,
+  `-return-aggregate`, `-aggregate-member-user`, `-base-constructor`, `-union-member-braced`), `constexpr E e = g();` for a `g` returning
+  `E()` a zero one (`repr-read-padding-folded-value-init.cpp` and the other `repr-read-padding-folded-*.cpp`).
+- **Clang** (21.1.8, `-std=c++2c -pedantic-errors`): probes 1 to 3 accepted; exit 7 at -O0 and -O2 (the byte 0: the object is copied
+  from a constant image), no sanitizer report.
+- **GCC** (16.2.0, same flags): probes 1 to 3 accepted; probe 1 exit 7 at -O0 and -O2; probe 2 exit 8 at -O0 (the stack's byte: GCC
+  stores the members of `S{{}, 2}`, not the padding), 7 at -O2; probe 3 exit 86 at -O0 (2 in another run), 7 at -O2; no sanitizer report.
+- A binary cannot tell an erroneous value from another ([basic.indet]/1: each erroneous value is "determined by the implementation");
+  GCC at -O0 leaves the stack's bytes in the padding, as reading (a) allows and (b) does too; Clang's zero is allowed by both. The
+  compilers' constant evaluators cannot show it either: reading the padding of such an object in a constant expression needs
+  `std::bit_cast` (indeterminate padding bits, [bit.cast]/3), outside the subset. kijun's reading (a) makes no binary's result wrong.
+- **Status**: candidate Core issue (not checked beyond the CWG list: revision 121c, issues up to CWG3270, 2027-01-01, no issue on
+  it; related CWG3219, open). Probes: `tests/unclear/dcl-constexpr-4-folded-padding.{1,2,3}.cpp`.
+
+### [class.copy.elision]/1, [class.copy.ctor]/14, [basic.indet]/1: what padding has the result object of a constexpr call whose return statement copies a local?
+
+- **Wording**: [class.copy.elision]/1: "Copy elision is not permitted where an expression is evaluated in a context requiring a constant
+  expression ([expr.const.const]) and in constant initialization ([basic.start.static])", with [dcl.constexpr]/4's second bullet; a
+  constexpr variable "shall be constant-initializable" ([dcl.constexpr]/6). [class.copy.ctor]/14: the implicitly-defined copy
+  constructor "performs a memberwise copy of its bases and members", which leaves the destination's padding (S81's [I],
+  docs/UNCLEAR.md's [class.copy.assign]/12 entry). Readings: (a) the initializer of an automatic constexpr variable is such a context
+  (its full-expression must be a constant expression), so `S s = S(); return s;` copies the local into the result object, the
+  variable, whose padding keeps its erroneous values; (b) it is not (the variable has no constant initialization, which is for static
+  storage duration), elision is permitted, and the padding is the local's zero or the variable's erroneous one, unspecified.
+- **kijun**: (a) (MODEL.md 9.2's S85 [I]; the constant mode performs no copy elision, `Eval.constEvalObj`; S81's [I] on the memberwise
+  copy): `tests/run/eb-repr-read-padding-folded-return-local-copy.cpp` is erroneous.
+- **Clang** (21.1.8, `-std=c++2c -pedantic-errors`): probe 1 exit 7 at -O0 and -O2; probe 2 (the same call initializing an automatic
+  variable that is not constexpr and a constexpr one) exit 3 at -O0 and -O2 (both bytes 0); no sanitizer report.
+- **GCC** (16.2.0, same flags): probe 1 exit 7 at -O0 and -O2; probe 2 exit 0 at -O0 (both bytes the stack's: no zero reaches either
+  object's padding), 3 at -O2; no sanitizer report.
+- As in the [dcl.constexpr]/4 entry, the binaries cannot tell an erroneous value from zero; GCC -O0's stack bytes in the constexpr
+  object show no zero-initialized padding reached it, as under (a). kijun takes (a).
+- **Status**: candidate Core issue (CWG list 2027-01-01, revision 121c, up to CWG3270: no issue). Probes:
+  `tests/unclear/class-copy-elision-1-constexpr-result-padding.{1,2}.cpp`.
 
 ### [class.bit]/1, [basic.fundamental]/10: what is the width of `bool`, so whether `bool b : 9` (or `bool b : 4`) has padding bits?
 

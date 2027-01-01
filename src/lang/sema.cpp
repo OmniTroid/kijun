@@ -10448,10 +10448,13 @@ struct Sema {
     if (!p.overflow && types[st].kind == TyKind::Class) {
       Vec<ConstObjVal> vals;
       Vec<u32> paths;
-      constObjCall(obj, isStatic, ty, p, e, r, vals, paths);
-      bool good = r.ok && foldObject(st, vals, paths, out, r);
+      Vec<PadRange> pads;
+      bool padsKnown = false;
+      constObjCall(obj, isStatic, ty, p, e, r, vals, paths, padsKnown, pads);
+      bool good = r.ok && foldObject(st, vals, paths, out, r, padsKnown ? &pads : nullptr);
       free(vals.p);
       free(paths.p);
+      free(pads.p);
       return good;
     }
     constCall(e, r);
@@ -10490,11 +10493,13 @@ struct Sema {
   }
   // Env.foldObject in Elab.lean (S55): the folded form of the initialization of an object of class type `ty` whose
   // constituent values are `vals`: a Build of the literals of its scalars, which zero-initializes it and writes them;
-  // (S57) each union's record of its active member by unionFold's step.
-  bool foldObject(TypeId ty, const Vec<ConstObjVal>& vals, const Vec<u32>& paths, u32& out, ConstResult& r) {
+  // (S57) each union's record of its active member by unionFold's step; S85: the padding states the initialization gave
+  // (`pads`, constEvalObj's foldedPads) as its last step (TK::Padding, `op` 1), or where the constant mode does not give them
+  // (null) S83's first step (TK::Padding unset, `op` 0).
+  bool foldObject(TypeId ty, const Vec<ConstObjVal>& vals, const Vec<u32>& paths, u32& out, ConstResult& r,
+                  const Vec<PadRange>* pads = nullptr) {
     Vec<TInit> lits;
-    // S83: its padding bits, which the fold does not record, first (TK::Padding unset, Machine::foldMarked)
-    lits.push(TInit{prog.paths.n, 0, mk(TK::Padding)});
+    if (!pads) lits.push(TInit{prog.paths.n, 0, mk(TK::Padding)});
     for (u32 i = 0; i < vals.n; i++) {
       Path q = Path().then(paths.p + vals[i].pathFrom, vals[i].pathN);
       if (!q.overflow && unionAtPath(ty, q.p, q.n)) {
@@ -10564,6 +10569,15 @@ struct Sema {
       free(dpaths.p);
       free(dcls.p);
     }
+    // S85 (MODEL.md 9.1's S85 [D]): last, so that they supersede the padding of the form's own steps (Machine's Build)
+    if (pads) {
+      u32 m = mk(TK::Padding);
+      prog.exprs[m].op = 1;
+      prog.exprs[m].argsFrom = prog.padRanges.n;
+      for (u32 i = 0; i < pads->n; i++) prog.padRanges.push((*pads)[i]);
+      prog.exprs[m].argsN = pads->n;
+      lits.push(TInit{prog.paths.n, 0, m});
+    }
     out = build(ty, lits.p, lits.n);
     free(lits.p);
     return true;
@@ -10571,9 +10585,9 @@ struct Sema {
   // Env.constObjCall in Elab.lean (S55): the machine's constant mode on the initialization by the class prvalue `e` of the
   // subobject at `p` of an object of type `ty`, the object `obj` if given.
   void constObjCall(const Obj* obj, bool isStatic, TypeId ty, const Path& p, u32 e, ConstResult& r, Vec<ConstObjVal>& vals,
-                    Vec<u32>& paths) {
+                    Vec<u32>& paths, bool& padsKnown, Vec<PadRange>& pads) {
     Query q(*this);
-    constEvalObj(t, prog, types, q, obj, isStatic, ty, p.p, p.n, e, r, vals, paths);
+    constEvalObj(t, prog, types, q, obj, isStatic, ty, p.p, p.n, e, r, vals, paths, padsKnown, pads);
   }
   // Env.constDestroy in Elab.lean (S55): [expr.const.defns]/3's hypothetical expression destroying `o` of type `ty`.
   void constDestroy(const Obj& o, bool isStatic, TypeId ty, ConstResult& r) {
@@ -11846,10 +11860,13 @@ struct Sema {
     if (!constImpl(in.e)) return false;
     Vec<ConstObjVal> vals;
     Vec<u32> paths;
+    Vec<PadRange> pads;
+    bool padsKnown = false;
     ConstResult r;
-    constObjCall(&g.obj, true, g.ty, p, in.e, r, vals, paths);
+    constObjCall(&g.obj, true, g.ty, p, in.e, r, vals, paths, padsKnown, pads);
     free(vals.p);
     free(paths.p);
+    free(pads.p);
     if (r.ok || !stops(r.why)) return true;
     char m[1300];
     snprintf(m, sizeof m, "the constant evaluation of a call of a constexpr function is not in the reference yet: %s", resultMessage(r));

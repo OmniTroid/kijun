@@ -2923,16 +2923,39 @@ value-initialized from `{}`, then marked; S81's zeroing of such a class without 
 `padMaybeZero` remains only for the machine's own steps whose padding the draft's initialization does not settle in the padding state's
 vocabulary: a union in `trickPad` (its members' initialization from `{}` not modelled for padding), the member the machine's zero step made
 active in an initialization (`setActive`'s `init`) or a folded form ended (`endActive`'s `fold`), and a folded form's padding bits
-(`TExpr.padding false`, the first step of `Env.foldObject`'s `build`: the constant mode's result crosses as constituent values, which do
-not record what the initialization did to the padding bits, so they are zero where they were zero, else not known; before S83 the folded
-form was taken for an aggregate initialization, a bug: `constexpr E e = g();` for `constexpr E g() { return E(); }` read an erroneous
-byte, `constexpr W w;` for `W { E e; constexpr W() {} }` a zero one where it is erroneous). A mark is no initialization of the object as a
+where the constant mode does not give them (S83: `TExpr.padding false`, the first step of `Env.foldObject`'s `build`, zero where they
+were zero, else not known; S85: `PadStep.maybeZero`, only where the result object's padding state is not known, the S85 [D] below; before
+S83 the folded form was taken for an aggregate initialization, a bug: `constexpr E e = g();` for `constexpr E g() { return E(); }` read
+an erroneous byte, `constexpr W w;` for `W { E e; constexpr W() {} }` a zero one where it is erroneous). A mark is no initialization of the object as a
 whole (`wholeInit`, C++ `wholeIn`: a list may be the mark alone). Considered: a node `.zeroInit ty` beside `.zero ty`, which every walker of
 the typed tree (the constant evaluators, the sequencing step, `odrUses`, `numberExt`, both mirrors) would have to treat as `.zero`; S81's
 first step of a `build` extended to every position, which a mem-initializer's list (no `build`) cannot hold; the mark beside the step
 leaves every zero step as it was, so removing the marks gives the tree without them (`Formal/PadZero.lean`'s `markZero_unmark`), and the
 snapshot of both tools was unchanged with the marks written and not read. S83 also fixed `m()` of an array member, which zeroed the array
 and initialized no element by its constructor (since the first commit; `Env.valueInitSub`).
+
+**[D]** (S85) The padding of folded forms. The mark's payload is `PadStep` (`TExpr.padding`; C++ `TK::Padding` with `flag` and
+`op`): `zero` (S83's `true`), `maybeZero` (S83's `false`) and `fold rs`, the ranges `[lo, hi)` by their offsets from the subobject with
+the padding state the initialization the folded form stands for gave them in the constant mode (`Eval.foldedPads`, 9.2's S85 [D];
+C++ ranges in `Program::padRanges`). `Env.foldObject` writes `fold rs` as the form's **last** step, after the literals, the union steps
+and the records (C++ `Sema::foldObject`), where the constant mode gives the padding; S83's `maybeZero` first step where it does not
+(the result object's padding not known: an object in it ended its lifetime, a reuse, beyond 65536 bytes). The machine's `.build` of such
+a list (`Eval.foldLast`; C++ `TK::Build`) runs the other steps, then restores the allocation's padding ranges to what they were before
+the form (the padding ranges its own steps set, `trickPad`'s union, `setActive`'s `init`, `endActive`'s `fold`, a wide bit-field's
+store, stand for no step of the initialization) and writes the ranges (`padMark`, `setFoldPads`): a byte in a range gets its state, a
+byte in none keeps the state the storage had before the form ([basic.indet]/1: "until that value is replaced"), so a folded subobject
+after a value-initialization's mark keeps its zero. `padMaybeZero`'s remaining uses: a union in `trickPad` (an aggregate
+initialization's union members from `{}`), `setActive`'s `init` and `endActive`'s `fold`, observable now only outside folded forms with
+`fold` and in the `maybeZero` forms. Considered: the brief's full state of the subobject's bytes at the boundary, which needs the state
+the storage has at run time before the subobject's initialization exactly (a folded subobject after `T()`'s mark starts zero, not
+erroneous), and a `CVal` case per padding byte, which every consumer of a `CVal` (`Consts`, `constInit`, `Env.storeConst`, `termCopy`,
+the pure evaluators) would have to learn; `Bool` with a second constructor beside `padding`, which every walker would learn. Step 3a
+(the payload) was its own commit with both tools' binaries byte-identical to the snapshot's. **Bug fixed** (since S81, its own
+commit): the storage walks gave a record of the dynamic type's bytes (the first 8 of each subobject with a record of its own,
+`ClassLayout.vptr`) no leaf, so they read as padding, where DESIGN.md component 1's S80 entry makes them opaque: byte 0 of an automatic
+`P p;` of a polymorphic class was called erroneous, of a static one read 0 (Clang and GCC read the virtual table address's low byte),
+an unsigned char created over it erroneous; `recordLeaves` (C++ `Machine::recordLeaves`) gives them opaque leaves in `byteAt` and
+`regionLeaves`, the stop naming a record of the dynamic type (`later-repr-read-record-*.cpp`).
 
 **[D]** (S84) Region allocations have a padding state of their own, by their own offsets (`padKnown` no longer excludes `Alloc.region`;
 C++ the same): not known when made (`Alloc.pad` opaque, `Formal/CreatedPad.lean`'s `padAt_fresh`), known per range where the machine
@@ -4244,6 +4267,28 @@ is constant, as Clang and GCC give it (candidate Core issue against the letter).
 S75 [D] on objects created within the evaluation: one outside its lifetime there is the undefined operation bullet
 (`NotConstant.operation`); an object whose lifetime did not begin within the evaluation is within it ([expr.const.core]/9's specific
 instance).
+
+**[D]** (S85) The constant mode's result object of a class prvalue (`Eval.constEvalObj`; C++ `lang::constEvalObj`) begins with the
+padding state of the storage the folded initialization runs in at run time (`Eval.resultPad`): zero for a variable with static storage
+duration (`run`'s allocations: namespace scope, static data members, block variables declared `static`; [basic.start.static]/2 with 9.1's
+S81 [I]), erroneous for one with automatic storage duration (`exec`'s `.decl`, [basic.indet]/1), not known for a temporary a reference
+extends (the machine's `.extend` allocation: CWG1634 leaves its storage duration open) and without an object. Beside the constituent
+values the boundary returns the padding states the initialization gave the subobject's bytes (`subRange`: a base class subobject's
+non-virtual part), by their offsets from it (`Eval.foldedPads`): each byte a range of the allocation's `Alloc.pads` holds, with its
+state (`padAt`), coalesced (`coalescePads`); a byte no range holds is in none (the initialization did not replace it), and `none` where
+the machine does not know the allocation's padding (`padKnown`) or beyond 65536 bytes. The hook `Env.constObjHook`, `Env.constObjCall`
+carry them, `Env.foldValue` gives them to `Env.foldObject` (9.1's S85 [D]); `Env.constStopInit` ignores them. The bytes an
+initialization did not change keep, at run time, what the storage has then (so a wrong guess of the initial state can only make a union's
+`padMaybeZero` give not known, never a false state: the only state the initial one decides there); nothing else reads the constant mode's
+padding (a read through `char` or `unsigned char` in a constant expression stops, S80). `Consts`, `constInit`, `Env.storeConst`, `termCopy`
+and constant destruction need nothing new (a folded form's last step is a mark to them; `termCopy` copies `Alloc.pads` only where
+`padKnown`, S82). **[I]** (docs/UNCLEAR.md's [dcl.constexpr]/4, [basic.indet]/1 entry) the padding bits of an automatic constexpr object
+are what its initialization leaves in its storage, as for the equivalent run-time initialization ([dcl.constexpr]/4): erroneous where no
+zero-initialization replaced them (a user-provided constexpr constructor, `return S{{}, 2};`, `e{}` of an aggregate member), zero after
+a value-initialization's; not something the constant evaluation fixes (Clang's constant image has zero padding, GCC -O0 the stack's
+bytes; a binary cannot tell an erroneous value). **[I]** (docs/UNCLEAR.md's [class.copy.elision]/1 entry) the initializer of a constexpr
+variable is "a context requiring a constant expression", so the constant mode performs no copy elision: `S s = S(); return s;` copies
+the local into the variable, whose padding stays erroneous (9.1's S81 [I] on memberwise copies).
 
 ### 9.3 Nondeterminism in reference mode
 
@@ -6317,6 +6362,22 @@ Destructors and the end of lifetimes (`destroyObj`, `fullExprD` and `destroyAll`
   missed one; since S81), and in the reference a default member initializer `A a{};` with S65's mark (an internal stop; since S65).
   No event, read or schema field; every earlier outcome, message, layout and log unchanged (the snapshot of both tools compared after
   each step). No compiler deviation found.
+- **[D]** (S85) The padding of folded forms ([dcl.constexpr]/4, [basic.indet]/1, [basic.start.static]/2, [dcl.init.general]/5, /8;
+  9.1's and 9.2's S85 [D]s and [I]s). What runs: a read through `unsigned char` of a padding byte of an object initialized through the
+  constant mode: an automatic constexpr object (zero after a value-initialization the constant evaluation performed, `return S();`,
+  `E()`, a mem-initializer `e()`, a union's `e()`; erroneous where nothing replaced the storage's bytes: a user-provided constexpr
+  constructor, `return S{{}, 2};`, a copy from a local, `e{}` of an aggregate member), a folded member or base class subobject of an
+  aggregate, the static forms (namespace scope, block statics, static data members: zero, as before), a temporary a block static
+  reference extends after a value-initialization (zero). What stops: such a temporary's padding that no step set (not known when
+  obtained, CWG1634: `later-repr-read-padding-folded-reference-temporary-user-constructor.cpp`), a union's bytes after its active member
+  changed in the constant evaluation (`later-repr-read-padding-folded-union-active-member-changed.cpp`), the bytes of a polymorphic
+  object's record of the dynamic type (`later-repr-read-padding-folded-polymorphic.cpp`, the bug below). **Bug** of earlier steps found
+  and fixed, in both tools (since S81): the bytes of a record of the dynamic type were read as padding (9.1's S85 [D]:
+  `later-repr-read-record-automatic.cpp`, `-static.cpp`, `later-operator-new-non-allocating-over-record.cpp`). No event, read or schema
+  field; every earlier outcome, message, layout and log unchanged but those of the two `later-` programs lifted (now
+  `repr-read-padding-folded-value-init.cpp`, `eb-repr-read-padding-folded-user-constructor.cpp`; the snapshot of both tools compared after
+  each step). Catalogue: `constexpr-value-initialization-user-member` (GCC rejects `constexpr T t = T();` for an aggregate with a member of
+  a class with a user-provided constexpr default constructor).
 - **[D]** (S84) The padding of objects created over bytes ([obj.lifetime]/5, [intro.object]/13, [basic.indet]/1,
   [basic.types.general]/2, [class.bit]/1; 9.1's S84 [D]s, 9.4's S84 [I]). What runs: a read through `unsigned char` of a padding byte of
   an object of a class type a call of a non-allocating form created, directly (byte 0 of its object representation) or through an

@@ -120,6 +120,29 @@ def objVals (L : Layouts) (cells : Array (Option Val)) : Nat → Bool → Ty →
     | some (some v) => .ok [(path, v)]
     | _ => .error .erroneousResult
 
+/-- S85 (MODEL.md 9.2's S85 [D]): the padding state of the storage the folded initialization of the object `obj` runs in at run
+time, which the result object of `constEvalObj` begins with: zero for a variable with static storage duration (`run`: namespace
+scope, static data members and block variables declared `static` alike, [basic.start.static]/2 with MODEL.md 9.1's S81 [I] for
+constant-initialized ones), erroneous for one with automatic storage duration (`exec`'s `.decl`, [basic.indet]/1); not known
+(opaque) for a temporary a reference extends, as the machine's allocation of it (`evalL`'s `.extend`: CWG1634 leaves its storage
+duration open), and where no object is given. -/
+def resultPad : Option (Obj × Bool) → Repr.Pad
+  | some (.var _, true) => .zero
+  | some (.var _, false) => .err
+  | _ => .opaque
+
+/-- S85 (MODEL.md 9.2's S85 [D]): the padding states the initialization the constant mode evaluated gave the bytes `[lo, hi)` of
+the result object's allocation `al` (the subobject's, `subRange`), by their offsets from `lo`: each byte a range of `Alloc.pads`
+holds (a state the initialization set: a value-initialization's zero, `padMark`; the extra bits of a wide bit-field after a store
+or a copy, `storeVal`; not known, `padMaybeZero`) with its state (`padAt`), in ranges (`coalescePads`); a byte no range holds was
+not changed by the initialization and is in none, so the folded form leaves it as the storage has it. `none` where the machine
+does not know the allocation's padding (`padKnown`: an object in it ended its lifetime, a reuse) or beyond 65536 bytes: the folded
+form then keeps S83's `PadStep.maybeZero`. -/
+def foldedPads (al : Alloc) (lo hi : Nat) : Option (List (Nat × Nat × Repr.Pad)) :=
+  if !padKnown al || hi - lo > 65536 then none
+  else some (coalescePads ((List.range (hi - lo)).filterMap fun k =>
+    if al.pads.any (fun (l, h, _) => l ≤ lo + k && lo + k < h) then some (k, padAt al (lo + k)) else none))
+
 /-- [expr.const.core]/2: `e` evaluated as a core constant expression in the machine's constant mode, at the point the
 query describes (S52): a fresh state (no output, no program start, `constPhase` unset), the program's snapshot, the
 objects whose lifetime did not begin within the evaluation made on demand (`outsideVar`), the open orders lexical
@@ -143,13 +166,18 @@ own initializer designates it, and a pointer into it at the boundary points into
 construction not begun when a constructor initializes it (`TExpr.byCtor`; MODEL.md 9.1's `declUnconstructed`, so
 [class.cdtor]/1, /3 are checked as at run time), the initialization one full-expression (`fullExprD`: its temporaries
 destroyed at its end, [class.temporary]/4); its constituent values by their paths from the subobject (`objVals`), each a
-constant value by `resultValIn` ([expr.const.init]/2, /3 for pointers, as for a scalar result), or the rule it meets. -/
+constant value by `resultValIn` ([expr.const.init]/2, /3 for pointers, as for a scalar result), or the rule it meets. S85: the
+object's storage begins with the padding state the variable's storage has at run time (`resultPad`), and beside the values come
+the padding states the initialization gave the subobject's bytes (`foldedPads`, `none` where the machine does not know them). -/
 def constEvalObj (q : ConstQuery) (obj : Option (Obj × Bool)) (ty : Ty) (p : List Nat) (e : TExpr) :
-    Except NotConstant (List (List Nat × CVal)) :=
+    Except NotConstant (List (List Nat × CVal) × Option (List (Nat × Nat × Repr.Pad))) :=
   let c : Ctx := { target := q.target, prog := q.prog, frame := {} }
   let L := q.prog.layouts
   let go : M Nat := do
     let a ← alloc ty (noCells L ty)
+    -- S85: the padding state of its storage at run time (`resultPad`)
+    let al0 ← getAlloc a
+    modify fun s => { s with allocs := s.allocs.set! a { al0 with pad := resultPad obj } }
     if let some (o, g) := obj then modify fun s => { s with cresult := some (o, g, a) }
     let loc : Loc := { alloc := a, path := p }
     if e.byCtor then setStateAt loc .unconstructed
@@ -167,7 +195,10 @@ def constEvalObj (q : ConstQuery) (obj : Option (Obj × Bool)) (ty : Ty) (p : Li
       -- the subobject a most derived object unless it is a base class subobject (`Layouts.latticeRoot`), which has its
       -- non-virtual part only
       let vs ← objVals L al.cells 1000 (L.latticeRoot ty p != p) (L.typeAt ty p) (L.cellIndex ty p) []
-      vs.mapM fun (q, v) => do pure (q, ← resultValIn s v)
+      let cv ← vs.mapM fun (q, v) => do pure (q, ← resultValIn s v)
+      -- S85: the padding states the initialization gave the subobject's bytes (a base class subobject's non-virtual part)
+      let (lo, hi) := subRange q.target L ty p
+      pure (cv, foldedPads al lo hi)
   | .error x _ => .error (stopWhy x)
 
 /-- S55: [expr.const.defns]/3's hypothetical expression `E` "whose only effect is to destroy" the object `o` of type `ty`

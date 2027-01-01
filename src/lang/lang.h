@@ -1579,9 +1579,12 @@ void constEvalCall(const Target& t, const Program& prog, Types& types, const Con
 struct ConstObjVal { u32 pathFrom, pathN; ConstScalar c; };
 // constEvalObj in Const.lean (S55): the initialization of the subobject at `path`, of class type, of an object of type
 // `ty` by the class prvalue `e`, the result object that of `obj` if given; its constituent values in `vals` (`out.ok`),
-// or the rule it meets (`out.why`).
+// or the rule it meets (`out.why`). S85: the result object's storage begins with the padding state the object's storage has
+// at run time (resultPad), and `pads` gets the padding states the initialization gave the subobject's bytes, by their offsets
+// from it (foldedPads), `padsKnown` false where the machine does not know them.
 void constEvalObj(const Target& t, const Program& prog, Types& types, const ConstQuery& q, const Obj* obj, bool isStatic,
-                  TypeId ty, const u32* path, u32 pathN, u32 e, ConstResult& out, Vec<ConstObjVal>& vals, Vec<u32>& paths);
+                  TypeId ty, const u32* path, u32 pathN, u32 e, ConstResult& out, Vec<ConstObjVal>& vals, Vec<u32>& paths,
+                  bool& padsKnown, Vec<PadRange>& pads);
 // constEvalDestroy in Const.lean (S55): [expr.const.defns]/3's hypothetical expression destroying the object `o`.
 void constEvalDestroy(const Target& t, const Program& prog, Types& types, const ConstQuery& q, const Obj& o, bool isStatic,
                       TypeId ty, ConstResult& out);

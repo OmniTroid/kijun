@@ -1919,8 +1919,10 @@ structure Env where
   subobject at the path, of class type, of an object of the type (its constituent values, by their paths from the
   subobject), after the class prvalue initializes it as its result object, the object of the variable or temporary
   given if any (DESIGN.md component 7's S55 [D]). Set by `translateWithLog` (`Eval.constEvalObj`); without it, not in the
-  reference yet, as before S55. -/
-  constObjHook : ConstQuery → Option (Obj × Bool) → Ty → List Nat → TExpr → Except NotConstant (List (List Nat × CVal)) :=
+  reference yet, as before S55. S85: with the padding states the initialization gave the subobject's bytes, by their offsets
+  from it (`Eval.foldedPads`: the bytes it changed; `none` where the machine does not know them; MODEL.md 9.2's S85 [D]). -/
+  constObjHook : ConstQuery → Option (Obj × Bool) → Ty → List Nat → TExpr →
+      Except NotConstant (List (List Nat × CVal) × Option (List (Nat × Nat × Repr.Pad))) :=
     fun _ _ _ _ _ => .error .constexprCall
   /-- S55: the machine's constant mode on the hypothetical expression of [expr.const.defns]/3 whose only effect is to
   destroy the object (with static storage duration if so) of the type, whose values `Consts.vals` has, its lifetime
@@ -5970,9 +5972,10 @@ def Env.constCall (env : Env) (e : TExpr) : Except NotConstant CVal :=
 
 /-- S55: the machine's constant mode on the initialization by the class prvalue `e` of the subobject at `p`, of class
 type, of an object of type `ty` that is the object `obj` if given (a variable or a temporary a reference extends, with
-static storage duration if so): the constituent values of the subobject by their paths from it (`Env.constObjHook`). -/
+static storage duration if so): the constituent values of the subobject by their paths from it, with the padding states its
+initialization gave (S85; `Env.constObjHook`). -/
 def Env.constObjCall (env : Env) (obj : Option (Obj × Bool)) (ty : Ty) (p : List Nat) (e : TExpr) :
-    Except NotConstant (List (List Nat × CVal)) :=
+    Except NotConstant (List (List Nat × CVal) × Option (List (Nat × Nat × Repr.Pad))) :=
   env.constObjHook env.constQuery obj ty p e
 
 /-- S55: [expr.const.defns]/3's hypothetical expression destroying the object `o` of type `ty`, its values those
@@ -9257,10 +9260,15 @@ def Env.foldLits (env : Env) (c : ClassId) (vals : List (List Nat × CVal)) : Ex
     | some x => Except.ok [(q, x)]
     | none => Except.error (NotConstant.notYet "a value of a scalar of an object of class type that the folded initialization does not write")).map List.flatten
 
-def Env.foldObject (env : Env) (c : ClassId) (vals : List (List Nat × CVal)) : Except NotConstant TExpr := do
+def Env.foldObject (env : Env) (c : ClassId) (vals : List (List Nat × CVal)) (pads : Option (List (Nat × Nat × Repr.Pad)) := none) :
+    Except NotConstant TExpr := do
   let lits ← env.foldLits c vals
-  -- S83: its padding bits, which the fold does not record, first (`TExpr.padding .maybeZero`, `Eval.padMark`)
-  pure (.build (.classT c) (([], .padding .maybeZero) :: lits ++ env.foldRecords c vals))
+  match pads with
+  -- S83: its padding bits, where the constant mode does not give them, first (`TExpr.padding .maybeZero`, `Eval.padMark`)
+  | none => pure (.build (.classT c) (([], .padding .maybeZero) :: lits ++ env.foldRecords c vals))
+  -- S85 (MODEL.md 9.1's S85 [D]): the padding states the initialization gave (`Eval.foldedPads`), last, so that they supersede
+  -- the padding of the form's own steps, which stand for no step of the initialization (`Eval.evalInto`'s `.build`)
+  | some rs => pure (.build (.classT c) (lits ++ env.foldRecords c vals ++ [([], .padding (.fold rs))]))
 
 /-- S52 (`Env.foldStep` before S54): an expression of the initialization of an object of type `ty` at path `p` whose
 constant evaluation invokes a defined constexpr function, replaced by the literal of the value the machine's constant mode
@@ -9278,8 +9286,8 @@ def Env.foldValue (env : Env) (ty : Ty) (pe : List Nat × TExpr) (obj : Option (
   else if !(whyNot t L env.consts env.notUsable env.callWhy 1000 e).machine then .ok (p, e)
   else match L.typeAt ty p with
     | .classT c => do
-      let vals ← env.constObjCall obj ty p e
-      pure (p, ← env.foldObject c vals)
+      let (vals, pads) ← env.constObjCall obj ty p e
+      pure (p, ← env.foldObject c vals pads)
     | _ => do
       let v ← env.constCall e
       match (cellTy L ty p).bind (env.litOfVal · v) with

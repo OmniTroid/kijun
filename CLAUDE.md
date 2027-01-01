@@ -175,7 +175,8 @@ DESIGN.md, build order).
   `char` and `unsigned char` and the values of objects created over bytes with values (S80, below); and the bytes of bit-fields and
   padding, with objects of class types created over bytes with values (S81, below); and bit-fields wider than their type (S82, below); and
   the padding of value-initialized objects, every such zero-initialization marked by semantic analysis (S83, below); and the padding of
-  objects created over bytes, with S82's after-store stop named (S84, below).
+  objects created over bytes, with S82's after-store stop named (S84, below); and the padding of folded forms, with the bytes of records
+  of the dynamic type opaque (S85, below).
   `tests/run/run.py` checks each
   program's result against its expectation and against binaries built by the
   compilers.
@@ -2614,9 +2615,53 @@ DESIGN.md, build order).
   [bit.cast]/2 now /3 in the tracked draft), S82's extra-bits entry (the new message), the ended-storage entry (the exact object over an
   ended one, probed: Clang and GCC read 0); rechecked (revision 121c, issues up to CWG3270, no change): the partly reused subobject,
   CWG3024, [expr.add]/6 (CWG1701), [expr.assign]/2 (P1839).
-- Next: first the padding of folded forms (a constexpr or potentially-constant automatic object initialized through the constant mode,
-  `later-repr-read-padding-folded-*.cpp`: the constant mode's result would carry its padding state per byte); then what stays of object
-  representations: pointer arithmetic through `char*` and `unsigned char*` into an object's representation if the draft settles
+- The padding of folded forms, and the bytes of records of the dynamic type (S85, MODEL.md 9.1, 9.2 and 14, DESIGN.md components 1
+  and 7 and step 4). Probes first (Clang 21.1.8, GCC 16.2.0, both tools, 29 programs: automatic constexpr objects through constexpr
+  constructors, mem-initializers, calls returning `S()`, `S{{}, 2}` and a local, folded members and base class subobjects, static forms,
+  unions, polymorphic classes, wide bit-fields) found no false report of the folded forms but one of S81, fixed in its own commit in both
+  tools: the storage walks gave a record of the dynamic type's bytes (the first 8 of each subobject with a record of its own,
+  `ClassLayout.vptr`) no leaf, so they read as padding, where DESIGN.md component 1's S80 entry makes them opaque (byte 0 of an
+  automatic `P p;` of a polymorphic class called erroneous, of a static one 0 where Clang and GCC read the low byte of the virtual
+  table's address, an unsigned char created over it erroneous): `Eval.recordLeaves` (C++ `Machine::recordLeaves`) in `byteAt` and
+  `regionLeaves`, the stop naming the record (`later-repr-read-record-automatic.cpp`, `-static.cpp`,
+  `later-operator-new-non-allocating-over-record.cpp`). Step 3a, its own commit with both tools' binaries byte-identical to the
+  snapshot's: `TExpr.padding` takes a `PadStep` (`zero`, S83's `true`; `maybeZero`, S83's `false`; `fold rs`, ranges `[lo, hi)` of
+  padding states by their offsets from the subobject; C++ `TK::Padding` with `flag`, `op` and `Program::padRanges`, struct `PadRange`),
+  `padMark` and `setFoldPads` writing a fold's ranges. Then the boundary (MODEL.md 9.2's S85 [D]): `Eval.constEvalObj`'s result object
+  begins with the padding state of the storage the folded initialization runs in (`resultPad`: zero for a variable with static storage
+  duration, erroneous for an automatic one, not known for a temporary a reference extends, CWG1634, and without an object; C++ the same
+  in `lang::constEvalObj`), and returns beside the constituent values the padding states the initialization set over the subobject's
+  bytes (`foldedPads`: each byte a range of `Alloc.pads` holds, by `padAt`, coalesced; none in a range it did not change; `none` where
+  `padKnown` fails or beyond 65536 bytes), through `Env.constObjHook`, `Env.constObjCall` (C++ `constObjCall`'s `padsKnown`, `pads`) to
+  `Env.foldValue`; `Env.foldObject` writes them as the folded form's last step (`PadStep.fold`), S83's first `maybeZero` step where they
+  are `none` (MODEL.md 9.1's S85 [D]); the machine's `.build` of such a list (`foldLast`; C++ `TK::Build`) runs its other steps, restores the
+  allocation's padding ranges to those before the form (its own union steps and wide stores stand for no step of the initialization) and
+  writes the ranges, a byte in none keeping the storage's state ([basic.indet]/1), so a folded subobject after a value-initialization's
+  mark keeps its zero. `padMaybeZero` remains for a union in `trickPad`, `setActive`'s `init` and `endActive`'s `fold`, observable only
+  outside such folded forms and in the `maybeZero` ones. [I] (docs/UNCLEAR.md's [dcl.constexpr]/4, [basic.indet]/1 entry) an automatic
+  constexpr object's padding bits are what its initialization leaves in its storage, as for the equivalent run-time initialization; [I]
+  (docs/UNCLEAR.md's [class.copy.elision]/1 entry) no copy elision in a constexpr variable's initializer, so a copy from a local leaves
+  the variable's erroneous padding. `Consts`, `constInit`, `Env.storeConst`, `termCopy` and constant destruction need nothing new. No event,
+  read or schema field: the snapshot of both tools on every earlier program and probe is unchanged but the two `later-` programs lifted
+  (`later-repr-read-padding-folded-value-init.cpp`, now `repr-read-padding-folded-value-init.cpp`, exit 7;
+  `later-repr-read-padding-folded-user-constructor.cpp`, now `eb-repr-read-padding-folded-user-constructor.cpp`). Tests: 10 run
+  (`repr-read-padding-folded-*.cpp`: a call returning `S()`, a mem-initializer `e()`, a folded aggregate member and base class subobject,
+  namespace scope, block statics, a static data member, a static reference's temporary, a union's `e()`; Clang and GCC agree at -O0 and
+  -O2, no sanitizer report), 7 eb-, 6 later- (the three of the bug, a static reference's temporary through a user-provided constructor,
+  a union whose active member changed, a folded polymorphic object). `Formal/FoldPad.lean` (`recordLeaves_nil`, `recordLeaves_nondyn`,
+  `regionLeaves_nondyn`, `unmarkAll`, `unmarkAll_fold`, `unmarkAll_maybeZero`, `foldObject_fold_last`, `foldObject_same_steps`,
+  `foldObject_none`, `foldLast_fold`, `foldLast_nil`, `foldLast_other`, `setFoldPads_nil`, `setFoldPads_cons`, `setFoldPads_one`,
+  `padMark_fold_one`, `resultPad_static`, `resultPad_auto`, `resultPad_temp`, `resultPad_none`, `padAt_result`, `foldedPads_unknown`,
+  `foldedPads_unchanged`, `foldedPads_cover`, `coalescePads_start`, `foldedPads_only`) proves the cheap properties;
+  `Formal/PadZero.lean`'s `unmarkPad`, `markZero_unmark`, `wholeInit_padding`, `padMark_zero`, `foldObject_marked`, `Formal/PadBits.lean`'s
+  `zeroInitMarked_valueInit`, `Formal/ConstCtor.lean`'s `foldObject_build` and `Formal/ConstDyn.lean`'s `foldObject_nondyn` restated for
+  the payload; `constInit_mono`, `Formal/Angelic.lean`, `typeAccess_s79` and every other proof hold. Catalogue:
+  `constexpr-value-initialization-user-member` (GCC rejects `constexpr T t = T();` for an aggregate with a member of a class with a
+  user-provided constexpr default constructor). docs/UNCLEAR.md: new, [dcl.constexpr]/4 with [basic.indet]/1 (an automatic constexpr
+  object's padding) and [class.copy.elision]/1 with [class.copy.ctor]/14 (a copy from a local in a constant evaluation); updated, the
+  [basic.indet]/1 initialized-padding and [class.copy.assign]/12 entries; rechecked 2027-01-01 (revision 121c, issues up to CWG3270, no
+  change, compilers unchanged): the ended-storage and partly reused entries, CWG3024, [expr.add]/6 (CWG1701), [expr.assign]/2 (P1839).
+- Next: first what stays of object representations: pointer arithmetic through `char*` and `unsigned char*` into an object's representation if the draft settles
   [expr.add]/6 (CWG1701; `later-repr-arithmetic-into-int.cpp`, and with it the bytes of a union beyond its active member and a padding
   byte after byte 0, which only arithmetic reaches), modifications through `char` and `unsigned char` of another type if P1839 lands
   ([expr.assign]/2; `later-repr-write-int.cpp`), the bytes of pointers (provenance, byte-level memory: `later-repr-read-pointer.cpp`,
@@ -2627,8 +2672,12 @@ DESIGN.md, build order).
   after the machine's own steps (its members' initialization from `{}` in an aggregate initialization); S82's stops: the extra bits of a
   bit-field wider than its type after a store if the draft gives them a value (`later-bit-field-wide-repr-extra-bits-after-store.cpp`,
   `-after-copy.cpp`), and widths of 128 or more (`later-bit-field-wide-128.cpp`) if a policy entry for the 128-bit T' and a 128-bit
-  integer type enter the subset; a constructor defaulted outside its class (user-provided, so no zero-initialization: a stop today); and,
-  if another stop needs it, a reason on each not-known padding range (S84 gave one to the wide bit-field's); then
+  integer type enter the subset; a constructor defaulted outside its class (user-provided, so no zero-initialization: a stop today); the
+  padding of a temporary a reference extends where no step set it, if the draft settles its storage duration (CWG1634:
+  `later-repr-read-padding-folded-reference-temporary-user-constructor.cpp`), and a union's bytes after its active member changes
+  (`later-repr-read-padding-folded-union-active-member-changed.cpp`); the bytes of records of the dynamic type with pointers' bytes
+  (`later-repr-read-record-*.cpp`, `later-repr-read-padding-folded-polymorphic.cpp`); and, if another stop needs it, a reason on each
+  not-known padding range (S84 gave one to the wide bit-field's); then
   what of S70's stops S76 leaves: an object the maximal array would end beyond its first element and unions among the objects a creation ends
   (`later-operator-new-non-allocating-beyond-first-element.cpp`, `-union-member`), if a sound rule appears; a past-the-end argument beyond
   the complete object (`later-operator-new-non-allocating-past-end-beyond-object.cpp`); then S69's (a region beyond the complete object,

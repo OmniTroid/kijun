@@ -1482,6 +1482,8 @@ struct Machine {
   }
   // S81 (padAllZero, padMaybeZero): a zero step of the machine that may or may not be a zero-initialization: zero padding stays
   // zero, any other becomes not known.
+  // S85: a folded form with the constant mode's padding states (TK::Padding, `op` 1) drops what its own union steps did here
+  // (Build in evalInto), so the uses remain observable only in aggregate initializations' unions and S83's folded forms.
   bool padAllZero(const Alloc& a, u64 lo, u64 hi) const {
     if (hi - lo <= 65536) {
       for (u64 x = lo; x < hi; x++)
@@ -5011,11 +5013,27 @@ struct Machine {
         if (buildZeroes(prog, x) && !storeValRaw(l, zeroObj(static_cast<TypeId>(x.value)))) return false;
         // S81: the padding: the machine's zero-initialization before an aggregate initialization is trickPad's; S83: a
         // value-initialization's zero-initialization and a folded form's padding are steps of the list (TK::Padding, padMark)
-        if (buildZeroes(prog, x)) {
-          Loc at = l;
-          trickPad(at, static_cast<TypeId>(x.value), 1000);
+        {
+          // S85: a folded form whose last step gives the padding states its initialization gave (TK::Padding, `op` 1): the
+          // padding ranges its other steps set are dropped, the storage's padding state as before the form, then that
+          // step's ranges written (padMark; MODEL.md 9.1's S85 [D])
+          u32 n = x.argsN;
+          const TInit* last = n > 0 ? &prog.inits[x.argsFrom + n - 1] : nullptr;
+          bool folded = last && last->pathN == 0 && prog.exprs[last->e].kind == TK::Padding && !prog.exprs[last->e].flag &&
+                        prog.exprs[last->e].op == 1;
+          u32 before = allocs[l.alloc].pads;
+          if (folded) n--;
+          if (buildZeroes(prog, x)) {
+            Loc at = l;
+            trickPad(at, static_cast<TypeId>(x.value), 1000);
+          }
+          if (!initKnown([&] { return initList(l, x.argsFrom, n, false); })) return false;
+          if (folded) {
+            allocs[l.alloc].pads = before;
+            padMark(l, prog.exprs[prog.inits[x.argsFrom + n].e]);
+          }
+          return true;
         }
-        return initKnown([&] { return initList(l, x.argsFrom, x.argsN, false); });
       case TK::Cond: {
         if (x.flag) break;
         u64 c;
@@ -9716,14 +9734,22 @@ bool objVals(Machine& m, u32 a, TypeId ty, u32 off, u32* path, u32 pn, Vec<Const
 // class type, of an object of type `ty` by the class prvalue `e`, evaluated as a core constant expression in the
 // machine's constant mode: the object an allocation created within the evaluation, the result object of `obj` if given
 // (State.cresult), the subobject's construction not begun when a constructor initializes it (TExpr.byCtor), one
-// full-expression; its constituent values by their paths from the subobject, or the rule it meets.
+// full-expression; its constituent values by their paths from the subobject, or the rule it meets; S85: its storage begun
+// with the padding state the object's storage has at run time (resultPad), and the padding states the initialization gave
+// the subobject's bytes (foldedPads).
 void constEvalObj(const Target& t, const Program& prog, Types& types, const ConstQuery& q, const Obj* obj, bool isStatic,
-                  TypeId ty, const u32* path, u32 pathN, u32 e, ConstResult& out, Vec<ConstObjVal>& vals, Vec<u32>& paths) {
+                  TypeId ty, const u32* path, u32 pathN, u32 e, ConstResult& out, Vec<ConstObjVal>& vals, Vec<u32>& paths,
+                  bool& padsKnown, Vec<PadRange>& pads) {
   Machine m(t, prog, types);
   m.cq = &q;
   m.stepLimit = 64ull * q.steps + 1000000;
   out = ConstResult{};
   u32 a = m.alloc(ty, false);
+  // S85 (resultPad): the padding state of its storage at run time: zero for a variable with static storage duration
+  // ([basic.start.static]/2, MODEL.md 9.1's S81 [I]), erroneous for one with automatic storage duration ([basic.indet]/1),
+  // not known for a temporary a reference extends (CWG1634) and without an object
+  m.allocs[a].pad = obj && obj->var.v != NONE ? (isStatic ? repr::Pad::Zero : repr::Pad::Err) : repr::Pad::Opaque;
+  padsKnown = false;
   if (obj) {
     m.cres = true;
     m.cresObj = *obj;
@@ -9751,7 +9777,25 @@ void constEvalObj(const Target& t, const Program& prog, Types& types, const Cons
   // the subobject a most derived object unless it is a base class subobject (Layouts.latticeRoot), which has its
   // non-virtual part only (S56)
   bool nv = pathN > 0 && m.baseStep(l, pathN - 1);
-  if (objVals(m, a, st, m.cellIndex(ty, path, pathN), buf, 0, vals, paths, out, 1000, nv)) out.ok = true;
+  if (!objVals(m, a, st, m.cellIndex(ty, path, pathN), buf, 0, vals, paths, out, 1000, nv)) return;
+  out.ok = true;
+  // S85 (foldedPads): the padding states the initialization gave the subobject's bytes (a base class subobject's non-virtual
+  // part), by their offsets from it, each byte a range of the allocation's holds; none where the machine does not know them
+  u64 lo, hi;
+  m.subRange(l, lo, hi);
+  const Alloc& al = m.allocs[a];
+  if (!m.padKnown(al) || hi - lo > 65536) return;
+  padsKnown = true;
+  for (u64 x = lo; x < hi; x++) {
+    bool changed = false;
+    for (u32 i = al.pads; i != NONE && !changed; i = m.padEntries[i].next)
+      changed = m.padEntries[i].lo <= x && x < m.padEntries[i].hi;
+    if (!changed) continue;
+    repr::Pad p = m.padAt(al, x);
+    PadRange r{x - lo, x - lo + 1, static_cast<u8>(p.k), p.v};
+    if (pads.n > 0 && pads[pads.n - 1].hi == r.lo && pads[pads.n - 1].k == r.k && pads[pads.n - 1].v == r.v) pads[pads.n - 1].hi = r.hi;
+    else pads.push(r);
+  }
 }
 
 // constEvalDestroy in Const.lean (S55): [expr.const.defns]/3's hypothetical expression destroying the object `o` of type
