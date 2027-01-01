@@ -1151,7 +1151,8 @@ constant-evaluated, constant and not.
   initializations (`TExpr.padding .zero`, S83's `true`, `Elab.markZero`: `T()`, a mem-initializer `m()` of a class, a base class subobject or an array,
   `{}` of a class that is not an aggregate), which the machine reads as the padding state's zero (`padMark`); every unmarked zero step
   stands for an aggregate initialization's subobjects (`trickPad`), and `padMaybeZero` remains for the machine's own union steps and a
-  folded form's padding where the constant mode does not give it (`PadStep.maybeZero`, S83's `false`; S85's `PadStep.fold`). Semantic analysis decides, the machine follows (MODEL.md 9.1's S83 [D]; considered: a node
+  folded form's padding where the constant mode does not give it (`PadStep.maybeZero`, S83's `false`; S85's `PadStep.fold`; S87: only
+  for that, the union steps keeping the padding state and `trickPad` gone). Semantic analysis decides, the machine follows (MODEL.md 9.1's S83 [D]; considered: a node
   `.zeroInit` beside `.zero`, which every walker of the tree would have to know).
 - **[D]** (S85) The padding of folded forms in the same machinery: the constant mode's result object begins with the padding state of
   the storage the folded initialization runs in (`Eval.resultPad`), and the boundary returns beside the constituent values the ranges
@@ -1159,6 +1160,12 @@ constant-evaluated, constant and not.
   (`PadStep.fold`); the machine's `.build` drops its own steps' padding ranges and writes them, a byte in none keeping the storage's
   state. Considered: the full state of the subobject's bytes at the boundary (needs the exact run-time state before a subobject's
   initialization), a `CVal` case per padding byte (every consumer of a constant value would learn it).
+- **[D]** (S87) A union's padding in the same machinery: the machine's own union steps (the zero step before an aggregate
+  initialization, the member an initialization replaces, a folded form's end of the active member) keep the padding state, and an
+  assignment that changes the active member ([class.union.general]/5) gives the new member's padding bytes the storage's bits before the
+  switch by S84's `createdPads` over the old member's leaves (`Eval.memberPads`, `switchPads`; C++ `memberPadsOf`), the old member's other
+  bytes not known (MODEL.md 9.1's S87 [D], 9.4's S87 [I]); the constant mode runs the same steps, so the folded form carries the byte
+  (S85's boundary unchanged). A union's copy, which needs the source's padding to travel with the class prvalue, stays open.
 - **[D]** (S84) The padding of created objects in the same machinery: region allocations know their padding state per range from
   when the machine sets it (`padKnown`), a byte's state is read from the allocation of the storage root's family holding it
   (`familyPadAt`), and `viewChoose` gives each padding byte of a created object of a class type the state of the storage's bits at its
@@ -1670,7 +1677,8 @@ Where the work actually stands, and what was deliberately done out of order:
   (S83), and the padding of objects created over bytes, with S82's after-store stop named (S84), and the padding of folded forms
   (S85), and special member functions explicitly defaulted after their first declaration, implicitly defined where they are
   defaulted by the definitions implicitly declared ones have, with deleted definitions of functions that are not members and
-  `= delete ( unevaluated-string )` (S86), and so is
+  `= delete ( unevaluated-string )` (S86), and a union's padding after its active member changes and after its aggregate
+  initialization (S87), and so is
   overloading of functions, member functions,
   constructors and assignment operators (S3, S4); templates are not.
 - Step 1 is built for what the subset uses (S6):
@@ -1730,7 +1738,8 @@ origin of each token and lacks the rest: 64-bit locations into a lossless token 
   bit-fields wider than their type; since S83 the padding of every value-initialization's zero-initialization, marked by semantic analysis;
   since S84 a created class's padding from the storage's contents, region allocations' padding states and a byte's value among them;
   since S85 the padding of objects initialized through the constant mode (folded forms) and the bytes of records of the dynamic type
-  opaque;
+  opaque; since S87 a union's padding after its active member changes by an assignment (the new member's padding bits the storage's
+  before its creation) and after its aggregate initialization (the storage's state kept), a union's copy still open;
   byte-level memory itself, with pointers' provenance, the bytes of storage whose objects ended, the extra bits of a wide bit-field
   after a store and modifications of another object's bytes, is still deferred. Meanwhile the evaluator must only execute what semantic
   analysis decided, explicit in the typed tree: conversions, the functions chosen, temporaries,

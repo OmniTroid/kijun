@@ -1218,7 +1218,7 @@ struct ClassLayout {
   // object creation can create ([intro.object]/13; createsAlive in machine.cpp).
   bool implicitLifetime = false;
   // S81: an aggregate ([dcl.init.aggr]/1; ClassLayout.aggregate in Types.lean), whose padding the machine's zero-initialization
-  // before an aggregate initialization leaves as it was (Machine::trickPad).
+  // before an aggregate initialization leaves as it was (S81's Machine::trickPad; S87: no zero step changes a padding state).
   bool aggregate = false;
   bool isVirtualSlot(u32 k) const { return k < nbases && k < 64 && ((virtMask >> k) & 1); }
   u32 nvCellsN() const { return cellsN - vcells; }

@@ -696,14 +696,12 @@ def padAllZero (a : Alloc) (lo hi : Nat) : Bool :=
 /-- S81: the padding state after a step of the machine over the bytes `[lo, hi)` of allocation `i` that may or may not be a
 zero-initialization ([dcl.init.general]/5: "its padding bits are initialized to zero bits"): padding that was zero stays zero, any
 other becomes not known. S83 (MODEL.md 9.1's S83 [D]): since semantic analysis marks every zero-initialization the draft performs
-(`TExpr.padding true`), only the machine's own steps whose padding the draft's initialization does not settle in the padding
-state's vocabulary remain here: a union in the zero-initialization before an aggregate initialization (`trickPad`: its members'
-initialization from `{}`, [dcl.init.aggr]/5.1, not modelled for padding), the member the machine's zero step made active in an
-initialization (`setActive`'s `init`) or a folded form ended (`endActive`'s `fold`), and a folded form's padding bits where the
-constant mode does not give them (`PadStep.maybeZero`, `padMark`). S85: a folded form with the constant mode's padding states
-(`PadStep.fold`, its last step) drops what its own union steps (`trickPad`'s union, `setActive`'s `init`, `endActive`'s `fold`) did
-here (`evalInto`'s `.build`), so those uses remain observable only in aggregate initializations' unions and in the folded forms of
-`PadStep.maybeZero`. -/
+(`TExpr.padding true`), only the machine's own steps whose padding the draft's initialization does not settle remained here. S87
+(MODEL.md 9.1's S87 [D]): the union steps are gone from it (the zero-initialization before an aggregate initialization, whose union
+members' initialization from `{}`, [dcl.init.aggr]/6, performs no zero-initialization of the union, S81's `trickPad`; the member the
+machine's zero step made active, replaced in an initialization, `setActive`'s `init`; a folded form's union without an active member,
+`endActive`'s `fold`: each now keeps the padding state), so it remains only for a folded form's padding bits where the constant mode
+does not give them (`PadStep.maybeZero`, `padMark`). -/
 def padMaybeZero (i lo hi : Nat) : M Unit := do
   let al ← getAlloc i
   if padAllZero al lo hi then return
@@ -1372,36 +1370,6 @@ def itemPaths (inits : List (List Nat × TExpr)) : List (List Nat) :=
   (inits.filter fun (_, e) => match e with
     | .fullStart | .fullEnd | .done .. | .setState .. | .setDynamic .. | .endActive | .padding _ => false
     | _ => true).map (·.1)
-
-/-- S81: the padding state after a zero step of the machine over the object at `base` (of type `root`'s subobject there) of
-allocation `i` that stands for the initialization of its subobjects by an aggregate initialization, which [dcl.init.aggr] does not
-perform for the aggregate (MODEL.md 9.1's S81 and S83 [D]s; `Env.zeroSplit`, `buildZeroes`): the zero-initialization before an
-aggregate initialization, S65's split steps (`Env.zeroOutside`), a mem-initializer's or default member initializer's braced
-aggregate initialization, an array new-expression's elements initialized from `{}`. An aggregate's padding keeps its state, its
-elements walked ([dcl.init.aggr]/5: each element not explicitly initialized is copy-initialized from its default member initializer
-or from `{}`); a class that is not an aggregate keeps it too: initialized by an item as a whole, or copy-initialized from `{}`, a
-value-initialization whose zero-initialization semantic analysis marks (`TExpr.padding true`; S83: before, this function zeroed
-such a class that no item initialized as a whole, which the marks now say); a union's `padMaybeZero`'s (its members'
-initialization from `{}`, [dcl.init.aggr]/5.1, not modelled for padding). -/
-def trickPad (i : Nat) (root : Ty) (base : List Nat) : Nat → List Nat → Ty → M Unit
-  | 0, _, _ => pure ()
-  | f + 1, q, ty => do
-    let t := (← get).target
-    let L := (← get).layouts
-    match ty with
-    | .array _ et n =>
-      if et.hasClass then
-        for k in List.range n do trickPad i root base f (q ++ [k]) et
-    | .classT id =>
-      match L.cls? id with
-      | none => pure ()
-      | some c =>
-        let (lo, hi) := subRange t L root (base ++ q)
-        if c.isUnion then padMaybeZero i lo hi
-        else if c.aggregate then
-          for (kq, kt, _, _) in classKids c false (base ++ q) 0 do
-            trickPad i root base f (kq.drop base.length) kt
-    | _ => pure ()
 
 /-- S85: the ranges `rs` of a folded form's padding step (`PadStep.fold`), by their offsets from the byte `lo` of the subobject's
 storage, set over the bytes `[lo, hi)` of allocation `i` (each clipped to them), in their order. -/
@@ -2513,6 +2481,54 @@ def checkActive (l : Loc) (read : Bool := true) : M Unit := do
       else ub "[basic.life]/8" "access to a member of a union that is not its active member"
     | _ => ub "[basic.life]/8" "access to a member of a union that has no active member"
 
+/-- S87: the padding states of the padding bytes of member `k` of the union at `pre` of allocation `a` (before the switch) that
+[class.union.general]/5 implicitly creates there while another member is active, by `a`'s own offsets (MODEL.md 9.4's S87 [I]:
+"no initialization is performed", so its object representation is the contents of the storage before its creation, S84's reading (a)
+of [obj.lifetime]/5 extended): each byte with a padding bit of the new member (`valueBits`), by `padOfBits` of the storage's bits
+there (`createdPads`): a bit of the old member's value representation its value (`Repr.regionBits` of the old member's scalar leaves,
+`Repr.Pad.byte`), an opaque one opaque, a padding bit of the old member or a bit outside it its padding state (`padAt`). None where the
+storage walk fails (`overlapObjs`). -/
+def memberPads (t : Target) (L : Layouts) (a : Alloc) (pre : List Nat) (k : Nat) : List (Nat × Nat × Repr.Pad) :=
+  let base := (a.region.map (·.2)).getD 0
+  let lo := (subRange t L a.ty pre).1
+  let sz := (L.sizeAlign t (L.typeAt a.ty pre)).1
+  match overlapObjs t L a (base + lo) (base + lo + sz) 1000 [] a.ty base .obj with
+  | .error _ => []
+  | .ok (os, _) =>
+    let scal := os.filter fun o => match o.ty with | .classT _ | .array .. => false | _ => true
+    let leaves := scal.map (regionLeaves.leafOf L a) ++ recordLeaves L os
+    let pad : Nat → Repr.Pad := fun x => padAt a (x - base)
+    let bitAt : Nat → Repr.Bit := fun i => (Repr.regionBits t L leaves pad i 1).headD .opaque
+    createdPads t L (L.typeAt a.ty (pre ++ [k])) bitAt (base + lo) lo 1
+
+/-- S87: the padding ranges `setActive` writes, in order (the latest last), when member `k` of the union at `pre` of allocation `a`
+(before the switch) becomes active: where another member, `old`, was active (`switched`) and the switch is no initialization's
+(`init`, MODEL.md 9.1's S87 [D]: there the member before is the one the machine's zero step made active, and the union's bytes keep
+their padding state), the old member's bytes not known (the storage of an object whose lifetime ended, docs/UNCLEAR.md's ended-storage
+entry, not decided), then the new member's padding bytes (`memberPads`); a byte of the union outside both members keeps its state.
+Before S87 the whole union's bytes not known, or `padMaybeZero`'s for an initialization. -/
+def switchPads (t : Target) (L : Layouts) (a : Alloc) (pre : List Nat) (k old : Nat) (switched init : Bool) :
+    List (Nat × Nat × Repr.Pad) :=
+  if switched && !init then
+    let (olo, ohi) := subRange t L a.ty (pre ++ [old])
+    (olo, ohi, .opaque) :: memberPads t L a pre k
+  else []
+
+/-- S87: the padding ranges `endActive` writes for the union at `pre` of allocation `a`: not known over the union's bytes, the
+storage of an object whose lifetime ended (S81), but none as a step of a folded initialization (`fold`, MODEL.md 9.1's S87 [D]: the
+member the machine's zero step made active, no object of the draft's; before S87 `padMaybeZero`'s). -/
+def endPads (t : Target) (L : Layouts) (a : Alloc) (pre : List Nat) (fold : Bool) : List (Nat × Nat × Repr.Pad) :=
+  if fold then [] else
+    let (lo, hi) := subRange t L a.ty pre
+    [(lo, hi, .opaque)]
+
+/-- S87: the ranges `rs` set over allocation `i`'s storage in order (`setPads`), the latest last. -/
+def setPadsAll (i : Nat) : List (Nat × Nat × Repr.Pad) → M Unit
+  | [] => pure ()
+  | (l, h, p) :: rs => do
+    setPads i l h p
+    setPadsAll i rs
+
 /-- Begin the lifetime of member `k` of the union object at `pre`, if it is not active: its
 storage holds an object of the member's type without a value, and the member active before, if
 any, is no longer within its lifetime ([basic.life]/2, [class.union.general]/5). -/
@@ -2524,10 +2540,14 @@ def setActive (alloc : Nat) (pre : List Nat) (k : Nat) (init : Bool := false) : 
   | some (some (.int v)) => if v == Int.ofNat k then return
   | _ => pure ()
   -- S81: another member was active: the union's bytes beyond the new one held the old member's representation, the storage of
-  -- an object whose lifetime ended (S80's question): their padding state is not known
+  -- an object whose lifetime ended (S80's question): their padding state is not known; S87: the new member's padding bytes, from
+  -- the storage before the switch (`memberPads`, computed from `a`, the allocation before it)
   let switched := match a.cells[ti]? with
     | some (some (.int _)) => true
     | _ => false
+  let old := match a.cells[ti]? with
+    | some (some (.int v)) => v.toNat
+    | _ => 0
   let n := L.cellCount (L.typeAt a.ty pre)
   let cells := (List.range n).foldl (fun cs j => if j == 0 then cs.set! ti (some (.int (Int.ofNat k))) else cs.set! (ti + j) none) a.cells
   -- a new object: the construction states of the members' objects before are gone (MODEL.md 9.1), and so are the ends of
@@ -2543,11 +2563,14 @@ def setActive (alloc : Nat) (pre : List Nat) (k : Nat) (init : Bool := false) : 
   modify fun s => { s with allocs := s.allocs.set! alloc { a with cells := cells, states := states, ended := ended, vacant := vacant, indet := indet,
                                                                   reused := reused, partly := partly },
                            writes := (alloc, location L a.ty ti) :: s.writes }
-  if switched then
-    let (lo, hi) := subRange (← get).target L a.ty pre
-    -- in an initialization (`init`, `initSub`) the member before is the one the machine's zero step made active, no object of
-    -- the draft's: as that step (`padMaybeZero`)
-    if init then padMaybeZero alloc lo hi else setPads alloc lo hi .opaque
+  -- S87: in an initialization (`init`, `initSub`) the member before is the one the machine's zero step made active, no object of
+  -- the draft's: the initialization of the new member by [dcl.init.aggr]/5, /6 performs no zero-initialization of the union, so its
+  -- bytes keep their padding state ([basic.indet]/1: "until that value is replaced"; MODEL.md 9.1's S87 [D]; before, `padMaybeZero`)
+  -- otherwise the old member's bytes not known (the ended-storage question, not decided), then, S87 ([class.union.general]/5: "an
+  -- object of the type of X is implicitly created in the nominated storage; no initialization is performed"; MODEL.md 9.4's S87
+  -- [I], reading (a) of [obj.lifetime]/5 extended), the new member's padding bits the storage's bits there before its creation
+  -- (`switchPads`, `memberPads`); a byte of the union outside both members keeps its state
+  setPadsAll alloc (switchPads (← get).target L a pre k old switched init)
 
 /-- S57: end the lifetime of the active member of the union object at `pre`, if any: its record of the active member and
 its storage without a value ([class.union.general]/2: no member active, [basic.life]/1), the construction states of the
@@ -2570,9 +2593,9 @@ def endActive (alloc : Nat) (pre : List Nat) (fold : Bool := false) : M Unit := 
                                                                   reused := reused, partly := partly },
                            writes := (alloc, location L a.ty ti) :: s.writes }
   -- S81: the member's storage, an ended object's (S80's question): its padding state not known; as a step of a folded
-  -- initialization (`fold`), the member the machine's zero step made active, no object of the draft's: as that step
-  let (lo, hi) := subRange (← get).target L a.ty pre
-  if fold then padMaybeZero alloc lo hi else setPads alloc lo hi .opaque
+  -- initialization (`fold`), the member the machine's zero step made active, no object of the draft's: S87, the padding state kept
+  -- (MODEL.md 9.1's S87 [D]; before, `padMaybeZero`)
+  setPadsAll alloc (endPads (← get).target L a pre fold)
 
 /-- The record of the dynamic type of the object at `l` of a polymorphic class (`Val.dyn`), in the
 first cell of the subobject down its primary bases that has a virtual table pointer of its own,
@@ -3164,7 +3187,7 @@ def indetCells (i : Nat) : Val → List Nat
   | _ => []
 
 /-- Store a value in the object at `l`, which an initialization or assignment designates (S81: without `storeVal`'s change of the
-padding state, for the machine's zero steps, `padMaybeZero`). -/
+padding state, for the machine's zero steps). -/
 def storeValRaw (l : Loc) (v : Val) : M Unit := do
   let a ← liveAlloc l.alloc
   let s0 ← get
@@ -6020,8 +6043,8 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
         if zero then
           let a' ← getAlloc a
           modify fun s => { s with allocs := s.allocs.set! a { a' with cells := place a'.cells 0 (.obj (zeroList L 1000 ty)) } }
-          -- S81: the machine's zero-initialization before an aggregate initialization (`trickPad`)
-          trickPad a ty [] 1000 [] ty
+          -- S81: the machine's zero-initialization before an aggregate initialization, which changes no padding state (S87:
+          -- before, `trickPad`'s union case, `padMaybeZero`)
         (fullItems 1000000 inits).forM fun item => do
           initList fuel c loc item
           modify fun s => { s with reads := before.reads, writes := before.writes }))
@@ -6176,9 +6199,8 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
         let ind := a'.indet.filter fun x => !(i0 + i * per ≤ x && x < i0 + j * per)
         modify fun s => { s with allocs := s.allocs.set! a { a' with cells := place a'.cells (i0 + i * per) (.obj z), indet := ind } }
         -- S81: a zero step of the machine; S83: it stands for the elements' aggregate initialization, a value-initialization's
-        -- zero-initialization being marked (`TExpr.padding true`): `trickPad`'s for each (before, `padMaybeZero`)
-        if et.hasClass then
-          for k in List.range' i (j - i) do trickPad a aty (bp ++ [k]) 1000 [] et
+        -- zero-initialization being marked (`TExpr.padding true`), so it changes no padding state (S87: before, `trickPad`'s
+        -- union case, `padMaybeZero`)
       -- /24: the initialization; the elements the new-initializer provides for first, then each other one as /9's hypothetical
       -- element, each known to be initialized once complete, the completed ones destroyed in the reverse order of their
       -- construction if it ends by an exception ([except.ctor]/3)
@@ -6727,7 +6749,7 @@ def evalInto (fuel : Nat) (c : Ctx) (e : TExpr) (loc : Loc) : M Unit :=
       | some (body, rs) => do
         -- S85 (MODEL.md 9.1's S85 [D]): a folded form whose last step gives the padding states its initialization gave: its
         -- other steps (the literals, the union steps, the records) stand for no step of that initialization, so the padding
-        -- ranges they set (`trickPad`'s union, `setActive`'s `init`, `endActive`'s `fold`, a wide bit-field's store) are dropped,
+        -- ranges they set (a wide bit-field's store; S87: the union steps set none now) are dropped,
         -- the storage's padding state as before the form, then the step's ranges written (`padMark`); a byte in none keeps its
         -- state ([basic.indet]/1: "until that value is replaced")
         let before := (← getAlloc loc.alloc).pads
@@ -6739,11 +6761,10 @@ def evalInto (fuel : Nat) (c : Ctx) (e : TExpr) (loc : Loc) : M Unit :=
         -- zero-initialized, then the values written in element order ([dcl.init.aggr]/8); S65: unless a subobject is not
         -- zero-initialized (`buildZeroes`), the rest then zeroed by the list's own `zero` steps (`Env.buildInits`)
         if buildZeroes inits then storeValRaw loc (.obj (zeroList (← get).layouts 1000 ty))
-        -- S81: the padding: the machine's zero-initialization before an aggregate initialization is `trickPad`'s; S83: a
-        -- value-initialization's zero-initialization is a step of the list, its mark (`TExpr.padding .zero`, `padMark`), and so is
-        -- a folded form's (`TExpr.padding .maybeZero`, S85's `.fold`; before S83 both were decided here, `zeroInitMarked`, `foldMarked`)
-        let a ← getAlloc loc.alloc
-        if buildZeroes inits then trickPad loc.alloc a.ty loc.path 1000 [] ty
+        -- S81: the padding: the machine's zero-initialization before an aggregate initialization changes no padding state (S87:
+        -- before, `trickPad`'s union case, `padMaybeZero`); S83: a value-initialization's zero-initialization is a step of the list,
+        -- its mark (`TExpr.padding .zero`, `padMark`), and so is a folded form's (`TExpr.padding .maybeZero`, S85's `.fold`; before
+        -- S83 both were decided here, `zeroInitMarked`, `foldMarked`)
         initKnown fuel c (initList fuel c loc inits)
     | .cond _ cnd a b => do
       let cv ← asInt (← evalR fuel c cnd)
@@ -6784,15 +6805,11 @@ def evalInto (fuel : Nat) (c : Ctx) (e : TExpr) (loc : Loc) : M Unit :=
     | .asBase (.zero ty) => do
       storeValRaw loc (.obj (zeroListS (← get).layouts 1000 true ty))
       -- S81: a zero step of the machine; S83: a zero-initialization the draft performs is marked (`TExpr.padding true`), so
-      -- this one stands for an aggregate initialization's (`trickPad`; before, `padMaybeZero`)
-      let a ← getAlloc loc.alloc
-      trickPad loc.alloc a.ty loc.path 1000 [] ty
+      -- this one stands for an aggregate initialization's, which changes no padding state (S87: before, `trickPad`'s union case)
     | .asBase e => evalInto fuel c e loc
     | .zero ty => do
       storeValRaw loc (← evalR fuel c e)
-      -- S81: a zero step of the machine; S83: as `.asBase (.zero ty)`'s (`trickPad`)
-      let a ← getAlloc loc.alloc
-      trickPad loc.alloc a.ty loc.path 1000 [] ty
+      -- S81: a zero step of the machine; S83: as `.asBase (.zero ty)`'s, no change of the padding state (S87)
     | _ => do storeVal loc (← evalR fuel c e)
 
 /-- [class.ctor.general]/5: the constructor `f` initializes the object at `loc`, `this` pointing to it,
@@ -6902,8 +6919,8 @@ def initSub (fuel : Nat) (c : Ctx) (loc : Loc) (e : TExpr) : M Unit :=
       match e with
       | .zero _ =>
         storeValRaw loc (← evalR fuel c e)
-        -- S81: a zero step of the machine over an array of class objects; S83: `trickPad`'s, as `evalInto`'s `.zero`
-        if ty.hasClass then trickPad loc.alloc a.ty loc.path 1000 [] ty
+        -- S81: a zero step of the machine over an array of class objects; S83: as `evalInto`'s `.zero`, no change of the padding
+        -- state (S87: before, `trickPad`'s union case)
       | _ => storeVal loc (← evalR fuel c e)
 
 /-- In the constant mode (S56): [type.info]'s `operator==` of the implementation's `std::type_info` (`Consts.typeInfoEq`) for
@@ -7216,10 +7233,10 @@ def execSeq (fuel : Nat) (c : Ctx) (ss : List TStmt) (made : List Nat) (passed :
       let L := (← get).layouts
       let a ← alloc ty (if zero && !seeking then zeroCells L ty else noCells L ty)
       -- S81: automatic storage duration: the bytes of the storage erroneous ([basic.indet]/1), its padding bits so until replaced;
-      -- the zero-initialization before an aggregate initialization is the machine's (`trickPad`)
+      -- the zero-initialization before an aggregate initialization is the machine's, which changes no padding state (S87: before,
+      -- `trickPad`'s union case, `padMaybeZero`)
       let al ← getAlloc a
       modify fun s => { s with allocs := s.allocs.set! a { al with pad := .err } }
-      if zero && !seeking then trickPad a ty [] 1000 [] ty
       let c := { c with frame := { locals := (id, a) :: c.frame.locals } }
       -- [class.temporary]/6: the temporaries its initialization extends are destroyed with the reference, before
       -- the objects of the block constructed before them ([class.temporary]/11)

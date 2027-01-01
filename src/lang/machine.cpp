@@ -1481,9 +1481,9 @@ struct Machine {
     allocs[x].pads = padEntries.n - 1;
   }
   // S81 (padAllZero, padMaybeZero): a zero step of the machine that may or may not be a zero-initialization: zero padding stays
-  // zero, any other becomes not known.
-  // S85: a folded form with the constant mode's padding states (TK::Padding, `op` 1) drops what its own union steps did here
-  // (Build in evalInto), so the uses remain observable only in aggregate initializations' unions and S83's folded forms.
+  // zero, any other becomes not known. S87: the union steps are gone from it (trickPad's union case, setActive's `init`,
+  // endActive's `fold` keep the padding state), so it remains only for a folded form's padding bits where the constant mode does
+  // not give them (TK::Padding unset with `op` 0, padMark).
   bool padAllZero(const Alloc& a, u64 lo, u64 hi) const {
     if (hi - lo <= 65536) {
       for (u64 x = lo; x < hi; x++)
@@ -1503,41 +1503,6 @@ struct Machine {
     u64 lo, hi;
     subRange(l, lo, hi);
     padMaybeZero(l.alloc, lo, hi);
-  }
-  // S81 (trickPad): the padding state after a zero step of the machine over the object at `at` that stands for the
-  // initialization of its subobjects by an aggregate initialization: an aggregate's padding as it was, a class that is not one
-  // as it was too (S83: a value-initialization's zero-initialization is marked, TK::Padding set; before, zero where no item
-  // initialized it as a whole), a union's padMaybeZero's.
-  void trickPad(Loc& at, TypeId ty, u32 fuel) {
-    if (fuel == 0 || at.pathN >= kMaxPath) return;
-    const Type& x = types[ty];
-    if (x.kind == TyKind::Array) {
-      if (!hasClass(x.inner)) return;
-      for (u32 k = 0; k < x.bound; k++) {
-        at.path[at.pathN++] = k;
-        trickPad(at, x.inner, fuel - 1);
-        at.pathN--;
-      }
-      return;
-    }
-    if (x.kind != TyKind::Class) return;
-    const ClassLayout* c = L.cls(x.cls);
-    if (!c) return;
-    u64 lo, hi;
-    subRange(at, lo, hi);
-    if (c->isUnion) {
-      padMaybeZero(at.alloc, lo, hi);
-      return;
-    }
-    if (!c->aggregate) return;
-    Vec<Kid> kids;
-    classKids(*c, false, 0, kids);
-    for (u32 i = 0; i < kids.n; i++) {
-      at.path[at.pathN++] = kids[i].k;
-      trickPad(at, kids[i].ty, fuel - 1);
-      at.pathN--;
-    }
-    free(kids.p);
   }
   // S83 (padMark): the mark TK::Padding `x` of the padding bits of the object at `l`: set, a zero-initialization the draft
   // performs, zero; unset, a folded form's, padMaybeZero's; S85: unset with `op` 1, a folded form's last step, the states of
@@ -3425,6 +3390,16 @@ struct Machine {
   struct PadRun { u64 lo, hi; repr::Pad p; };
   void createdPadsOf(TypeId T, const Vec<RegionObj>& all, const Vec<FamPart>& parts, const Vec<u32>& fam, u32 r, u64 s, u64 off0,
                      u64 cnt, Vec<PadRun>& out) {
+    Vec<repr::Leaf> lv;
+    regionLeavesOf(all, parts, lv);
+    const Alloc root = allocs[r];
+    createdPadsLv(T, lv, [&](u64 x) { return familyPadAt(root, fam, x); }, s, off0, cnt, out);
+    free(lv.p);
+  }
+  // S87 (createdPads in Machine.lean, factored out of createdPadsOf): the same over the leaves `lv` and the padding state `pad` of
+  // the storage's bytes before the creation.
+  template <class PadF>
+  void createdPadsLv(TypeId T, const Vec<repr::Leaf>& lv, PadF pad, u64 s, u64 off0, u64 cnt, Vec<PadRun>& out) {
     Vec<BitRange> vb;
     valueBitsOf(T, 0, vb, 1000);
     u64 sz = sizeOf(T);
@@ -3440,10 +3415,6 @@ struct Machine {
       }
     free(vb.p);
     if (anyPad) {
-      Vec<repr::Leaf> lv;
-      regionLeavesOf(all, parts, lv);
-      const Alloc root = allocs[r];
-      auto pad = [&](u64 x) { return familyPadAt(root, fam, x); };
       for (u64 k = 0; k < cnt; k++)
         for (u64 b = 0; b < sz; b++) {
           bool isPad[8];
@@ -3461,9 +3432,45 @@ struct Machine {
           if (out.n > 0 && out[out.n - 1].hi == x && out[out.n - 1].p == p) out[out.n - 1].hi = x + 1;
           else out.push(PadRun{x, x + 1, p});
         }
-      free(lv.p);
     }
     free(masks.p);
+  }
+  // S87 (memberPads in Machine.lean): the padding states of the padding bytes of member `k` of the union at the first `n` steps of
+  // `l` that [class.union.general]/5 implicitly creates there while another member is active, by its allocation's own offsets, from
+  // the storage before the switch (MODEL.md 9.4's S87 [I], S84's reading (a) of [obj.lifetime]/5 extended); none where the storage
+  // walk fails.
+  void memberPadsOf(const Loc& l, u32 n, u32 k, Vec<PadRun>& out) {
+    const Alloc& a = allocs[l.alloc];
+    u64 base = a.region != NONE ? a.regionOff : 0;
+    Loc u = l;
+    u.pathN = n;
+    u64 lo, hi;
+    subRange(u, lo, hi);
+    u64 sz = sizeOf(typeAt(a.ty, l.path, n));
+    Vec<RegionObj> os;
+    Loc w;
+    w.alloc = l.alloc;
+    w.pathN = 0;
+    bool outside;
+    const char* why = "";
+    if (!overlapObjs(l.alloc, base + lo, base + lo + sz, w, a.ty, base, WalkPart{}, os, outside, why, 1000) || n >= kMaxPath) {
+      free(os.p);
+      return;
+    }
+    Vec<repr::Leaf> lv;
+    for (u32 i = 0; i < os.n; i++) {
+      TyKind kk = types[os[i].ty].kind;
+      if (kk == TyKind::Class || kk == TyKind::Array) continue;
+      lv.push(leafOf(a, os[i]));
+    }
+    recordLeaves(os.p, os.n, lv);
+    free(os.p);
+    Loc m = l;
+    m.pathN = n;
+    m.path[m.pathN++] = k;
+    TypeId T = typeAt(a.ty, m.path, m.pathN);
+    createdPadsLv(T, lv, [&](u64 x) { return padAt(a, x - base); }, base + lo, lo, 1, out);
+    free(lv.p);
   }
   // S84 (createdWide, markWide in Machine.lean): of the cells `made` of `cnt` objects of type T created from byte `s` on, those not
   // known whose scalar's bytes hold a byte whose padding state is WideStore, marked Cell::reprWide.
@@ -4547,6 +4554,10 @@ struct Machine {
     if (c.init && c.v.i == k) return;
     // S81: another member was active: the union's padding state not known (setActive in Machine.lean)
     bool switched = c.init && c.v.kind == VK::Int;
+    u32 old = switched ? static_cast<u32>(c.v.i) : 0;
+    // S87: the new member's padding bytes from the storage before the switch (memberPadsOf)
+    Vec<PadRun> runs;
+    if (switched && !init) memberPadsOf(l, n, k, runs);
     c = Cell{true, intVal(k)};
     u32 count = L.cellCount(types, typeAt(a.ty, l.path, n));
     for (u32 j = 1; j < count; j++) cells[a.cellFrom + ti + j] = Cell{false, Val()};
@@ -4556,15 +4567,20 @@ struct Machine {
     clearEndedBelow(l, n);
     clearVacantBelow(l, n);
     writes.push(key(l.alloc, ti));
-    if (switched) {
+    // S87 (switchPads in Machine.lean): in an initialization (`init`, initSub) the member before is the one the machine's zero
+    // step made active: the union's bytes keep their padding state (MODEL.md 9.1's S87 [D]; before, padMaybeZero); otherwise the
+    // old member's bytes not known, then the new member's padding bytes the storage's before its creation; a byte of the union
+    // outside both members keeps its state
+    if (switched && !init && n < kMaxPath) {
       Loc u = l;
       u.pathN = n;
+      u.path[u.pathN++] = old;
       u64 lo, hi;
       subRange(u, lo, hi);
-      // in an initialization (`init`, initSub) the member before is the one the machine's zero step made active
-      if (init) padMaybeZero(l.alloc, lo, hi);
-      else setPads(l.alloc, lo, hi, repr::Pad::Opaque);
+      setPads(l.alloc, lo, hi, repr::Pad::Opaque);
+      for (u32 i = 0; i < runs.n; i++) setPads(l.alloc, runs[i].lo, runs[i].hi, runs[i].p);
     }
+    free(runs.p);
   }
 
   // endActive in Machine.lean (S57): end the lifetime of the active member of the union object at the first `n` steps of
@@ -4579,13 +4595,14 @@ struct Machine {
     clearVacantBelow(l, n);
     writes.push(key(l.alloc, ti));
     // S81: the member's storage, an ended object's: its padding state not known; as a step of a folded initialization (`fold`)
-    // as the machine's zero step
-    Loc u = l;
-    u.pathN = n;
-    u64 lo, hi;
-    subRange(u, lo, hi);
-    if (fold) padMaybeZero(l.alloc, lo, hi);
-    else setPads(l.alloc, lo, hi, repr::Pad::Opaque);
+    // S87: the padding state kept (before, padMaybeZero)
+    if (!fold) {
+      Loc u = l;
+      u.pathN = n;
+      u64 lo, hi;
+      subRange(u, lo, hi);
+      setPads(l.alloc, lo, hi, repr::Pad::Opaque);
+    }
   }
 
   // [conv.ptr]/3: a pointer to class `cls` converted to a pointer to its base class at the path of
@@ -4922,11 +4939,8 @@ struct Machine {
     Val v;
     if (prog.exprs[e].kind == TK::Zero) {
       if (!evalR(e, Val(), Val(), v) || !storeValRaw(l, v)) return false;
-      // S81: a zero step of the machine over an array of class objects; S83: trickPad's, as evalInto's Zero
-      if (hasClass(at)) {
-        Loc q = l;
-        trickPad(q, at, 1000);
-      }
+      // S81: a zero step of the machine over an array of class objects; S83: as evalInto's Zero, no change of the padding state
+      // (S87: before, trickPad's union case)
       return true;
     }
     return evalR(e, Val(), Val(), v) && storeVal(l, v);
@@ -4999,10 +5013,8 @@ struct Machine {
       zeroCells(static_cast<TypeId>(x.value), objCells, 1000, true);
       v.objN = objCells.n - v.objFrom;
       if (!storeValRaw(l, v)) return false;
-      // S81: a zero step of the machine; S83: one that stands for an aggregate initialization's (trickPad), a zero-initialization
-      // the draft performs being marked (TK::Padding set)
-      Loc at = l;
-      trickPad(at, static_cast<TypeId>(x.value), 1000);
+      // S81: a zero step of the machine; S83: one that stands for an aggregate initialization's, a zero-initialization the draft
+      // performs being marked (TK::Padding set), so it changes no padding state (S87: before, trickPad's union case)
       return true;
     }
     switch (x.kind) {
@@ -5011,8 +5023,9 @@ struct Machine {
         // zero-initialized, then the values written in element order ([dcl.init.aggr]/8); S65: unless a subobject is not
         // zero-initialized (buildZeroes), the rest then zeroed by the list's own Zero steps
         if (buildZeroes(prog, x) && !storeValRaw(l, zeroObj(static_cast<TypeId>(x.value)))) return false;
-        // S81: the padding: the machine's zero-initialization before an aggregate initialization is trickPad's; S83: a
-        // value-initialization's zero-initialization and a folded form's padding are steps of the list (TK::Padding, padMark)
+        // S81: the padding: the machine's zero-initialization before an aggregate initialization changes no padding state (S87:
+        // before, trickPad's union case); S83: a value-initialization's zero-initialization and a folded form's padding are steps
+        // of the list (TK::Padding, padMark)
         {
           // S85: a folded form whose last step gives the padding states its initialization gave (TK::Padding, `op` 1): the
           // padding ranges its other steps set are dropped, the storage's padding state as before the form, then that
@@ -5023,10 +5036,6 @@ struct Machine {
                         prog.exprs[last->e].op == 1;
           u32 before = allocs[l.alloc].pads;
           if (folded) n--;
-          if (buildZeroes(prog, x)) {
-            Loc at = l;
-            trickPad(at, static_cast<TypeId>(x.value), 1000);
-          }
           if (!initKnown([&] { return initList(l, x.argsFrom, n, false); })) return false;
           if (folded) {
             allocs[l.alloc].pads = before;
@@ -5059,13 +5068,10 @@ struct Machine {
       case TK::Inherit: return inheritInto(x, l, x.value);
       // the base class subobject that the inherited constructor initializes, on its parameters
       case TK::Inherited: return inheritedInto(x, l, true);
-      // S81: a zero step of the machine; S83: trickPad's, as AsBase's
+      // S81: a zero step of the machine; S83: as AsBase's, no change of the padding state (S87)
       case TK::Zero: {
         Val v;
-        if (!evalR(e, Val(), Val(), v) || !storeValRaw(l, v)) return false;
-        Loc at = l;
-        trickPad(at, static_cast<TypeId>(x.value), 1000);
-        return true;
+        return evalR(e, Val(), Val(), v) && storeValRaw(l, v);
       }
       default: break;
     }
@@ -7322,12 +7328,8 @@ struct Machine {
         allocs[a].aligned = x.c != NONE;
         allocs[a].align = alignV;
         // S81: its padding bits indeterminate ([basic.indet]/1); the machine's zero-initialization before an aggregate
-        // initialization (trickPad)
+        // initialization changes no padding state (S87: before, trickPad's union case)
         allocs[a].pad = repr::Pad::Indet;
-        if (zero) {
-          Loc at{a, {}, 0};
-          trickPad(at, ty, 1000);
-        }
         u32 cn = allocs[a].cellN;
         // [basic.indet]/1: the bytes of storage newly obtained for an object with dynamic storage duration are indeterminate
         if (!zero)
@@ -7489,17 +7491,7 @@ struct Machine {
           for (u32 q = 0; q < z.n; q++) cells[allocs[a].cellFrom + i0 + i * per + q] = z[q];
           free(z.p);
           // S81: a zero step of the machine; S83: it stands for the elements' aggregate initialization, a value-initialization's
-          // zero-initialization being marked (TK::Padding set): trickPad's for each
-          if (hasClass(na.elem) && l.pathN < kMaxPath) {
-            Loc el = l;
-            el.alloc = a;
-            el.pathN++;
-            for (u32 k = i; k < j; k++) {
-              el.path[el.pathN - 1] = k;
-              Loc at = el;
-              trickPad(at, na.elem, 1000);
-            }
-          }
+          // zero-initialization being marked (TK::Padding set), so it changes no padding state (S87: before, trickPad's union case)
         };
         // the element `j`'s place
         auto elemLoc = [&](u32 j, Loc& el) {
@@ -8684,12 +8676,8 @@ struct Machine {
         // a jump past the declaration leaves the object uninitialized ([stmt.dcl]/2)
         u32 a = alloc(s.ty, s.flag && !seeking);
         // S81: automatic storage duration: erroneous padding bits ([basic.indet]/1); the zero-initialization before an
-        // aggregate initialization is the machine's (trickPad)
+        // aggregate initialization is the machine's, which changes no padding state (S87: before, trickPad's union case)
         allocs[a].pad = repr::Pad::Err;
-        if (s.flag && !seeking) {
-          Loc at{a, {}, 0};
-          trickPad(at, s.ty, 1000);
-        }
         locals.push(Bind{s.obj, a});
         // [class.temporary]/6: the temporaries its initialization extends are destroyed with the reference, before
         // the objects of the block constructed before them ([class.temporary]/11), also when an exception leaves it

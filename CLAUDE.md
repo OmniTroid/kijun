@@ -177,7 +177,7 @@ DESIGN.md, build order).
   the padding of value-initialized objects, every such zero-initialization marked by semantic analysis (S83, below); and the padding of
   objects created over bytes, with S82's after-store stop named (S84, below); and the padding of folded forms, with the bytes of records
   of the dynamic type opaque (S85, below); and special member functions defaulted outside their class, with deleted functions that are
-  not members (S86, below).
+  not members (S86, below); and a union's padding after its active member changes and after its aggregate initialization (S87, below).
   `tests/run/run.py` checks each
   program's result against its expectation and against binaries built by the
   compilers.
@@ -2699,9 +2699,44 @@ DESIGN.md, build order).
   `unevaluated-string-numeric-escape` (GCC). docs/UNCLEAR.md: new, [dcl.fct.def.default]/3 with [class.dtor]/9; rechecked 2027-01-01
   (revision 121c, issues up to CWG3270, no change, compilers unchanged): the ended-storage and partly reused entries, CWG3024,
   [expr.add]/6 (CWG1701), [expr.assign]/2 (P1839), CWG1634.
-- Next: first what stays of object representations, beginning with the one item the draft does not block: a union's padding after
-  the machine's own steps (its members' initialization from `{}` in an aggregate initialization, and a union's bytes after its active
-  member changes, `later-repr-read-padding-folded-union-active-member-changed.cpp`); then pointer arithmetic through `char*` and
+- A union's padding after its active member changes and after its aggregate initialization (S87, MODEL.md 9.1, 9.4 and 14, DESIGN.md
+  component 7 and step 4). Probes first (Clang 21.1.8, GCC 16.2.0, both tools, 33 programs: aggregate initializations of unions from `{}`
+  in automatic, static and dynamic storage, designators, default member initializers, anonymous union members, assignments changing the
+  active member with empty members, classes with padding and bit-fields, nested unions, unions in a region allocation, constexpr forms,
+  copies): every kijun outcome was a stop or right, no false report. [class.union.general]/5's creation (MODEL.md 9.4's S87 [I], reading
+  (a) of [obj.lifetime]/5 extended, docs/UNCLEAR.md's new [class.union.general]/5, [obj.lifetime]/5 entry): "no initialization is
+  performed", so the new member's padding bits are the storage's bits before its creation: `setActive` computes them before the switch
+  (`Eval.memberPads`: S84's `createdPads` over the old member's scalar leaves and the allocation's `padAt`; C++ `memberPadsOf`, S84's
+  `createdPadsOf` factored into `createdPadsLv`), then writes the old member's bytes not known (the ended-storage entry, not decided) and
+  the new member's padding ranges (`switchPads`, `setPadsAll`), a byte of the union outside both members keeping its state; so `u.i = 1;
+  u.e = E();` reads 1 (exit 8, as Clang and GCC). The machine's own union steps keep the padding state (MODEL.md 9.1's S87 [D]): the
+  member an initialization replaces (`setActive`'s `init`), a folded form's end of the active member (`endActive`'s `fold`, `endPads`),
+  and the zero step before an aggregate initialization, whose union members from `{}` ([dcl.init.aggr]/6) zero-initialize no union: S81's
+  `trickPad` changed nothing else and is gone in both tools. `padMaybeZero` remains only for `PadStep.maybeZero`. So `U u{}` and `A a{}`
+  for an empty first member give the letter's erroneous byte (the compilers 0), static forms zero, `new A{}` indeterminate. The constant
+  mode runs the same steps, so the folded form carries the byte: `later-repr-read-padding-folded-union-active-member-changed.cpp` reads
+  the old member's 1 (exit 8, GCC's), now `tests/deviations/constexpr-union-active-member-switch-padding.sem.cpp` (catalogue, Clang's
+  constant evaluator gives 0, 4 probes). Not done: a union's copy ([class.copy.ctor]/16, [class.copy.assign]/13 copy the object
+  representation): the class prvalue carries cells, not the source's padding, so the copy's bytes stay not known
+  (`later-union-pad-copy*.cpp`, first in Next). No event, read or schema field. Every earlier outcome, message, layout and log of both tools
+  is unchanged but the lifted program's (snapshot compared after each step). Tests: 14 run (`union-pad-*.cpp`; Clang and GCC agree at -O0
+  and -O2, no sanitizer report), 7 eb-, 1 ub-, 4 later- (the old member's bytes beyond the new one, three copies). `Formal/UnionPad.lean`
+  (`S85.trickPad`, `S85.unionFree`, `trickPad_unionFree` with `forIn_noop` and `classKids_ty`, `trickPad_zero_fuel` and `trickPad_scalar`
+  moved from `PadZero.lean`, `switchPads_init`, `switchPads_not_switched`, `endPads_fold`, `endPads_not_fold`, `setPadsAll_nil`,
+  `createdPads_byte`, `coalescePads_within`, `createdPads_within`, `memberPads_within`, `switchPads_outside`) proves the cheap properties;
+  `constInit_mono`, `Formal/Angelic.lean`, `typeAccess_s79` and every other proof hold. docs/UNCLEAR.md: new, [class.union.general]/5 with
+  [obj.lifetime]/5 (probes `tests/unclear/class-union-general-5-created-member.{1,...,5}.cpp`); updated, [dcl.init.general]/5 with
+  [basic.types.general]/4 (probe 5), the ended-storage entry (probe 3, the old member's bytes), the two [obj.lifetime]/5 entries; rechecked
+  2027-01-01 (revision 121c, issues up to CWG3270, no change, compilers unchanged): the partly reused entry, CWG3024, [expr.add]/6
+  (CWG1701), [expr.assign]/2 (P1839), CWG1634.
+- Next: first S87's open item, a union's copy ([class.copy.ctor]/16, [class.copy.assign]/13: the destination's padding state over the
+  union's bytes the source's, byte by byte, where known; the class prvalue, `Val.obj`, would carry the source's padding states, or the copy
+  be evaluated from the source's location: `later-union-pad-copy.cpp`, `-copy-member.cpp`, `-copy-no-active-member-static.cpp`); then
+  S86's leftovers: a defaulted assignment operator with a ref-qualifier (`later-out-default-assign-ref-qualifier.cpp`), a destructor
+  declared and never defined (called ill-formed at the end, where [basic.def.odr]/12 needs a definition only if it is potentially
+  invoked), the `= delete("...")` text in diagnostics ([dcl.fct.def.delete]/2's recommended practice), the [dcl.fct.def.delete]/4 message
+  against a class whose constructor is defaulted in the class ("no constructor ... declared" for a redefinition); then the rest of object
+  representations: pointer arithmetic through `char*` and
   `unsigned char*` into an object's representation if the draft settles
   [expr.add]/6 (CWG1701; `later-repr-arithmetic-into-int.cpp`, and with it the bytes of a union beyond its active member and a padding
   byte after byte 0, which only arithmetic reaches), modifications through `char` and `unsigned char` of another type if P1839 lands
@@ -2716,7 +2751,8 @@ DESIGN.md, build order).
   padding of a temporary a reference extends where no step set it, if the draft settles its storage duration (CWG1634:
   `later-repr-read-padding-folded-reference-temporary-user-constructor.cpp`); the bytes of records of the dynamic type with pointers' bytes
   (`later-repr-read-record-*.cpp`, `later-repr-read-padding-folded-polymorphic.cpp`); and, if another stop needs it, a reason on each
-  not-known padding range (S84 gave one to the wide bit-field's); then
+  not-known padding range (S84 gave one to the wide bit-field's; S87's old member's bytes beyond the new one have the generic message,
+  `later-union-pad-old-member-beyond-new.cpp`, the ended-storage question); then
   what of S70's stops S76 leaves: an object the maximal array would end beyond its first element and unions among the objects a creation ends
   (`later-operator-new-non-allocating-beyond-first-element.cpp`, `-union-member`), if a sound rule appears; a past-the-end argument beyond
   the complete object (`later-operator-new-non-allocating-past-end-beyond-object.cpp`); then S69's (a region beyond the complete object,

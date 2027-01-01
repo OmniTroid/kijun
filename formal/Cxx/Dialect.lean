@@ -1563,7 +1563,12 @@ def catalogue : List Entry := [
     standard := "The implicit copy constructor of a union copies its object representation ([class.copy.ctor]/15), so copying a union whose member's value is indeterminate reads no value and the constant evaluation is constant (S72)."
     behavior := "GCC 16 rejects the static_assert (\"non-constant condition for static assertion\"); Clang 21 accepts it."
     switch := none
-    clang := .lacks probed, gcc := .has probed, msvc := .unknown }
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown },
+  { id := "constexpr-union-active-member-switch-padding", kind := .nonconforming, rules := ["[class.union.general]/5", "[obj.lifetime]/5", "[dcl.constexpr]/4", "[basic.indet]/1"]
+    standard := "An assignment to a member of a union while another member is active implicitly creates the new member with no initialization ([class.union.general]/5), so under S84's reading (a) of [obj.lifetime]/5, extended to union members (S87, MODEL.md 9.4), its padding bits are the storage's contents before its creation; in a constexpr constructor (`union U { E e; int i; constexpr U(int) : i(1) { e = E(); } };`, `E` empty) the constant evaluation leaves in the object's storage what the same run-time initialization leaves (S85's [I] on [dcl.constexpr]/4): `e`'s byte is `i`'s byte 0, 1, for an automatic constexpr variable (probe 1), one at namespace scope (2), a block variable with static storage duration (3) and an anonymous union member (4)."
+    behavior := "Clang 21's constant evaluator gives the byte 0 (its constant values carry no padding bits: exits 7, 7, 7 and 1); GCC 16 keeps the old member's byte, as kijun and its own and Clang's binaries at run time do."
+    switch := none
+    clang := .has probed, gcc := .lacks probed, msvc := .unknown }
 ]
 
 /-- The catalogue and the dialects agree: where an entry is modelled and a compiler's

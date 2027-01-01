@@ -14,7 +14,7 @@ false`, `Env.foldObject`); the machine reads the marks (`padMark`). The cheap pr
 - `setPads_spec`, `padMark_zero`, `padMark_zero_padAt`: a marked step sets the padding state of its object's bytes to zero
   (`padAt` after it, where the machine knows the storage).
 - `foldObject_marked`: a folded form begins with the mark of its padding bits.
-- `trickPad_zero_fuel`, `trickPad_scalar`: the machine's own zero steps' padding (`trickPad`) changes nothing for a scalar. -/
+- (S87: `trickPad_zero_fuel`, `trickPad_scalar` moved to `Formal/UnionPad.lean`, for S85's `trickPad`, which S87 removed.) -/
 namespace Cxx.Elab
 
 /-- The list of initializations without the marks of zero-initializations' padding bits (`TExpr.padding .zero`). -/
@@ -90,13 +90,5 @@ theorem padMark_zero (loc : Loc) (s : State) (al : Alloc) (h : s.allocs[loc.allo
 theorem padMark_zero_padAt (al : Alloc) (lo hi x : Nat) (hk : padKnown al = true) (h1 : lo ≤ x) (h2 : x < hi) :
     padAt { al with pads := (lo, hi, .zero) :: al.pads } x = .zero :=
   padAt_latest al lo hi x .zero hk h1 h2
-
-theorem trickPad_zero_fuel (i : Nat) (root : Ty) (base q : List Nat) (ty : Ty) (s : State) :
-    (trickPad i root base 0 q ty).run s = .ok () s := by
-  simp [trickPad, pure, EStateM.pure, EStateM.run]
-
-theorem trickPad_scalar (i : Nat) (root : Ty) (base q : List Nat) (b : Basic) (f : Nat) (s : State) :
-    (trickPad i root base (f + 1) q (.basic b)).run s = .ok () s := by
-  simp [trickPad, bind, EStateM.bind, get, getThe, MonadStateOf.get, EStateM.get, pure, EStateM.pure, EStateM.run]
 
 end Cxx.Eval

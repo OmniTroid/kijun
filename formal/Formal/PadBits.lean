@@ -19,7 +19,7 @@ And of the machine's use (`Machine.lean`, S81 steps 3 to 5):
   storage duration) until a range changes it, the latest range winning (a zero-initialization's zero), and not known where an object of
   the allocation ended its lifetime.
 - `zeroInitMarked_valueInit` (S83: restated for `Elab.markZero`), `itemPaths_marks`: a value-initialization's list is marked, and the steps of construction and full-expression
-  marks are no items for `trickPad`.
+  marks are no items for `trickPad` (S81's; S87 removed it).
 - `leafOf_plain`, `bitFieldOf_isSome`: a leaf that is no bit-field is S80's, and `bitFieldOf` agrees with `isBitFieldAt`, so without
   bit-fields `byteAt`'s bytes are S80's (with `regionBytesP_old` where the padding state is not known).
 - `cellOfDecoded_val`, `cellOfDecoded_indet`, `cellOfDecoded_opaque`, `createdObjCells_part`: a class created over bytes gives each scalar
@@ -242,7 +242,7 @@ theorem zeroInitMarked_valueInit (c : Lookup.ClassId) (inits : List (List Nat ×
       ([], .padding .zero) :: ([], .zero (.classT c)) :: inits := by
   simp [Elab.markZero, Ty.hasClass]
 
-/-- The steps of construction and the marks of full-expressions are no items for `trickPad`. -/
+/-- The steps of construction and the marks of full-expressions are no items for `trickPad` (S81's; S87 removed it). -/
 theorem itemPaths_marks (p : List Nat) (rest : List (List Nat × TExpr)) :
     itemPaths ((p, .fullStart) :: rest) = itemPaths rest ∧ itemPaths ((p, .fullEnd) :: rest) = itemPaths rest ∧
       itemPaths ((p, .endActive) :: rest) = itemPaths rest := by

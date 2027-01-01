@@ -2911,13 +2911,15 @@ zero-initialization of a value-initialization, which semantic analysis marks as 
 (`TExpr.build ty (([], .zero ty) :: inits)`, `Elab`'s `.valueInit`; `zeroInitMarked`), zero; the machine's zero-initialization before an
 aggregate initialization (the cells' trick for the members' value-initialization, `buildZeroes`, a declaration's `zero` flag, a
 new-expression's), which [dcl.init.aggr] does not perform for the aggregate (`trickPad`: an aggregate's padding as it was, a class that is
-not an aggregate and that no item initializes as a whole zero, value-initialized from `{}`, a union's `padMaybeZero`'s); every other zero
+not an aggregate and that no item initializes as a whole zero, value-initialized from `{}`, a union's `padMaybeZero`'s; S87: no change at
+all, `trickPad` removed); every other zero
 step of the machine (S65's split steps, mem-initializers' `m()`, a base class subobject's), which may or may not be a zero-initialization,
 `padMaybeZero` (zero stays zero, any other not known; S83 replaced this by the marks below); a union's active member changing from another (`setActive`), its member ended
 (`endActive`), a copy of a class value with a union (`storeVal`: the copy of a union copies its object representation,
 [class.copy.ctor]/15, which the cells do not carry), a placement new-expression's reuse (`reuseAt`) and the object an implicit creation
-makes of an exact one: not known; the machine's own union steps in an initialization (`setActive`'s `init`, `endActive`'s `fold`)
-`padMaybeZero`. A non-union class's memberwise copy ([class.copy.ctor]/14, [class.copy.assign]/12) leaves the destination's padding
+makes of an exact one: not known (S87: a union's active member changing by an assignment gives the new member's padding bytes the
+storage's before its creation and leaves a byte outside both members as it was, the S87 [D] below); the machine's own union steps in an
+initialization (`setActive`'s `init`, `endActive`'s `fold`) `padMaybeZero` (S87: the padding state kept). A non-union class's memberwise copy ([class.copy.ctor]/14, [class.copy.assign]/12) leaves the destination's padding
 (docs/UNCLEAR.md's entry: GCC 16 at -O0 copies the bytes). `termCopy` copies the state. **[I]** (docs/UNCLEAR.md's [basic.start.static]/2
 entry) the padding bits of a constant-initialized object with static storage duration, which [basic.start.static]/2 does not
 zero-initialize ("If constant initialization is not performed"), are zero, as [basic.indet]/1's note says and the implementations do.
@@ -2941,8 +2943,8 @@ mark as a step (`padMark`): the padding state of the object's bytes (`subRange`,
 stands for an aggregate initialization's subobjects (the zero-initialization before an aggregate initialization, S65's split steps,
 `Env.zeroOutside`, a braced mem-initializer or default member initializer of an aggregate, an array new-expression's elements from `{}`),
 all `trickPad`'s: an aggregate's padding as it was, a class that is not one as it was too (initialized as a whole by an item, or
-value-initialized from `{}`, then marked; S81's zeroing of such a class without an item is the marks' now), a union's `padMaybeZero`.
-`padMaybeZero` remains only for the machine's own steps whose padding the draft's initialization does not settle in the padding state's
+value-initialized from `{}`, then marked; S81's zeroing of such a class without an item is the marks' now), a union's `padMaybeZero`
+(S87: kept too, so `trickPad` changes nothing and is gone). `padMaybeZero` remained (until S87) only for the machine's own steps whose padding the draft's initialization does not settle in the padding state's
 vocabulary: a union in `trickPad` (its members' initialization from `{}` not modelled for padding), the member the machine's zero step made
 active in an initialization (`setActive`'s `init`) or a folded form ended (`endActive`'s `fold`), and a folded form's padding bits
 where the constant mode does not give them (S83: `TExpr.padding false`, the first step of `Env.foldObject`'s `build`, zero where they
@@ -2966,9 +2968,9 @@ a list (`Eval.foldLast`; C++ `TK::Build`) runs the other steps, then restores th
 the form (the padding ranges its own steps set, `trickPad`'s union, `setActive`'s `init`, `endActive`'s `fold`, a wide bit-field's
 store, stand for no step of the initialization) and writes the ranges (`padMark`, `setFoldPads`): a byte in a range gets its state, a
 byte in none keeps the state the storage had before the form ([basic.indet]/1: "until that value is replaced"), so a folded subobject
-after a value-initialization's mark keeps its zero. `padMaybeZero`'s remaining uses: a union in `trickPad` (an aggregate
-initialization's union members from `{}`), `setActive`'s `init` and `endActive`'s `fold`, observable now only outside folded forms with
-`fold` and in the `maybeZero` forms. Considered: the brief's full state of the subobject's bytes at the boundary, which needs the state
+after a value-initialization's mark keeps its zero. `padMaybeZero`'s remaining uses (until S87): a union in `trickPad` (an aggregate
+initialization's union members from `{}`), `setActive`'s `init` and `endActive`'s `fold`, observable then only outside folded forms with
+`fold` and in the `maybeZero` forms; since S87 only `PadStep.maybeZero` (the S87 [D] below). Considered: the brief's full state of the subobject's bytes at the boundary, which needs the state
 the storage has at run time before the subobject's initialization exactly (a folded subobject after `T()`'s mark starts zero, not
 erroneous), and a `CVal` case per padding byte, which every consumer of a `CVal` (`Consts`, `constInit`, `Env.storeConst`, `termCopy`,
 the pure evaluators) would have to learn; `Bool` with a second constructor beside `padding`, which every walker would learn. Step 3a
@@ -3005,6 +3007,30 @@ a created object's cell whose bytes hold such a byte is marked (`Alloc.reprWide`
 `reprStop` names the case ("... created over the extra bits of a bit-field wider than its type after a store to it, which the draft gives
 no value ..."); every other not-known cell keeps S76's message (`reprStopMsg`, `reprStop_kind`: the same stop, another message).
 Considered: a reason on every not-known range (after a union copy, ended storage, a pointer's byte), which no other stop needs yet.
+
+**[D]** (S87) A union's padding after the machine's own union steps. (1) The zero-initialization the machine performs before an
+aggregate initialization (`buildZeroes`, a declaration's or new-expression's `zero`, S65's split steps, a braced mem-initializer's) stands
+for the initialization of the aggregate's elements ([dcl.init.aggr]/5, /6), which zero-initializes no union: a union's member (the one
+with a default member initializer, else the first) copy-initialized from `{}` is an aggregate initialization of an aggregate class, whose
+padding keeps its state, a value-initialization of a class that is not one, which semantic analysis marks (S83, `dmiInits`), or a
+scalar's, with no padding bits; so the union's bytes keep the state they had ([basic.indet]/1: "until that value is replaced"; S81's [I]
+on initialized padding). S81's `trickPad`, whose only effect was its union case's `padMaybeZero`, is gone (both tools;
+`Formal/UnionPad.lean`'s `trickPad_unionFree`: on a type without unions it changed no state). (2) The member the machine's zero step made
+active, replaced by the one an initialization initializes (`setActive`'s `init`: a designator, a default member initializer), and the
+union a folded form leaves without an active member (`endActive`'s `fold`) stand for no step of the draft's: the padding state is kept
+(`switchPads_init`, `endPads_fold`). (3) An assignment that changes the active member ([class.union.general]/5; 9.4's S87 [I]): before
+the switch, the new member's padding bytes are computed from the storage (`memberPads`: S84's `createdPads` over the old member's leaves
+and the allocation's `padAt`; C++ `memberPadsOf`, S84's `createdPadsOf` factored into `createdPadsLv`), then the old member's bytes are
+made not known (the ended-storage question, docs/UNCLEAR.md, not decided) and the new member's padding ranges written (`switchPads`,
+`setPadsAll`); a byte of the union outside both members keeps its state (`switchPads_outside`). A placement new-expression into a union
+member (`reuseAt`) still makes the member's range not known after the switch. So `padMaybeZero` remains only for `PadStep.maybeZero`
+(a folded form's padding where the constant mode does not give it). (4) Not done: a union's copy ([class.copy.ctor]/16,
+[class.copy.assign]/13: "copies the object representation") still makes the destination's bytes not known (`storeVal`), since the
+machine's class prvalue (`Val.obj`) carries cells, not the source's padding states; carrying them (a padding payload on `Val.obj`, or the
+copy evaluated from the source's location) is S87's open item (`later-union-pad-copy*.cpp`). Considered: keeping the old member's bytes as
+values in the cells (every read of a union's cells, `copyCells` and the constant mode's `objVals` would learn the ended member's values,
+which [class.union.general]/2 says no member holds); one padding state for the whole union (wrong for a byte of the new member over a
+value byte of the old one, and for a byte outside both).
 
 **[I]** (S82, docs/UNCLEAR.md's [class.bit]/1, [basic.types.general]/2 entry on the extra bits after a store) The extra bits of a
 bit-field wider than its type are padding bits of the bit-field object ([class.bit]/1, [basic.types.general]/2): no leaf holds them
@@ -4630,6 +4656,16 @@ result are unspecified" (reading (b)) was not applied: the rule of [obj.lifetime
 pointer's bytes (no provenance), the storage of an ended object (the ended-storage entry, not decided), the extra bits after a store
 (S82's [I]), padding the root's state does not know (reused storage). Lemma A1's direction as S80's: every member of `K` with the object
 of `T` at the region's start has that object with those bytes, its object representation the storage's.
+
+**[I]** (S87, docs/UNCLEAR.md's [class.union.general]/5, [obj.lifetime]/5 entry) S84's reading (a) extended to union members: a member
+that [class.union.general]/5 implicitly creates by an assignment ("no initialization is performed") has as its object representation the
+contents of the storage before its creation, so each padding bit of the new member takes the state of the storage's bit there: a bit of
+the old member's value representation its value (`Repr.Pad.byte v`, `padOfBits`), an opaque one opaque, a padding bit of the old member
+or a bit outside it its padding state (`padAt`), computed before the switch ends the old member (`memberPads`; 9.1's S87 [D]). Clang and
+GCC keep the storage's bytes at run time (`u.i = 1; u.e = E();` reads 1); in constant evaluation Clang gives 0 (catalogue
+`constexpr-union-active-member-switch-padding`). The new member's scalars are as before S87 (no value: a read erroneous). Not decided:
+the old member's bytes the new one does not cover (the ended-storage entry), not known. Lemma A1's direction: the creation is
+deterministic; every member of `K` has the new member with those bits.
 
 ### 9.5 What the reference executor establishes
 
@@ -6392,6 +6428,20 @@ Destructors and the end of lifetimes (`destroyObj`, `fullExprD` and `destroyAll`
   missed one; since S81), and in the reference a default member initializer `A a{};` with S65's mark (an internal stop; since S65).
   No event, read or schema field; every earlier outcome, message, layout and log unchanged (the snapshot of both tools compared after
   each step). No compiler deviation found.
+- **[D]** (S87) A union's padding after its active member changes and after its aggregate initialization ([class.union.general]/5,
+  [obj.lifetime]/5, [dcl.init.aggr]/5, /6, [basic.indet]/1; 9.1's S87 [D], 9.4's S87 [I]). What runs: a read through `unsigned char` of
+  a padding byte of a union member an assignment created while another member was active (the old member's byte value, its padding
+  state, or the state of a byte outside it: empty members, classes with padding over an int, bit-fields old and new, nested unions,
+  anonymous union members, unions in a region allocation, static and automatic storage), also in the constant mode (the folded form
+  writes the byte: `tests/deviations/constexpr-union-active-member-switch-padding*.sem.cpp`, which was
+  `later-repr-read-padding-folded-union-active-member-changed.cpp`); of a union after an aggregate initialization (`U u{}`, `A a{}`, an
+  element from `{}`, a designator, a default member initializer: the storage's state, erroneous for automatic, zero for static,
+  indeterminate for `new A{}`). What stops: the old member's bytes the new one does not cover (the ended-storage question,
+  `later-union-pad-old-member-beyond-new.cpp`, the generic message), a union's copy (`later-union-pad-copy.cpp`, `-copy-member.cpp`,
+  `-copy-no-active-member-static.cpp`). No bug of earlier steps was found by the probes (every kijun outcome on them was a stop or
+  right). No event, read or schema field; every earlier outcome, message, layout and log of both tools unchanged but the lifted program's
+  (the snapshot compared). Catalogue: `constexpr-union-active-member-switch-padding` (Clang's constant evaluator gives the byte 0, 4
+  probes).
 - **[D]** (S86) Special member functions explicitly defaulted after their first declaration and deleted definitions that are not
   members ([dcl.fct.def.default], [dcl.fct.def.delete]; 3's and 9.2's S86 [D] and [I]). What runs: `S::S() = default;` (the draft's
   `nontrivial1`), `S::S(const S&) = default;`, `S::S(S&) = default;` (/4's example), `S& S::operator=(const S&) = default;` (and `S&`),
@@ -6421,7 +6471,7 @@ Destructors and the end of lifetimes (`destroyObj`, `fullExprD` and `destroyAll`
   aggregate, the static forms (namespace scope, block statics, static data members: zero, as before), a temporary a block static
   reference extends after a value-initialization (zero). What stops: such a temporary's padding that no step set (not known when
   obtained, CWG1634: `later-repr-read-padding-folded-reference-temporary-user-constructor.cpp`), a union's bytes after its active member
-  changed in the constant evaluation (`later-repr-read-padding-folded-union-active-member-changed.cpp`), the bytes of a polymorphic
+  changed in the constant evaluation (`later-repr-read-padding-folded-union-active-member-changed.cpp`; S87: runs, a catalogue probe now), the bytes of a polymorphic
   object's record of the dynamic type (`later-repr-read-padding-folded-polymorphic.cpp`, the bug below). **Bug** of earlier steps found
   and fixed, in both tools (since S81): the bytes of a record of the dynamic type were read as padding (9.1's S85 [D]:
   `later-repr-read-record-automatic.cpp`, `-static.cpp`, `later-operator-new-non-allocating-over-record.cpp`). No event, read or schema
