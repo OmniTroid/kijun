@@ -72,3 +72,4 @@ import Formal.ObjRepr
 import Formal.PadBits
 import Formal.WideBits
 import Formal.PadZero
+import Formal.CreatedPad

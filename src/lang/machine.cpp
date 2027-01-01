@@ -1435,10 +1435,11 @@ struct Machine {
     }
   }
   // S81 (padKnown in Machine.lean): whether the machine knows the padding state of `a`'s storage: no object in it ended its
-  // lifetime (Alloc::ended and the lists among it), no region allocation, or S68's, S70's and S71's allocations standing for
-  // storage of others (a storage root's region allocations leave it known, as in Machine.lean).
+  // lifetime (Alloc::ended and the lists among it), or S68's, S70's and S71's allocations standing for storage of others (a storage
+  // root's region allocations leave it known, as in Machine.lean). S84: a region allocation has a padding state of its own, by its
+  // own offsets, not known when made (Alloc::pad opaque) and known per range where the machine sets it (before S84 never known).
   bool padKnown(const Alloc& a) const {
-    return a.ended == NONE && a.vacant == NONE && a.reused == NONE && a.partly == NONE && a.unbegun == NONE && a.region == NONE &&
+    return a.ended == NONE && a.vacant == NONE && a.reused == NONE && a.partly == NONE && a.unbegun == NONE &&
            a.reuses == NONE && a.reusedBy == NONE && !a.view && a.around == NONE && a.aroundOf == NONE;
   }
   // S81 (padAt): the padding state of byte x of `a`'s storage.
@@ -1447,6 +1448,19 @@ struct Machine {
     for (u32 i = a.pads; i != NONE; i = padEntries[i].next)
       if (padEntries[i].lo <= x && x < padEntries[i].hi) return padEntries[i].p;
     return a.pad;
+  }
+  // S84 (familyPadAt in Machine.lean): the padding state of byte x (of the storage root's storage) of the root `r` whose family is
+  // `fam`, from the allocation of the family that holds it: the newest region allocation holding the byte whose padding state is
+  // known, by its own offsets; else the root's.
+  repr::Pad familyPadAt(const Alloc& r, const Vec<u32>& fam, u64 x) const {
+    u32 best = NONE;
+    for (u32 i = 0; i < fam.n; i++) {
+      const Alloc& b = allocs[fam[i]];
+      if (b.region == NONE || !b.live || !padKnown(b)) continue;
+      if (b.regionOff <= x && x < b.regionOff + sizeOf(b.ty) && (best == NONE || fam[i] > best)) best = fam[i];
+    }
+    if (best != NONE) return padAt(allocs[best], x - allocs[best].regionOff);
+    return padAt(r, x);
   }
   // S81 (subRange): the bytes [lo, hi) of the subobject at `l` of its allocation's storage, a base class subobject's its class's
   // non-virtual size.
@@ -2407,9 +2421,8 @@ struct Machine {
       leaves.push(leafOf(a, os[i]));
       if (!o && os[i].off <= s && s < os[i].off + os[i].size) o = &os[i];
     }
-    bool region = a.region != NONE;
-    repr::regionBytesP(t, types, L, leaves.p, leaves.n, [&](u64 x) { return region ? repr::Pad::Opaque : padAt(a, x); }, s, s + 1,
-                       &b);
+    // S84: a region allocation's its own, by its own offsets (before S84 not known)
+    repr::regionBytesP(t, types, L, leaves.p, leaves.n, [&](u64 x) { return padAt(a, x - base); }, s, s + 1, &b);
     free(leaves.p);
     if (!o) why = "padding, or a byte no scalar object within its lifetime occupies";
     else if (types[o->ty].kind == TyKind::Ref) why = "a byte of a reference";
@@ -3257,16 +3270,17 @@ struct Machine {
   // subobjects, at `path` (pn steps) of type ty at offset `off`, of an object implicit object creation creates at byte `base` of
   // the storage root over the leaves `lv` with the root's padding state `root`: each `repr::decode` of its bytes, a bit-field's
   // `repr::decodeField` of its bits; none within a union or a reference.
-  void createdParts(TypeId T, u32* path, u32 pn, TypeId ty, u64 off, const repr::Leaf* lv, u32 ln, const Alloc& root, u64 base,
-                    Cell* out, u32 fuel) {
+  void createdParts(TypeId T, u32* path, u32 pn, TypeId ty, u64 off, const repr::Leaf* lv, u32 ln, const Alloc& root,
+                    const Vec<u32>& fam, u64 base, Cell* out, u32 fuel) {
     if (fuel == 0 || pn >= kMaxPath) return;
-    auto pad = [&](u64 x) { return padAt(root, x); };
+    // S84: each byte's padding state from the allocation of the root's family that holds it (familyPadAt)
+    auto pad = [&](u64 x) { return familyPadAt(root, fam, x); };
     const Type& x = types[ty];
     if (x.kind == TyKind::Array) {
       u64 es = sizeOf(x.inner);
       for (u32 k = 0; k < x.bound; k++) {
         path[pn] = k;
-        createdParts(T, path, pn + 1, x.inner, off + k * es, lv, ln, root, base, out, fuel - 1);
+        createdParts(T, path, pn + 1, x.inner, off + k * es, lv, ln, root, fam, base, out, fuel - 1);
       }
       return;
     }
@@ -3288,7 +3302,7 @@ struct Machine {
           }
           out[cellIndex(T, path, pn + 1)] = cellOfDecoded(d);
         } else {
-          createdParts(T, path, pn + 1, kids[i].ty, kids[i].off, lv, ln, root, base, out, fuel - 1);
+          createdParts(T, path, pn + 1, kids[i].ty, kids[i].off, lv, ln, root, fam, base, out, fuel - 1);
         }
       }
       free(kids.p);
@@ -3306,7 +3320,8 @@ struct Machine {
   }
   // S81: the cells of `cnt` objects of type T implicit object creation creates from byte `s` of the storage root `r` on over the
   // objects `all` (createdCells and createdObjCells in Machine.lean, before the reuse), appended to `out`.
-  void createdOf(TypeId T, const Vec<RegionObj>& all, const Vec<FamPart>& parts, u32 r, u64 s, u64 cnt, Vec<Cell>& out) {
+  void createdOf(TypeId T, const Vec<RegionObj>& all, const Vec<FamPart>& parts, const Vec<u32>& fam, u32 r, u64 s, u64 cnt,
+                 Vec<Cell>& out) {
     Vec<repr::Leaf> lv;
     regionLeavesOf(all, parts, lv);
     const Alloc root = allocs[r];
@@ -3316,7 +3331,7 @@ struct Machine {
       u32 from = out.n;
       for (u32 j = 0; j < cn; j++) out.push(Cell{false, Val(), true, true});
       u32 path[kMaxPath];
-      createdParts(T, path, 0, T, 0, lv.p, lv.n, root, s + k * sz, out.p + from, 1000);
+      createdParts(T, path, 0, T, 0, lv.p, lv.n, root, fam, s + k * sz, out.p + from, 1000);
     }
     free(lv.p);
   }
@@ -3707,7 +3722,7 @@ struct Machine {
       Vec<Cell> made;
       repr::Basic_ rb;
       bool decodes = st == 2 && (repr::reprBasic(types, L, T, rb.b) || types[T].kind == TyKind::Class);
-      if (decodes) createdOf(T, all, parts, r, s, keep ? 1 : cnt, made);
+      if (decodes) createdOf(T, all, parts, fam, r, s, keep ? 1 : cnt, made);
       if (!endOverlapping(r, s, e, keep ? &kl : nullptr, nest, ns, ne)) {
         free(made.p);
         break;

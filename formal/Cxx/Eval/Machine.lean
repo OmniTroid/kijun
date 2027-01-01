@@ -637,12 +637,19 @@ def getAlloc (i : Nat) : M Alloc := do
 /-- S81: whether the machine knows the padding state of allocation `a`'s storage (`Alloc.pad`, `Alloc.pads`; MODEL.md 9.1's S81 [D]):
 not where an object in it ended its lifetime (`Alloc.ended`: a destructor or pseudo-destructor call, a reuse, an exception leaving a
 placement new-expression's initialization, a subobject implicit object creation did not begin), whose storage's bytes the draft
-does not settle (S80's ended-storage question, docs/UNCLEAR.md), nor for a region allocation or the allocations of S68, S70 and S71
-that stand for storage of others. A storage root's region allocations (`Alloc.regions`) leave it known: one whose object overlaps
+does not settle (S80's ended-storage question, docs/UNCLEAR.md), nor where a part of it is vacant (`Alloc.vacant`) or reused
+(`Alloc.reused`, `Alloc.partly`), nor for the allocations of S68, S70 and S71 that stand for storage of others: an allocation function
+call's storage a placement new-expression reused at its start (`Alloc.reuses`, `Alloc.reusedBy`), a non-allocating call's region
+until implicit object creation chose objects there (`Alloc.viewOf`, which then holds none or is the created objects' allocation),
+S71's array around an object at such storage's start and that object (`Alloc.around`, `Alloc.aroundOf`, whose bytes are one
+allocation's cells seen as two). A storage root's region allocations (`Alloc.regions`) leave it known: one whose object overlaps
 an object of the root ended it (S69's `endOverlapping`), one within an array of unsigned char providing storage ended its elements
-(S80's [I]), and one a non-allocating call's region stands for changes no byte until implicit object creation chooses (S70). -/
+(S80's [I]), and one a non-allocating call's region stands for changes no byte until implicit object creation chooses (S70).
+S84: a region allocation (`Alloc.region`; before S84 never known) has a padding state of its own, by its own offsets: not known when
+it is made (`Alloc.pad` opaque), known per range from then on where the machine sets it (`setPads`: a value-initialization's zero
+padding, `padMark`; the padding implicit object creation gives the objects it creates, `viewChoose`). -/
 def padKnown (a : Alloc) : Bool :=
-  a.ended.isEmpty && a.vacant.isEmpty && a.reused.isEmpty && a.partly.isEmpty && a.unbegun.isEmpty && a.region.isNone &&
+  a.ended.isEmpty && a.vacant.isEmpty && a.reused.isEmpty && a.partly.isEmpty && a.unbegun.isEmpty &&
     a.reuses.isNone && a.reusedBy.isNone && a.viewOf.isNone && a.around.isNone && a.aroundOf.isNone
 
 /-- S81: the padding state of byte `x` of allocation `a`'s storage: the latest range of `Alloc.pads` holding it, else the state the
@@ -652,6 +659,22 @@ def padAt (a : Alloc) (x : Nat) : Repr.Pad :=
   else match a.pads.find? (fun (lo, hi, _) => lo ≤ x && x < hi) with
     | some (_, _, p) => p
     | none => a.pad
+
+/-- S84: the padding state of byte `x` (an offset in the storage root's storage) of the storage root `root` whose family of
+allocations (`rootFamily`, with their indices) is `fam`, from the allocation of the family that holds it: the newest region allocation
+whose storage holds the byte and whose padding state is known (`padKnown`, its storage not ended), by its own offsets; else the
+root's (`padAt`). A region allocation whose object ended its lifetime (by a later creation, a destructor or pseudo-destructor call)
+is passed over, and so is the root where an object of it ended: their bytes' states are not known, or another allocation of the
+family holds them. Without region allocations the root's `padAt` (`Formal/CreatedPad.lean`'s `familyPadAt_root`). -/
+def familyPadAt (t : Target) (L : Layouts) (root : Alloc) (fam : List (Nat × Alloc)) (x : Nat) : Repr.Pad :=
+  let holds : List (Nat × Alloc × Nat) := fam.filterMap fun (i, b) => match b.region with
+    | some (_, o) => if b.live && padKnown b && o ≤ x && x < o + (L.sizeAlign t b.ty).1 then some (i, b, x - o) else none
+    | none => none
+  match holds.foldl (fun (acc : Option (Nat × Alloc × Nat)) h => match acc with
+      | some a => if a.1 < h.1 then some h else some a
+      | none => some h) none with
+  | some (_, b, y) => padAt b y
+  | none => padAt root x
 
 /-- S81: the padding state of the bytes `[lo, hi)` of allocation `i`'s storage becomes `p`. -/
 def setPads (i lo hi : Nat) (p : Repr.Pad) : M Unit := do
@@ -1950,7 +1973,10 @@ def viewChoose (a : Nat) (ty : Ty) (arith : Bool) : M (Option Ptr) := do
   -- a class type each scalar subobject's (`createdObjCells`; before S81 regionBytes, padding and bit-fields opaque, and a class's
   -- cells S76's mark)
   let leaves := regionLeaves L objsA
-  let pad : Nat → Repr.Pad := padAt rl
+  -- S84: each byte's padding state from the allocation of the root's family that holds it (`familyPadAt`; before S84 the root's
+  -- `padAt` alone)
+  let famA ← fam.mapM fun x => do pure (x, ← getAlloc x)
+  let pad : Nat → Repr.Pad := familyPadAt t L rl famA
   let bytes := Repr.regionBytesP t L leaves pad s e
   let created (k : Nat) : List (Option Val × Bool × Bool) := match T with
     | .classT _ => createdObjCells t L T leaves pad s k
@@ -2842,8 +2868,9 @@ def byteAt (al : Alloc) (path : List Nat) : M (Repr.Byte × Option Nat × String
   | .ok (os, _) =>
     let scal := os.filter fun o => match o.ty with | .classT _ | .array .. => false | _ => true
     -- S81: a byte of a bit-field, or of padding, as its bits (`Repr.regionBytesP`): the bit-fields' from their cells, the others
-    -- the padding state's (`padAt`; a region allocation's not known); before S81 both opaque
-    let pad : Nat → Repr.Pad := fun x => if al.region.isSome then .opaque else padAt al x
+    -- the padding state's (`padAt`); before S81 both opaque; S84: a region allocation's its own, by its own offsets (before S84 not
+    -- known)
+    let pad : Nat → Repr.Pad := fun x => padAt al (x - base)
     let b := (Repr.regionBytesP t L (scal.map (regionLeaves.leafOf L al)) pad s (s + 1)).headD .opaque
     match scal.find? (fun o => o.off ≤ s && s < o.off + o.size) with
     | none => return (b, none, "padding, or a byte no scalar object within its lifetime occupies")
