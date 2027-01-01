@@ -566,8 +566,8 @@ entries below; before S81 opaque too). Checked for x86-64 Linux and arm64 Darwin
 implementation-defined"; `Layouts.fieldStep`, `shiftStep`, `ClassLayout.bitShifts`, `Repr.fieldBits`, `Repr.decodeField`): a
 bit-field's bits start at bit `bitShifts` of the byte at its offset, counted from the least significant bit, and continue in the
 following bytes in the little-endian byte order; it holds its value's base-2 representation modulo 2^width (a signed bit-field's two's
-complement, `bitValue`'s store value; `bool` 0 and 1); an unnamed bit-field's bits are padding bits (CWG2253); a bit-field wider than its
-type ([class.bit]/1's padding bits) stays outside the subset. Confirmed on 2026-12-31 from the x86-64 psABI's low-level system
+complement, `bitValue`'s store value; `bool` 0 and 1); an unnamed bit-field's bits are padding bits (CWG2253); since S82 a bit-field wider
+than its type has its type's width of value bits first, from that bit, then its extra bits, padding bits ([class.bit]/1). Confirmed on 2026-12-31 from the x86-64 psABI's low-level system
 information ("bit-fields are allocated from right to left"), AAPCS64's bit-field rules ("For little-endian data types K(F) is the offset
 from the least significant bit of the container to the least significant bit of the bit-field"), the Itanium C++ ABI deferring to the C
 ABI for bit-fields not wider than their type, and clang's code and record layouts for both targets (`x.b = 9` for `unsigned a : 3, b :
@@ -578,6 +578,20 @@ storage duration are zero (also for a constant-initialized object, which [basic.
 9.1's S81 [I], docs/UNCLEAR.md), of a variable or parameter with automatic storage duration erroneous, of storage a new-expression or an
 allocation function call obtained indeterminate; a zero-initialization makes them zero; the machine knows no other padding (MODEL.md 9.1's
 S81 [D]). The erroneous values are not chosen: an erroneous padding bit makes the byte's value erroneous, and its use erroneous behavior.
+
+**(S82) The layout of a bit-field wider than its type** ([class.bit]/1, implementation-defined; `fieldStep`, `shiftStep`, `wideAlign`,
+`unionLayout`; MODEL.md 10's S82 [D]): the Itanium C++ ABI 2.4 II's case `sizeof(T)*8 < n`: at the next offset aligned for T', the
+largest integral type (of `long long`, `long`, `int`, `short`, `signed char`) whose size in bits is at most the width, the class's
+alignment at least T''s, named or unnamed; its value in its first `sizeof(T)*8` bits. As Clang 21.1.8 and GCC 16.2.0 lay it out on
+x86-64 Linux and Clang on arm64 Darwin (probed and from clang's record layouts for both targets on 2027-01-01), and as they take POD for
+the purpose of layout: such a class stays POD for it (the ABI's text excludes it; the implementations do not, so neither does kijun).
+**The width limit**: a bit-field of width 128 or more stops, naming the case (`Elab.wideLimit`; C++ the same message): its T' would be a
+128-bit integer type, which Clang for x86-64 Linux does not take (`long l : 128` aligned to 8, `sizeof` 24 with a `char` after it) and GCC
+and Clang for arm64 Darwin do (`__int128`, aligned to 16, `sizeof` 32), and the subset has no 128-bit integer type; the width is never
+ill-formed for it (Clang and GCC accept `char c : 2147483647`). **The extra bits after a store** (MODEL.md 9.1's S82 [I], docs/UNCLEAR.md):
+not chosen: Clang writes zero bits into them at every store, GCC keeps them at an assignment, so after a store to one the machine does
+not know them (a read of a byte holding them stops); before any store they are padding with the allocation's padding state (the S81
+entry above). `bool`'s width for [class.bit]/1 is its underlying type's, 8 (MODEL.md 14's S82 [I]).
 
 **(S72) No new entry**: `char`'s underlying type (`charSigned`) now also decides whether `char` is an unsigned ordinary character
 type, whose indeterminate and erroneous values [basic.indet]/2 lets be carried (MODEL.md 9.1's S72 [I]); with the policy's signed
@@ -1123,6 +1137,11 @@ constant-evaluated, constant and not.
   scalar subobject's value (`createdObjCells`, MODEL.md 9.4's S81 [I]). Semantic analysis marks value-initialization's
   zero-initialization (the first step of its `build`), so the machine tells it from its own zero-initialization before an aggregate
   initialization (`trickPad`). Considered: a list of the paths of the subobjects zero-initialized, bytes kept per allocation (step 4).
+- **[D]** (S82) Bit-fields wider than their type in the same machinery: a bit-field's leaf holds its value bits only (`Repr.leafBit`,
+  `Layouts.valueWidth`), its extra bits padding read by the allocation's padding state; a store to one, or a copy of a class with one,
+  makes the padding state of the bytes of its extra bits not known (`storeVal`, `hasWideField`), the machine's zero steps not; objects
+  created over bytes decode one from its value bits (`createdObjCells`). Considered: a cell or leaf for the extra bits of their own,
+  which would say the same with one more kind of cell for every walk of the storage.
 
 ### 8. Mid-level IR
 The AST lowers to a C++-aware IR with explicit scopes, cleanups, temporaries
@@ -1175,7 +1194,9 @@ analysis uses it for `sizeof` and `alignof`; the machine uses the same table to
 find the cells of a subobject and the address a pointer represents, so that
 pointer comparison follows [expr.eq]/4 on the target's layout. S80: the target's encodings of scalar objects
 (component 1's S80 entry, `Repr.lean`) give the bytes of an object representation from the cells, at the offsets this layout gives
-(MODEL 10). S81: and the bits of bit-fields at the bits `ClassLayout.bitShifts` gives (component 1's S81 entry).
+(MODEL 10). S81: and the bits of bit-fields at the bits `ClassLayout.bitShifts` gives (component 1's S81 entry). S82: bit-fields wider
+than their type by the Itanium ABI's second case (component 1's S82 entry, MODEL 10's S82 [D]), their value bits the width of their
+type, the rest padding bits.
 
 ### 10. Backend
 The evaluator in reference mode is the first way to run programs; it runs only
@@ -1616,7 +1637,8 @@ Where the work actually stands, and what was deliberately done out of order:
   declare variables in every statement with a condition and the init-statements of selection statements, with alignment-specifiers
   of conditions and of member class declarations (S79), and the object representations of scalar objects through `char` and
   `unsigned char`, with the values of objects created over bytes with values (S80), and the bytes of bit-fields and padding, with
-  objects of class types created over bytes with values (S81), and so is
+  objects of class types created over bytes with values (S81), and bit-fields wider than their type, their layout, values, constant
+  evaluation and bytes (S82), and so is
   overloading of functions, member functions,
   constructors and assignment operators (S3, S4); templates are not.
 - Step 1 is built for what the subset uses (S6):
@@ -1672,9 +1694,10 @@ origin of each token and lacks the rest: 64-bit locations into a lossless token 
   subset runs in the abstract machine. Since S80 the object representations of scalar objects are computed from the
   cells by the policy's encodings (component 7's S80 entry): reads through `char` and `unsigned char` and the values of objects
   created over bytes with values; since S81 the bits of bit-fields from their cells and padding from each allocation's padding
-  state (component 7's S81 entry), and objects of class types created over bytes; byte-level memory itself, with pointers'
-  provenance, the bytes of storage whose objects ended, a created class's padding and modifications of another object's bytes, is
-  still deferred. Meanwhile the evaluator must only execute what semantic
+  state (component 7's S81 entry), and objects of class types created over bytes; since S82 the value bits and padding bits of
+  bit-fields wider than their type; byte-level memory itself, with pointers' provenance, the bytes of storage whose objects ended, a
+  created class's padding, the extra bits of a wide bit-field after a store and modifications of another object's bytes, is still
+  deferred. Meanwhile the evaluator must only execute what semantic
   analysis decided, explicit in the typed tree: conversions, the functions chosen, temporaries,
   the order of evaluation and destructor calls. It must never decide semantics itself. The order
   of evaluation is now semantic analysis's (component 1). Where the evaluator still decides

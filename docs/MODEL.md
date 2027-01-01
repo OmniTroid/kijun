@@ -2905,6 +2905,18 @@ padding bytes, which retain the storage's initial value: an automatic `B b{5}`'s
 `B b = B();` and `new B()` zero it. **[I]** (docs/UNCLEAR.md's ended-storage entry, not decided) padding in storage a placement
 new-expression reused, which is not obtained, stays not known (`later-repr-read-padding-reused-storage.cpp`).
 
+**[I]** (S82, docs/UNCLEAR.md's [class.bit]/1, [basic.types.general]/2 entry on the extra bits after a store) The extra bits of a
+bit-field wider than its type are padding bits of the bit-field object ([class.bit]/1, [basic.types.general]/2): no leaf holds them
+(`Repr.leafBit` gives its value bits only, `Formal/WideBits.lean`'s `leafBit_extra`), so a byte holding them reads the padding state
+of its allocation (S81's [D]): zero for static storage duration and after a zero-initialization ([dcl.init.general]/5), erroneous or
+indeterminate by storage duration, as long as no store wrote the bit-field. The draft gives them no value after a store (reading (a):
+they keep theirs; (b): any set represents the value, [basic.fundamental]/4, so they are unspecified), and the implementations differ
+(Clang 21 writes zero bits at every store, GCC 16 keeps them at an assignment): after a store to one (`storeVal`: its extra bits'
+bytes), or a copy of a class with one (the copy's range), the padding state there is not known, and a read of such a byte stops naming
+the case (`byteAt`'s reason); the machine's zero steps (`storeValRaw` with `padMaybeZero`, a value-initialization's marked zero) are no
+such store. Objects created over such bytes decode a wide bit-field from its value bits (`createdObjCells.partDecoded`, C++
+`createdParts`; `Formal/WideBits.lean`'s `decodeField_wide_unsigned`, `decodeField_wide_signed`), its extra bits padding.
+
 ### 9.2 Constant evaluation
 
 **[D]** [expr.const.core]/2: `E` is a core constant expression unless its
@@ -4521,8 +4533,29 @@ base-2 representation modulo 2^width (a signed bit-field's two's complement, as 
 bits (CWG2253). Confirmed from the x86-64 psABI ("bit-fields are allocated from right to left") and AAPCS64 ("For little-endian data
 types K(F) is the offset from the least significant bit of the container to the least significant bit of the bit-field"), both read on
 2026-12-31, the Itanium C++ ABI deferring to them for bit-fields not wider than their type, and from clang's code for x86-64 Linux and
-arm64 Darwin (`x.b = 9` for `unsigned a : 3, b : 5` an `or` of 72 into a little-endian load) and its record layouts (`0:3-7`). A
-bit-field wider than its type stays outside the subset.
+arm64 Darwin (`x.b = 9` for `unsigned a : 3, b : 5` an `or` of 72 into a little-endian load) and its record layouts (`0:3-7`). Since
+S82 a bit-field wider than its type too (below).
+
+**[D]** (S82) The layout of a bit-field wider than its type (DESIGN.md components 1 and 9; `fieldStep`, `shiftStep`, `wideAlign`,
+`unionLayout` in `Types.lean`, mirrored at the top of `src/lang/sema.cpp`): the Itanium C++ ABI 2.4 II's second case, `sizeof(T)*8 < n`
+(read in `~/s15/abi/abi.html` on 2027-01-01): "let T' be the largest integral POD type with sizeof(T')*8 <= n. The bit-field is allocated
+starting at the next offset aligned appropriately for T', with length n bits. The first sizeof(T)*8 bits are used to hold the value of
+the bit-field, followed by n - sizeof(T)*8 bits of padding. Update align(C) to max (align(C), align(T'))": T' the largest of `long long`,
+`long`, `int`, `short` and `signed char` whose size in bits is at most the width (so `char c : 16` gets alignment 2, `int x : 64`
+alignment 8), its start a byte (`bitShifts` 0), its value bits the first ones (little-endian from that bit, the S81 policy), and the
+class's alignment raised to T''s for an unnamed one too (`int : 100` alone gives alignment 8), a union's member likewise. A wide
+bit-field stays in its run of adjacent bit-fields ([intro.memory]/3: `bitsStep` unchanged) and a narrow one after it is placed by the
+first case from the bit after it (`int x : 40; int y : 5` puts `y` at bit 40). Probed with Clang 21.1.8 and GCC 16.2.0 binaries on
+x86-64 Linux and Clang's record layouts for `x86_64-linux-gnu` and `arm64-apple-darwin` (`-fdump-record-layouts`) on every form of
+`tests/run/bit-field-wide-layout.cpp`: they agree below 128 bits; at 128 and more Clang for x86-64 takes `long` (alignment 8) where
+GCC and Clang for arm64 Darwin take `__int128` (alignment 16), which is the policy limit. POD for the purpose of layout: the ABI
+excludes "a POD-struct ... with a bit-field whose declared width is wider than the declared type of the bit-field", but neither Clang
+(for either target) nor GCC does (`struct A { int x : 40; char z; }; struct E : A { char d; };` puts `d` at offset 8, after `sizeof(A)`,
+not at 6, A's data size, in both and in Clang's record layout for both targets), so kijun's `pod` (`Elab`'s, at the closing brace) stays
+as it was and reads no width (`Formal/WideBits.lean`'s `classLayout_pod`): the implementations are the target's ABI in practice, and no
+draft rule is involved (layout is implementation-defined). `Formal/WideBits.lean`: with every width at most its type's size the steps
+are S81's (`fieldStep_narrow`, `shiftStep_narrow`, `bitsStep_same`); `Formal/AlignSpec.lean`'s `*_noAlign` and `Formal/Classes.lean`'s
+`fieldStep_bit` restated for them.
 
 ## 11. Class member lookup
 
@@ -6197,6 +6230,15 @@ Destructors and the end of lifetimes (`destroyObj`, `fullExprD` and `destroyAll`
   `eb-operator-new-non-allocating-int-over-padding-automatic.cpp`). No compiler deviation catalogued: GCC 16's -O0 binaries show stack bits
   as erroneous values, which [basic.indet]/1 says are "determined by the implementation independently of the state of the program", and
   copy a trivially copyable class's padding (docs/UNCLEAR.md), neither a case a test of tests/run can check.
+- **[D]** (S82) Bit-fields wider than their type ([class.bit]/1, /4, [basic.types.general]/2, [conv.prom]/5, [expr.assign]/4; 9.1's S82
+  [I], 10's S82 [D], the bit-field entries of 14 above). What runs: their declarations (both tools' `elabItems` stop gone), their layout
+  by the Itanium ABI's `sizeof(T)*8 < n` case, in classes, unions and base classes, their values (their type's) at run time and in
+  constant evaluation, promotions and narrowing, byte 0 of an object whose first member is one (its value bits), their extra bits where no
+  store wrote them (through an object implicitly created over them: zero, erroneous or indeterminate by the storage), objects created over
+  bytes decoding one from its value bits. What stops: a width of 128 or more (the policy limit), and the extra bits after a store
+  (`later-bit-field-wide-repr-extra-bits-after-store.cpp`, with S76's message, the created object's value not known). No event, read or
+  schema field. Every earlier outcome, message, layout and log of both tools is unchanged (snapshot compared): before S82 each program
+  with one stopped at its declaration ("a bit-field wider than its type is not in the reference yet"), which no earlier test had.
 - A pure-specifier on a destructor or another
   member function that is not virtual is ill-formed ([class.mem.general]/17); since a function is
   virtual also by overriding ([class.virtual]/1), that is decided at the class's closing brace
@@ -6900,7 +6942,10 @@ Bit-fields (`conditional` and `memberDeclarators` in `formal/Cxx/Syntax/Parser.l
   `Layouts::bitValue`): the machine applies it to every store into a cell that is a bit-field, so
   the result of an assignment reads back the stored value, and since S49 constant evaluation to
   every write it keeps (`bitVals`, MODEL 9.2), so the value is no longer the machine's alone. It
-  keeps every value [class.bit]/4 requires to compare equal (`Formal/BitConst.lean`).
+  keeps every value [class.bit]/4 requires to compare equal (`Formal/BitConst.lean`). S82: at the
+  smaller of the width and the width of the bit-field's type, the extra bits of a wider one being
+  padding bits (`Formal/BitConst.lean`'s `bitValue_min`, `Formal/WideBits.lean`'s
+  `bitValue_wide_unsigned`, `bitValue_wide_signed`).
 - **[I]** Target policy for allocation and alignment of bit-fields ([class.bit]/1,
   implementation-defined), the Itanium C++ ABI with the psABIs of x86-64 Linux and arm64 Darwin,
   which agree on every case the tests use (checked with Clang for both targets and GCC on
@@ -6919,8 +6964,24 @@ Bit-fields (`conditional` and `memberDeclarators` in `formal/Cxx/Syntax/Parser.l
   not being a converted bit-field ([conv.prom]/1), so it promotes as a value of its type, as
   Clang does. GCC promotes it by width (catalogue entry postfix-bit-field-promotion). Candidate
   Core issue: whether such a result is a converted bit-field.
-- **[I]** Not accepted yet: a bit-field wider than its type ([class.bit]/1 makes the extra bits
-  padding; the Itanium ABI has rules of its own for them).
+- **[D]** (S82) A bit-field wider than its type ([class.bit]/1: "the extra bits are padding bits") is
+  accepted: its value bits are the width of its type (of an enumeration its underlying type's;
+  `Layouts.valueWidth`, `fieldTypeBits`), so it holds its type's values; `bitValue` reduces a stored
+  value at the smaller of the width and the type's (the value reaching it is already converted to
+  the bit-field's type by [expr.assign]/3 or the initialization, so for a wide one it is unchanged),
+  for the machine's stores and constant evaluation's `bitVals` alike. A width of 128 or more stops
+  (DESIGN.md component 1's policy limit: the ABI's T' would be a 128-bit integer type, which Clang on
+  x86-64 Linux does not take and GCC and Clang on arm64 Darwin do).
+- **[I]** (S82, docs/UNCLEAR.md's [class.bit]/1, [basic.fundamental]/10 entry) `bool` has no width in the
+  draft ([basic.fundamental]/10 gives it the object and value representation of an unsigned integer
+  type, its values `true` and `false`); the width of `bool` for [class.bit]/1 is that of its
+  underlying type, 8 (`Basic.bits`), so `bool b : 9` has one padding bit and `bool b : 4` none, as the
+  ABI's split by `sizeof(bool)*8` and GCC's warning count it.
+- **[I]** (S82, docs/UNCLEAR.md's [conv.prom]/5 entry) "all the values of the bit-field" of a bit-field
+  wider than its type are its type's values (its extra bits are padding bits): `bitPromote` counts the
+  smaller of the width and the type's, so `unsigned short us : 20` promotes to `int` and `unsigned u :
+  40` to `unsigned int`, as Clang and GCC do; narrowing ([dcl.init.list]/7.4.1) asks for a width less
+  than the type's and so never exempts a wide one.
 
 Unions (`unionLayout` and `Layouts.cellVariant` in `formal/Cxx/Sema/Types.lean`; `unionChain` and the
 union cases of the initializers in `formal/Cxx/Sema/Elab.lean`; `checkActive`, `setActive` and
@@ -9046,7 +9107,8 @@ Interim simplifications, each to be replaced as the build order advances:
   `char` or `unsigned char`, implicit object creation over bytes with values; 9.1's S80 [D]); what would need bytes as
   memory stays a stop: a modification through `char` or `unsigned char` of another type, pointer arithmetic into an
   object's representation ([expr.add]/6, docs/UNCLEAR.md), the bytes of pointers (provenance). S81: the bits of bit-fields come from
-  their cells, padding from the allocation's padding state (9.1's S81 [D]); padding the machine does not know stops.
+  their cells, padding from the allocation's padding state (9.1's S81 [D]); padding the machine does not know stops. S82: the extra bits of a bit-field
+  wider than its type are padding, not known after a store to it (9.1's S82 [I]).
 - **[D]** The order of evaluation is a policy (`formal/Cxx/Policy.lean`, DESIGN.md component 1),
   applied by semantic analysis and recorded in the typed tree; the machine executes the recorded
   order and never chooses one. Where the draft leaves an order open, the node carries a `Seq`:

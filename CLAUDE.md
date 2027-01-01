@@ -173,7 +173,7 @@ DESIGN.md, build order).
   below); and new-expressions and delete-expressions of types with new-extended alignment (S78, below); and conditions that declare
   variables and the init-statements of selection statements (S79, below); and the object representations of scalar objects through
   `char` and `unsigned char` and the values of objects created over bytes with values (S80, below); and the bytes of bit-fields and
-  padding, with objects of class types created over bytes with values (S81, below).
+  padding, with objects of class types created over bytes with values (S81, below); and bit-fields wider than their type (S82, below).
   `tests/run/run.py` checks each
   program's result against its expectation and against binaries built by the
   compilers.
@@ -2502,6 +2502,40 @@ DESIGN.md, build order).
   with [conv.lval]/3 (mixed bytes), [obj.lifetime]/5 with [bit.cast]/2 (bits under created objects), [class.copy.assign]/12 (trivial copies
   and padding); updated, the ended-storage entry (padding in reused storage, probe 2), the char-access and created-values entries; CWG3024,
   [expr.add]/6 and the partly reused subobject rechecked (revision 121c, issues up to CWG3270, no change).
+- Bit-fields wider than their type (S82, MODEL.md 9.1, 10 and 14, DESIGN.md components 1, 7 and 9 and steps 4 and 5). Probe first:
+  Clang 21.1.8 and GCC 16.2.0 accept every form with `-pedantic-errors` (warnings only: Clang's `-Wbitfield-width` from `int` up, GCC's
+  "width of 'S::x' exceeds its type", also for `bool b : 9` and not `bool b : 4`), and agree on every layout below 128 bits on x86-64
+  Linux, with Clang's record layouts for arm64 Darwin the same; at 128 bits and more Clang for x86-64 aligns to 8 where GCC and Clang for
+  arm64 Darwin take `__int128` (16); values, promotions and constant evaluation agree; after a store Clang writes zero into the extra bits,
+  GCC keeps them; both kijun tools stopped on every program, none called ill-formed or undefined. Semantic analysis (both tools): the
+  stop in `elabItems` gone; a width of 128 or more a stop naming the case (`Elab.wideLimit`, DESIGN.md component 1's policy limit);
+  `bitPromote` counts the smaller of the width and the type's ([conv.prom]/5: "the values of the bit-field" its type's, MODEL.md 14's
+  S82 [I]); `bool`'s width for [class.bit]/1 is its underlying type's, 8 ([I], docs/UNCLEAR.md); POD for the purpose of layout unchanged
+  (the Itanium ABI excludes such a class, Clang and GCC do not: MODEL.md 10's S82 [D]). Layout (`Types.lean`'s `fieldStep`,
+  `shiftStep`, `wideAlign`, `unionLayout`, the top of `sema.cpp`): the ABI's case `sizeof(T)*8 < n`, at the next offset aligned for T'
+  (the largest of `long long`, `long`, `int`, `short`, `signed char` of at most the width in bits), the class's alignment T''s, named or
+  unnamed, a union's member likewise; a wide bit-field stays in its run for memory locations. Values (`bitValue`, C++
+  `Layouts::bitValue`): reduced at the smaller of the width and the type's width (`Layouts.valueWidth`, `fieldTypeBits`), for the
+  machine's stores and constant evaluation's `bitVals`. Bytes (`Repr.leafBit` gives the value bits only; `createdObjCells.partDecoded`
+  decodes a created one from its value bits; C++ `repr.h`, `createdParts`): the extra bits are padding bits with the allocation's padding
+  state (S81's [D]); [I] (MODEL.md 9.1's S82 [I], docs/UNCLEAR.md) after a store to one, or a copy of a class with one, the machine does not
+  know them (`storeVal`, `hasWideField`) and a read of a byte holding them stops (`byteAt`'s reason names it). The constant mode unchanged
+  (`ill-constexpr-repr-read-bit-field-wide.cpp`). No event, read or schema field. Behaviour: the snapshot of both tools on every earlier
+  program and probe is unchanged (no earlier test had a wide bit-field). No bug of earlier steps was found. Tests: 7 run
+  (`bit-field-wide-layout`, `-values`, `-constexpr`, `-union`, `-repr-value-bits`, `-repr-extra-bits`,
+  `operator-new-non-allocating-wide-bit-field-over-ints`; Clang and GCC agree at -O0 and -O2 with no sanitizer report), 1 eb-, 1 ub-, 1
+  ill-, 2 later- (`later-bit-field-wide-128.cpp`, `later-bit-field-wide-repr-extra-bits-after-store.cpp`). `Formal/WideBits.lean`
+  (`fieldStep_narrow`, `shiftStep_narrow`, `bitsStep_same` against S81's steps copied, `foldl_fieldStep_narrow`,
+  `foldl_shiftStep_narrow`, `fieldStep_wide`, `shiftStep_wide`, `classLayout_pod`, `valueWidth_narrow`, `valueWidth_wide`,
+  `bitValue_wide_unsigned`, `bitValue_wide_signed`, `decodeField_wide_unsigned`, `decodeField_wide_signed`, `leafBit_extra`,
+  `bitPromote_narrow` against S81's copied, `bitPromote_wide_int`) proves the cheap properties; `Formal/BitConst.lean`'s `bitValue_moved`,
+  `bitValue_unsigned`, `bitValue_signed` restated through `bitValue_min`, `Formal/AlignSpec.lean`'s `*_noAlign` and
+  `Formal/Classes.lean`'s `fieldStep_bit` for widths at most the type's size, `Formal/PadBits.lean`'s `leafBit_field_iff` for the value
+  bits; `constInit_mono`, `Formal/Angelic.lean`, `typeAccess_s79` and every other proof hold unchanged. Hygiene (its own commit):
+  `termCopy` copies `Alloc.pads` only where the source's padding state is known. No compiler deviation catalogued. docs/UNCLEAR.md: new,
+  [class.bit]/1 with [basic.fundamental]/10 (`bool`'s width), [class.bit]/1 with [basic.types.general]/2 (the extra bits after a store),
+  [conv.prom]/5 (the values of a wide bit-field); rechecked (revision 121c, issues up to CWG3270, no change): the ended-storage and
+  partly reused entries, CWG3024, [expr.add]/6 (CWG1701) and [expr.assign]/2 (P1839).
 - Next: what stays of object representations: pointer arithmetic through `char*` and `unsigned char*` into an object's
   representation if the draft settles [expr.add]/6 (CWG1701; `later-repr-arithmetic-into-int.cpp`, and with it the bytes of a union
   beyond its active member and a padding byte after byte 0, which only arithmetic reaches), modifications through `char` and
@@ -2510,7 +2544,10 @@ DESIGN.md, build order).
   (`later-operator-new-non-allocating-after-pseudo-destructor-read.cpp`, `later-operator-new-non-allocating-class-over-ended-storage.cpp`),
   padding in storage a placement new-expression reused (`later-repr-read-padding-reused-storage.cpp`), a created class's own padding and
   the padding after the machine's zero steps that may or may not be zero-initializations (mem-initializers' `m()`, S65's split steps),
-  which need semantic analysis to mark every value-initialization as S81 marks `T()`'s, and bit-fields wider than their type; then what
+  which need semantic analysis to mark every value-initialization as S81 marks `T()`'s; S82's stops: the extra bits of a bit-field wider
+  than its type after a store if the draft gives them a value (`later-bit-field-wide-repr-extra-bits-after-store.cpp`; today the stop
+  comes through S76's message for the created object, a narrower message would name the wide bit-field), and widths of 128 or more
+  (`later-bit-field-wide-128.cpp`) if a policy entry for the 128-bit T' and a 128-bit integer type enter the subset; then what
   of S70's stops S76 leaves: an object the maximal array would end beyond its first element and unions among the objects a creation ends
   (`later-operator-new-non-allocating-beyond-first-element.cpp`, `-union-member`), if a sound rule appears; a past-the-end argument beyond
   the complete object (`later-operator-new-non-allocating-past-end-beyond-object.cpp`); then S69's (a region beyond the complete object,
