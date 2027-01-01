@@ -3535,6 +3535,8 @@ struct Sema {
       prog.exprs[z].value = ty;
       v.push(at(Path(), z));
       bool good = dmiInits(ty, Path(), v);
+      // S83: marked so (markZero, TK::Padding)
+      if (good) markZero(v, 0, Path(), ty);
       if (good) out = R{build(ty, v.p, v.n), ty, false, false, false};
       free(v.p);
       return good;
@@ -12612,6 +12614,10 @@ struct Sema {
     const ClassInfo* ci = clsOf(ty);
     if (!ci) return true;
     const ClassInfo c = *ci;
+    // S83: copy-initialized from {} (`copyList`), a class that is not an aggregate is value-initialized ([dcl.init.list]/3.5),
+    // zero-initialized first unless its default constructor is user-provided ([dcl.init.general]/8): the mark of its padding
+    // bits (TK::Padding set)
+    if (copyList && !c.aggregate && !c.userDefault) out.push(padMark(path));
     // an aggregate copy-initialized from {} copy-initializes its members from {}
     if (!c.userCtors) {
       if (!members(c, path, out, copyList && c.aggregate, sub)) return false;
@@ -12755,6 +12761,32 @@ struct Sema {
     for (u32 i = 0; i < tail.n; i++) out.push(tail[i]);
     free(tail.p);
   }
+  bool tyHasClass(TypeId ty) const {
+    while (types[ty].kind == TyKind::Array) ty = types[ty].inner;
+    return isClass(ty);
+  }
+  // S83 (markZero in Elab.lean): the initialization out[from..] of the subobject at `path` of type `ty` by a
+  // value-initialization, with the mark of its zero-initialization's padding bits (TK::Padding set, [dcl.init.general]/5)
+  // before it where it begins with the zero-initialization of the subobject as a whole, at its path (a Zero step, or an
+  // AsBase of one), for a class or an array with elements of class type.
+  void markZero(Vec<TInit>& out, u32 from, const Path& path, TypeId ty) {
+    if (from >= out.n || !tyHasClass(ty)) return;
+    const TInit& f = out[from];
+    if (f.pathN != path.n) return;
+    for (u32 j = 0; j < path.n; j++) if (prog.paths[f.pathFrom + j] != path.p[j]) return;
+    const TExpr* z = &prog.exprs[f.e];
+    if (z->kind == TK::AsBase) z = &prog.exprs[z->a];
+    if (z->kind != TK::Zero || static_cast<TypeId>(z->value) != ty) return;
+    Vec<TInit> m;
+    m.push(padMark(path));
+    insertInits(out, from, m);
+    free(m.p);
+  }
+  TInit padMark(const Path& path) {
+    u32 e = mk(TK::Padding);
+    prog.exprs[e].flag = true;
+    return at(path, e);
+  }
   // S65 (Env.zeroSplit, Env.buildInits): the object at `path` of type `ty`, zero-initialized first (`zero`) and then
   // initialized by out[from..]: unchanged, or, where they mark subobjects not zero-initialized (uninitPaths), not zeroed as a
   // whole but by the Zero steps of the rest, inserted before them (`zero` false).
@@ -12774,7 +12806,10 @@ struct Sema {
   // S65 (wholeInit): one initialization of the object at the path of length `pathN` as a whole, out[from..]: by a
   // constructor or a copy, not a step that records its dynamic type; a user-provided constructor's after its mark.
   bool wholeIn(const Vec<TInit>& out, u32 from, u32 pathN) const {
-    if (out.n - from == 1) return out[from].pathN == pathN && prog.exprs[out[from].e].kind != TK::SetDynamic;
+    // S83: not the mark TK::Padding, a value-initialization's list may be that alone
+    if (out.n - from == 1)
+      return out[from].pathN == pathN && prog.exprs[out[from].e].kind != TK::SetDynamic &&
+             prog.exprs[out[from].e].kind != TK::Padding;
     return out.n - from == 2 && prog.exprs[out[from].e].kind == TK::Uninit && out[from].pathN == pathN &&
            out[from + 1].pathN == pathN;
   }
@@ -15188,7 +15223,12 @@ struct Sema {
         return i == n || err("too many initializers for the class");
       }
       // [dcl.init.list]/3.5: value-initialization ([dcl.init.general]/9)
-      if (n == 0 && !ci->defaultDeleted) return dmiInits(ty, path, out, !direct);
+      // S83: its zero-initialization's padding bits marked (TK::Padding), here for a direct-list-initialization, by dmiInits
+      // for a copy-list-initialization
+      if (n == 0 && !ci->defaultDeleted) {
+        if (direct && !ci->userDefault) out.push(padMark(path));
+        return dmiInits(ty, path, out, !direct);
+      }
       // [dcl.init.list]/3.7: the constructors, with the elements as arguments
       return classArgs(*ci, cs, n, direct ? Ctx::ListDirect : Ctx::ListCopy, path, out);
     }
@@ -15485,6 +15525,7 @@ struct Sema {
       insertInits(out, before, zs);
       free(zs.p);
       free(ex.p);
+      markZero(out, before, path, ty);
       return true;
     }
     if (isArray(ty)) {
@@ -15496,14 +15537,18 @@ struct Sema {
         Path q = path.with(i);
         if (!valueInitSub(q, et, out, fuel - 1)) return false;
         doneAt(q, et, true, out);
-        if (!(out.n == b + 1 && prog.exprs[out[b].e].kind == TK::Zero)) onlyZero = false;
+        bool zero = out.n == b + 1 && prog.exprs[out[b].e].kind == TK::Zero;
+        bool marked = out.n == b + 2 && prog.exprs[out[b].e].kind == TK::Padding && prog.exprs[out[b + 1].e].kind == TK::Zero;
+        if (!zero && !marked) onlyZero = false;
       }
       if (!onlyZero) return true;
       out.n = before;
     }
+    u32 before = out.n;
     u32 z = mk(TK::Zero);
     prog.exprs[z].value = ty;
     out.push(at(path, z));
+    markZero(out, before, path, ty);
     return true;
   }
 
@@ -15572,6 +15617,8 @@ struct Sema {
         if (ci->defaultDeleted) return err("the default constructor of the class is deleted");
         if (!dmiInits(ty, path, out, false, sub)) return false;
         zeroed();
+        // S83: its zero-initialization marked (markZero)
+        markZero(out, before, path, ty);
         if (sub) asBaseInits(c, path, out, before);
         return true;
       }

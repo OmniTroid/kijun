@@ -71,3 +71,4 @@ import Formal.CondDecl
 import Formal.ObjRepr
 import Formal.PadBits
 import Formal.WideBits
+import Formal.PadZero

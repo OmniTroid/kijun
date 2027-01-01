@@ -570,12 +570,6 @@ def allocRaw (ty : Ty) (cells : Array (Option Val)) : M Nat := do
   set { s with allocs := s.allocs.push a }
   pure s.allocs.size
 
-/-- Whether an object of the type is or has an object of class type. -/
-def _root_.Cxx.Ty.hasClass : Ty → Bool
-  | .classT _ => true
-  | .array _ e _ => e.hasClass
-  | _ => false
-
 /-- A new object. In the constant mode an object of class type created within the evaluation is an allocation as any other
 (S53; before, its creation stopped here, S52): what its initialization and destruction invoke is checked where the machine
 meets it, a constructor (`ctorInto`, `inheritInto`, `inheritedInto`), the record of a dynamic type (`.setDynamic`), a
@@ -1366,6 +1360,8 @@ semantic analysis writes for a value-initialization that zero-initializes ([dcl.
 distinct from the machine's zero-initialization before an aggregate initialization (`trickPad`). -/
 def zeroInitMarked (ty : Ty) : List (List Nat × TExpr) → Bool
   | ([], .zero t) :: _ => t == ty
+  -- S83: after the mark of its padding bits (`TExpr.padding true`)
+  | ([], .padding true) :: ([], .zero t) :: _ => t == ty
   | _ => false
 
 /-- S83: whether the list of a `build` is a folded form's (`Env.foldObject`), whose first step is its padding bits' mark

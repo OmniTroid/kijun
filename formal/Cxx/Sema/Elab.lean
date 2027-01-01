@@ -2974,6 +2974,23 @@ def Env.dynClassOf (env : Env) (ci : ClassInfo) : DynCast.DynClass :=
       { sub := sb, cls := b, pub := view.subAccess ci.id sb == some .pub,
         path := (match sb.virt with | some w => ci.vbasePath w | none => []) ++ sb.path } }
 
+/-- Whether an object of the type is or has an object of class type (S83: moved from `Machine.lean`). -/
+def _root_.Cxx.Ty.hasClass : Ty → Bool
+  | .classT _ => true
+  | .array _ e _ => e.hasClass
+  | _ => false
+
+/-- S83: the initialization `inits` of the subobject at `path` (of type `ty`) by a value-initialization ([dcl.init.general]/8),
+with the mark of its zero-initialization's padding bits (`TExpr.padding true`, [dcl.init.general]/5: "its padding bits are
+initialized to zero bits") before it where it begins with the zero-initialization of the subobject as a whole, at its path: not
+where the constructor selected is user-provided (no zero-initialization, `dmiInits` giving its call) or S65's split steps zero
+its parts (`Env.zeroOutside`). Only for a class or an array with elements of class type: a scalar has no padding bits. -/
+def markZero (path : List Nat) (ty : Ty) (inits : List (List Nat × TExpr)) : List (List Nat × TExpr) :=
+  match inits with
+  | (p, .zero t) :: _ => if p == path && t == ty && ty.hasClass then (path, .padding true) :: inits else inits
+  | (p, .asBase (.zero t)) :: _ => if p == path && t == ty && ty.hasClass then (path, .padding true) :: inits else inits
+  | _ => inits
+
 /-- The initialization at the subobject's own path of a base class subobject of a class with a virtual
 base class runs as one of a base class subobject (`TExpr.asBase`). -/
 def asBaseInits (ci : ClassInfo) (path : List Nat) (inits : List (List Nat × TExpr)) : List (List Nat × TExpr) :=
@@ -2986,7 +3003,9 @@ def asBaseInits (ci : ClassInfo) (path : List Nat) (inits : List (List Nat × TE
 copy, at the object's own path, and not a step of a constructor that records its dynamic type
 (`withDynamic`), after which nothing need be initialized. -/
 def wholeInit (path : List Nat) : List (List Nat × TExpr) → Option TExpr
-  | [(p, e)] => if p == path && !(match e with | .setDynamic .. => true | _ => false) then some e else none
+  -- S83: not the mark of a value-initialization's zero-initialization's padding bits (`TExpr.padding`), whose list may be
+  -- that mark alone
+  | [(p, e)] => if p == path && !(match e with | .setDynamic .. | .padding _ => true | _ => false) then some e else none
   -- S65: a user-provided constructor's, after its mark (`TExpr.uninit`)
   | [(q, .uninit _), (p, e)] => if q == path && p == path then some e else none
   | _ => none
@@ -3106,7 +3125,13 @@ def dmiInits (env : Env) (fuel : Nat) (ty : Ty) (path : List Nat) (copyList : Bo
       match env.cls? id with
       | none => pure []
       | some ci =>
-        if ci.userCtors then do
+        -- S83: copy-initialized from {} (`copyList`), a class that is not an aggregate is value-initialized
+        -- ([dcl.init.list]/3.5), zero-initialized first unless its default constructor is user-provided
+        -- ([dcl.init.general]/8): the mark of its padding bits (`TExpr.padding true`); the zero-initialization of its
+        -- scalars is the one before the list (`zero`, `Env.zeroOutside`)
+        let pad (is : List (List Nat × TExpr)) : List (List Nat × TExpr) :=
+          if copyList && !ci.aggregate && !ci.userDefault then (path, .padding true) :: is else is
+        pad <$> (if ci.userCtors then do
           -- default-initialization calls the default constructor, selected by overload
           -- resolution with no arguments ([dcl.init.general]/7, [over.match.ctor]/1)
           let c ← defaultCtor env ci
@@ -3128,7 +3153,7 @@ def dmiInits (env : Env) (fuel : Nat) (ty : Ty) (path : List Nat) (copyList : Bo
           -- [class.default.ctor]/2, [dcl.fct.def.delete]/2: the implicit default constructor of a base
           -- class subobject, which does not initialize its virtual base classes, may still be deleted
           -- by one of them
-          if sub && ci.defaultDeleted then err env "the default constructor of the class is deleted" else pure r
+          if sub && ci.defaultDeleted then err env "the default constructor of the class is deleted" else pure r)
     | _ => pure []
 where
   /-- The members of the object of class `ci` at `path`, initialized by its implicitly
@@ -7949,10 +7974,11 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
               let e ← if dc.inh.isSome then inheritExpr env ci dc [] .unset else pure (.ctor id dc.fn [] .unset)
               pure { e := e, ty := ty, cat := .prvalue, const := prvalueConst c ty }
             -- otherwise zero-initialization, then default-initialization; S81: the zero-initialization of the object as a whole
-            -- first in the list (`Eval.zeroInitMarked`), which zeroes its padding bits ([dcl.init.general]/5), as distinct from the
-            -- machine's zero-initialization before an aggregate initialization, which [dcl.init.aggr] does not perform
-            else do pure { e := .build ty (([], .zero ty) :: (← dmiInits env 1000 ty [])), ty := ty, cat := .prvalue,
-                           const := prvalueConst c ty }
+            -- first in the list, which zeroes its padding bits ([dcl.init.general]/5), as distinct from the machine's
+            -- zero-initialization before an aggregate initialization, which [dcl.init.aggr] does not perform; S83: marked so
+            -- (`markZero`, `TExpr.padding true`)
+            else do pure { e := .build ty (markZero [] ty (([], .zero ty) :: (← dmiInits env 1000 ty []))), ty := ty,
+                           cat := .prvalue, const := prvalueConst c ty }
           | none => err env "the type is incomplete"
         | .basic .void => err env "void() is not in the reference yet"
         | _ => pure { e := zeroValue env ty, ty := ty, cat := .prvalue }
@@ -8473,9 +8499,11 @@ def initBraced (fuel : Nat) (env : Env) (ty : Ty) (path : List Nat) (cs : List I
               let (inits, rest) ← initMembers fuel env ci path 0 cs
               -- [dcl.init.aggr]/15: every clause must appertain to an element
               if rest.isEmpty then pure inits else err env "too many initializers for the class"
-            else if cs.isEmpty && !ci.defaultDeleted then
-              -- [dcl.init.list]/3.5: value-initialization ([dcl.init.general]/9)
-              dmiInits env 1000 ty path !direct
+            else if cs.isEmpty && !ci.defaultDeleted then do
+              -- [dcl.init.list]/3.5: value-initialization ([dcl.init.general]/8); S83: its zero-initialization's padding bits
+              -- marked (`TExpr.padding true`), here for a direct-list-initialization, by `dmiInits` for a copy-list-initialization
+              let is ← dmiInits env 1000 ty path !direct
+              pure (if direct && !ci.userDefault then (path, .padding true) :: is else is)
             -- [dcl.init.list]/3.7: the constructors, with the elements as arguments
             else classArgs fuel env ci cs (.list direct) path
     | _, _ =>
@@ -11183,11 +11211,13 @@ def Env.valueInitSub (env : Env) : Nat → Ty → List Nat → Except Err Inits
           let inits ← dmiInits env 1000 ty path false false
           match wholeInit path inits with
           | some _ => pure inits
-          | none => pure (env.zeroOutside 1000 ty path (uninitPaths 1000 inits) ++ inits)
+          | none => pure (markZero path ty (env.zeroOutside 1000 ty path (uninitPaths 1000 inits) ++ inits))
     | .array _ et n => do
       let each ← (List.range n).mapM fun i => do
         pure ((← env.valueInitSub fuel et (path ++ [i])) ++ env.doneAt (path ++ [i]) et)
-      if each.all (fun is => match is with | [(_, .zero _)] => true | _ => false) then pure [(path, .zero ty)]
+      if each.all (fun is => match is with
+          | [(_, .zero _)] | [(_, .padding true), (_, .zero _)] => true
+          | _ => false) then pure (markZero path ty [(path, .zero ty)])
       else pure each.flatten
     | _ => pure [(path, .zero ty)]
 
@@ -11224,7 +11254,8 @@ def memberInit (env : Env) (path : List Nat) (ty : Ty) (args : List Init) (paren
         | [] =>
           -- [dcl.init.general]/9: value-initialization
           if ci.defaultDeleted then err env "the default constructor of the class is deleted"
-          else do pure (asSub (zeroed (← dmiInits env 1000 ty path false sub)))
+          -- S83: its zero-initialization marked (`markZero`)
+          else do pure (asSub (markZero path ty (zeroed (← dmiInits env 1000 ty path false sub))))
         | _ => do
           let (zero, inits) ← parenInit env ty (.list args)
           pure (asSub ((if zero then [(path, .zero ty)] else []) ++ (← own (inits.map fun (q, e) => (path ++ q, e)))))

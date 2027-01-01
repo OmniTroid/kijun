@@ -1543,6 +1543,12 @@ struct Machine {
     if (x.argsN == 0) return false;
     const TInit& it = prog.inits[x.argsFrom];
     const TExpr& z = prog.exprs[it.e];
+    // S83: after the mark of its padding bits (TK::Padding set)
+    if (it.pathN == 0 && z.kind == TK::Padding && z.flag && x.argsN > 1) {
+      const TInit& it2 = prog.inits[x.argsFrom + 1];
+      const TExpr& z2 = prog.exprs[it2.e];
+      return it2.pathN == 0 && z2.kind == TK::Zero && static_cast<TypeId>(z2.value) == static_cast<TypeId>(x.value);
+    }
     return it.pathN == 0 && z.kind == TK::Zero && static_cast<TypeId>(z.value) == static_cast<TypeId>(x.value);
   }
   // S83 (foldMarked): the list of a Build is a folded form's (Sema::foldObject), its first step the mark of its padding bits
@@ -4632,6 +4638,10 @@ struct Machine {
       } else if (x.kind == TK::Done) {
         // [except.ctor]/3: the subobject is known to be initialized
         knownDone(target, static_cast<TypeId>(x.value), x.flag);
+        good = true;
+      } else if (x.kind == TK::Padding) {
+        // S83: the mark of the padding bits of a zero-initialization the draft performs, which the machine reads from the
+        // next commit on, or of a folded form, which its Build handles (foldMarked)
         good = true;
       } else if (x.kind == TK::InThis) {
         // [expr.prim.this]/5: in a default member initializer, `this` points to the object
