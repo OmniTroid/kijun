@@ -95,7 +95,7 @@ def printTy : Ty → String
   | .classT c => "class" ++ printClassId c
   | .memPtr c k t => "memptr(class" ++ printClassId c ++ "," ++ (if k then "const " else "") ++ printTy t ++ ")"
   -- S92: the return type, the parameter types and `C` for C language linkage ([dcl.link]/1)
-  | .func r ps cl => "func(" ++ printTy r ++ ";" ++ ",".intercalate (ps.map printTy) ++ (if cl then ";C" else "") ++ ")"
+  | .func r ps cl rc => "func(" ++ (if rc then "const " else "") ++ printTy r ++ ";" ++ ",".intercalate (ps.map printTy) ++ (if cl then ";C" else "") ++ ")"
 
 def printRefQual : RefQual → String
   | none => "none"

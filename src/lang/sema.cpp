@@ -3082,7 +3082,7 @@ struct Sema {
   // declaration's linkage-specification included ([dcl.link]/1, /5).
   TypeId fnTy(u32 fi) {
     const FunSig& f = funs[fi];
-    return types.func(f.ret, f.params.p, f.params.n, f.cLinkage || f.cSpec);
+    return types.func(f.ret, f.params.p, f.params.n, f.cLinkage || f.cSpec, f.retConst);
   }
   // S92 (Env.fnDesignator): an id-expression designating the function `fi`, an lvalue of its function type in the tree as the
   // pointer to it (TK::FnAddr); deleted ([dcl.fct.def.delete]/2) and main ([basic.start.main]/3) ill-formed.
@@ -3093,7 +3093,6 @@ struct Sema {
       return err(withReason(dm, funs[fi].delHas, funs[fi].delFrom, funs[fi].delN));
     }
     if (isMain(funs[fi].fn)) return err(kMainNamed);
-    if (funs[fi].retConst) return err("a function type with a const-qualified return type is not in the reference yet");
     u32 e = mk(TK::FnAddr);
     prog.exprs[e].fn = funs[fi].fn;
     out = R{e, fnTy(fi), true, false, false};
@@ -5019,11 +5018,10 @@ struct Sema {
       err("a pointer to member function, or a non-static member function named without an object other than to call it, is not in the reference yet");
     else if (!memberOkIn(ms[0].homesFrom, ms[0].homesN, desig, ClassId{})) err("the member is private or protected");
     else if (ms[0].m.deleted) err(withReason("the member function is deleted", ms[0].m.delHas, ms[0].m.delFrom, ms[0].m.delN));
-    else if (ms[0].m.retConst) err("a function type with a const-qualified return type is not in the reference yet");
     else {
       u32 e = mk(TK::FnAddr);
       prog.exprs[e].fn = ms[0].m.fn;
-      out = R{e, types.func(ms[0].m.ret, methodParams.p + ms[0].m.paramsFrom, ms[0].m.paramsN, false), true, false, false};
+      out = R{e, types.func(ms[0].m.ret, methodParams.p + ms[0].m.paramsFrom, ms[0].m.paramsN, false, ms[0].m.retConst), true, false, false};
       r = 1;
     }
     free(ms.p);
@@ -15760,7 +15758,8 @@ struct Sema {
     prog.exprs[e].argsN = vs.n;
     for (u32 k = 0; k < vs.n; k++) prog.args.push(vs[k]);
     free(vs.p);
-    out = callResult(types, ret, false, e, types[ret].kind == TyKind::Ref ? un(TK::RefGlv, e) : NONE);
+    // S93: a const-qualified class return type gives a const prvalue ([expr.type]/2), as a call by name
+    out = callResult(types, ret, F.bound == 1, e, types[ret].kind == TyKind::Ref ? un(TK::RefGlv, e) : NONE);
     return true;
   }
 

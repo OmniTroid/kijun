@@ -26,27 +26,27 @@ the cheap properties.
   call through `&f` is the call of `f` by name. -/
 namespace Cxx
 
-theorem func_beq_iff (r r' : Ty) (ps ps' : List Ty) (cl cl' : Bool) :
-    Ty.beq (.func r ps cl) (.func r' ps' cl') = true ↔ Ty.func r ps cl = .func r' ps' cl' :=
+theorem func_beq_iff (r r' : Ty) (ps ps' : List Ty) (cl cl' rc rc' : Bool) :
+    Ty.beq (.func r ps cl rc) (.func r' ps' cl' rc') = true ↔ Ty.func r ps cl rc = .func r' ps' cl' rc' :=
   Ty.beq_iff _ _
 
-theorem func_linkage_ne (r : Ty) (ps : List Ty) : Ty.beq (.func r ps true) (.func r ps false) = false := by
-  cases h : Ty.beq (.func r ps true) (.func r ps false) with
+theorem func_linkage_ne (r : Ty) (ps : List Ty) : Ty.beq (.func r ps true false) (.func r ps false false) = false := by
+  cases h : Ty.beq (.func r ps true false) (.func r ps false false) with
   | false => rfl
   | true => have := (Ty.beq_iff _ _).1 h; cases this
 
 namespace Elab
 
-theorem rvalue_func (r : R) (a : Ty) (ps : List Ty) (cl : Bool) (hc : r.cat = .lvalue) (ht : r.ty = .func a ps cl) :
-    rvalue r = { e := r.e, ty := .ptr false (.func a ps cl), cat := .prvalue } := by
+theorem rvalue_func (r : R) (a : Ty) (ps : List Ty) (cl rc : Bool) (hc : r.cat = .lvalue) (ht : r.ty = .func a ps cl rc) :
+    rvalue r = { e := r.e, ty := .ptr false (.func a ps cl rc), cat := .prvalue } := by
   obtain ⟨e, ty, cat, c, z, b, o⟩ := r
   simp only at hc ht
   subst hc ht
   rfl
 
-theorem stdSteps_func_identity (env : Env) (r : R) (a : Ty) (ps : List Ty) (cl : Bool) (hc : r.cat = .lvalue)
-    (ht : r.ty = .func a ps cl) : stdSteps env (.ptr false (.func a ps cl)) r = some [] := by
-  have hr := rvalue_func r a ps cl hc ht
+theorem stdSteps_func_identity (env : Env) (r : R) (a : Ty) (ps : List Ty) (cl rc : Bool) (hc : r.cat = .lvalue)
+    (ht : r.ty = .func a ps cl rc) : stdSteps env (.ptr false (.func a ps cl rc)) r = some [] := by
+  have hr := rvalue_func r a ps cl rc hc ht
   unfold stdSteps
   simp [hr]
 
@@ -55,7 +55,7 @@ Transformation). -/
 theorem stdSteps_func_rank (src : Ty) : ({ src := src, steps := [] } : Overload.Scs).rank = .exact := rfl
 
 theorem ptrCompatible_func_void (a : Ty) (ps : List Ty) (cl : Bool) :
-    ptrCompatible false (.basic .void) false (.func a ps cl) = false := by
+    ptrCompatible false (.basic .void) false (.func a ps cl rc) = false := by
   simp [ptrCompatible, Overload.qualConv, Overload.decompose]
 
 /-- S93: `ovlDistinct`'s step keeps what it had and adds an element of the list. -/
@@ -119,7 +119,7 @@ theorem overOver_deleted (env : Env) (target : Ty) (amp : Bool) (n : String) (si
   exact ⟨e, by simp [Env.overOver, hs, he, bind, Except.bind]⟩
 
 theorem callResult_fnref (c : Bool) (a : Ty) (ps : List Ty) (cl rv rc : Bool) (call : TExpr) :
-    callResult (.ref c (.func a ps cl) rv) rc call = { e := call, ty := .func a ps cl, cat := .lvalue } := rfl
+    callResult (.ref c (.func a ps cl rc) rv) rc call = { e := call, ty := .func a ps cl rc, cat := .lvalue } := rfl
 
 theorem constPtr_fnAddr (t : Target) (L : Layouts) (consts : Consts) (f : Lookup.FunId) :
     constPtr t L consts (.fnAddr f) = some (.fn f) := by
@@ -144,7 +144,7 @@ end Elab
 
 namespace Overload
 
-theorem functionRule_example (f : Ty) (hf : f = .func (.basic .void) [] false) :
+theorem functionRule_example (f : Ty) (hf : f = .func (.basic .void) [] false false) :
     functionRule { src := f, ref := some { const := false, ty := f, toRvalue := false } }
       { src := f, ref := some { const := false, ty := f, rvalueRef := true, toRvalue := false } } = true := by
   subst hf; rfl
@@ -153,13 +153,13 @@ end Overload
 
 namespace Mangle
 
-theorem mangle_fnptr (C : Ctx) : mangle C (.ptr false (.func (.basic .int) [.basic .int] false)) = .ok "PFiiE" := by
+theorem mangle_fnptr (C : Ctx) : mangle C (.ptr false (.func (.basic .int) [.basic .int] false false)) = .ok "PFiiE" := by
   rfl
 
-theorem mangle_fnref (C : Ctx) : mangle C (.ref false (.func (.basic .int) [.basic .int] false) false) = .ok "RFiiE" := by
+theorem mangle_fnref (C : Ctx) : mangle C (.ref false (.func (.basic .int) [.basic .int] false false) false) = .ok "RFiiE" := by
   rfl
 
-theorem mangle_c_linkage (C : Ctx) : (mangle C (.func (.basic .int) [.basic .int] true)).toOption = none := by
+theorem mangle_c_linkage (C : Ctx) : (mangle C (.func (.basic .int) [.basic .int] true false)).toOption = none := by
   rfl
 
 end Mangle

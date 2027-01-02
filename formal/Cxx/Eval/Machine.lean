@@ -6720,7 +6720,7 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
       | none => pure (.int (convertInt t u v))
     -- S92: a call through a pointer, of the function its pointer points to (`invoke`); its result's type is its function
     -- type's return type
-    | .callPtr (.func (.classT _) _ _) _ _ _ => noResult
+    | .callPtr (.func (.classT _) _ _ _) _ _ _ => noResult
     | .callPtr .. => do noUnset (← invoke fuel c e none)
     | .call f _ _ | .mcall _ f _ _ _ _ _ =>
       match ((c.prog.def? f).map (·.ret) : Option Ty) with

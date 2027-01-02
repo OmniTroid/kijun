@@ -102,7 +102,7 @@ inline void printTy(FILE* f, TypeId t, const PrintCx& cx) {
     case TyKind::Class: fprintf(f, "class%u", x.cls.v); return;
     case TyKind::MemPtr: fprintf(f, "memptr(class%u,%s", x.cls.v, c); printTy(f, x.inner, cx); fputs(")", f); return;
     case TyKind::Func:   // S92: the return type, the parameter types and `C` for C language linkage (printTy in EventTypes.lean)
-      fputs("func(", f); printTy(f, x.inner, cx); fputs(";", f);
+      fputs(x.bound == 1 ? "func(const " : "func(", f); printTy(f, x.inner, cx); fputs(";", f);   // S93: a const return type
       for (u32 k = 0; k < x.psN; k++) { if (k) fputs(",", f); printTy(f, cx.types->params[x.ps + k], cx); }
       fputs(x.c ? ";C)" : ")", f); return;
   }

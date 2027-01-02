@@ -53,7 +53,6 @@ const char* const kFunctionReturnsArray = "a function shall not have a return ty
 // S92: [dcl.fct]/6, [dcl.fct.default]/3, [dcl.fct]/1 (fnQualifierHere, defaultNotHere, fnConstReturn in Parser.lean)
 const char* const kFnQualifierHere = "a function type with a cv-qualifier-seq or a ref-qualifier shall appear only as a non-static member function's, the one a pointer to member refers to, the top-level one of a function typedef declaration or alias-declaration, or in a template argument ([dcl.fct]/6)";
 const char* const kDefaultNotHere = "a default argument shall be specified only in the parameter-declaration-clause of a function declaration, not within a declarator or abstract-declarator of a parameter-declaration ([dcl.fct.default]/3)";
-const char* const kFnConstReturn = "a function type with a const-qualified return type is not in the reference yet";
 // S93 (paramPtrArray, fnTypedefDefinition in Parser.lean)
 const char* const kParamPtrArray = "a parameter of type pointer to or reference to an array is not in the reference yet";
 const char* const kQualifiedInParens = "a qualified declarator-id in a parenthesized declarator is not in the reference yet";
@@ -2334,11 +2333,10 @@ struct Parser {
       return arr(ty);
     }
     if (isPunct("(")) {
-      if (topConst(c, t)) return fail(kFnConstReturn);
       if (types[t].kind == TyKind::Array) return fail(kFunctionReturnsArray);
       if (types[t].kind == TyKind::Func) return fail(kFunctionReturnsFunction);
       TypeId f;
-      if (!fnSuffix(fuel, t, f)) return false;
+      if (!fnSuffix(fuel, t, f, topConst(c, t))) return false;
       if (isPunct("(")) return fail(kFunctionReturnsFunction);
       if (isPunct("[")) return fail(kFunctionReturnsArray);
       c = false;
@@ -2407,7 +2405,7 @@ struct Parser {
     }
   }
   // [dcl.fct]/1: the parameters-and-qualifiers at `(` of a function type returning `r` (fnSuffix in Parser.lean).
-  bool fnSuffix(u32 fuel, TypeId r, TypeId& f) {
+  bool fnSuffix(u32 fuel, TypeId r, TypeId& f, bool rc = false) {
     if (!expect("(")) return false;
     Vec<TypeId> ps;
     bool ok = fnParams(fuel, ps);
@@ -2415,7 +2413,7 @@ struct Parser {
       if (isKw("const") || isKw("volatile") || isPunct("&") || isPunct("&&")) ok = fail(kFnQualifierHere);
       else if (isKw("noexcept") || isKw("throw")) ok = fail("a noexcept-specifier is not in the reference yet");
       else if (isPunct("->")) ok = fail("a trailing-return-type is not in the reference yet");
-      else f = types.func(r, ps.p, ps.n, cLink);
+      else f = types.func(r, ps.p, ps.n, cLink, rc);
     }
     free(ps.p);
     return ok;
@@ -2438,10 +2436,9 @@ struct Parser {
     diag = saved;
     bool named = isIdent(afterOps) && afterOps + 1 == close;
     if (afterOps != close && !named) return 0;
-    if (topConst(c, t)) { fail(kFnConstReturn); return 2; }
     pos = close + 1;
     TypeId f;
-    if (!fnSuffix(fuel, t, f)) return 2;
+    if (!fnSuffix(fuel, t, f, topConst(c, t))) return 2;
     if (isPunct("(")) { fail(kFunctionReturnsFunction); return 2; }
     if (isPunct("[")) { fail(kFunctionReturnsArray); return 2; }
     u32 end = pos;
@@ -2523,7 +2520,7 @@ struct Parser {
         TypeId f;
         if (types[t].kind == TyKind::Array) { fail(kFunctionReturnsArray); r = 2; }
         else if (types[t].kind == TyKind::Func) { fail(kFunctionReturnsFunction); r = 2; }
-        else if (!fnSuffix(kDepthLimit, t, f)) r = 2;
+        else if (!fnSuffix(kDepthLimit, t, f, topConst(c, t))) r = 2;
         else if (isPunct("(")) { fail(kFunctionReturnsFunction); r = 2; }
         else if (isPunct("[")) { fail(kFunctionReturnsArray); r = 2; }
         else { r = 1; out = f; rest = pos; }
@@ -2887,7 +2884,6 @@ struct Parser {
         if (fk == 0)
           return fail("a function type or a parenthesized abstract declarator in a type-id is not in the reference yet");
         // [dcl.fct]/1: the return type, its const included, is part of the function type
-        if (k) return fail("a function type with a const-qualified return type is not in the reference yet");
         pos = rest;
         if (!expect(")")) return false;
         r = mk(EKind::TypeidType, ln);
@@ -3483,10 +3479,9 @@ struct Parser {
         // S92: `T ( ptr-operator D1 ) parameters-and-qualifiers`: a pointer or reference to a function ([dcl.meaning.general]/8,
         // [dcl.fct]/1; declaratorAN in Parser.lean)
         if (close != NONE && isPunct("(", close + 1)) {
-          if (topConst(c, t)) return fail(kFnConstReturn);
           pos = close + 1;
           TypeId f;
-          if (!fnSuffix(fuel - 1, t, f)) return false;
+          if (!fnSuffix(fuel - 1, t, f, topConst(c, t))) return false;
           if (isPunct("(")) return fail(kFunctionReturnsFunction);
           if (isPunct("[")) return fail(kFunctionReturnsArray);
           u32 after = pos;
@@ -4093,7 +4088,6 @@ struct Parser {
   // S93, [dcl.typedef]/1, /2, [dcl.fct]/1 (fnAliasSuffix in Parser.lean): the parameters-and-qualifiers at `(` of a type
   // alias of a function type returning `c t`, the function type in `f`.
   bool fnAliasSuffix(bool c, TypeId t, TypeId& f) {
-    if (topConst(c, t)) return fail(kFnConstReturn);
     if (types[t].kind == TyKind::Array) return fail(kFunctionReturnsArray);
     if (types[t].kind == TyKind::Func) return fail(kFunctionReturnsFunction);
     if (!expect("(")) return false;
@@ -4106,7 +4100,7 @@ struct Parser {
       else if (isPunct("->")) ok = fail("a trailing-return-type is not in the reference yet");
       else if (isPunct("(")) ok = fail(kFunctionReturnsFunction);
       else if (isPunct("[")) ok = fail(kFunctionReturnsArray);
-      else f = types.func(t, ps.p, ps.n, cLink);
+      else f = types.func(t, ps.p, ps.n, cLink, topConst(c, t));
     }
     free(ps.p);
     return ok;
@@ -4613,6 +4607,7 @@ struct Parser {
         MethodDef m{};
         m.name = name;
         m.ret = types[t].inner;
+        m.retConst = types[t].bound == 1;   // S93
         m.access = acc;
         m.line = ln;
         m.isStatic = st;
@@ -5788,6 +5783,7 @@ struct Parser {
       f.line = ln;
       f.isConstexpr = cx;
       f.ret = types[t].inner;
+      f.retConst = types[t].bound == 1;   // S93
       f.name = name;
       f.member = ClassId{};
       fnTypeParams(t, f.paramsFrom, f.paramsN);
@@ -7185,6 +7181,7 @@ struct Parser {
         f.line = ln;
         f.isConstexpr = cx;
         f.ret = types[t].inner;
+        f.retConst = types[t].bound == 1;   // S93
         f.name = name;
         f.cLinkage = inC;
         f.member = ClassId{};

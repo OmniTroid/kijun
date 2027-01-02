@@ -41,9 +41,11 @@ inductive Ty where
   | memPtr : Lookup.ClassId → Bool → Ty → Ty
   /-- A function type ([dcl.fct]/1): its return type, its parameter-type-list after [dcl.fct]/5's adjustments, and whether its
   language linkage is C's (`true`) rather than C++'s ([dcl.link]/1: "Two function types with different language linkages are
-  distinct types even if they are otherwise identical"; S92, MODEL.md 4's [D]). The subset's function types have no
-  cv-qualifier-seq, ref-qualifier, exception specification or ellipsis, and no const-qualified return type (those stop). -/
-  | func : Ty → List Ty → Bool → Ty
+  distinct types even if they are otherwise identical"; S92, MODEL.md 4's [D]), and (S93) whether its return type is
+  const-qualified (the last field: [dcl.fct]/1, "cv-qualifiers are a significant component in function return types", so
+  `const int()` and `int()` are distinct types, MODEL.md 4's S93 [D]). The subset's function types have no cv-qualifier-seq,
+  ref-qualifier, exception specification or ellipsis (those stop). -/
+  | func : Ty → List Ty → Bool → Bool → Ty
   deriving Repr
 
 mutual
@@ -57,7 +59,7 @@ def Ty.beq : Ty → Ty → Bool
   | .enumT e, .enumT e' => e == e'
   | .classT k, .classT k' => k == k'
   | .memPtr k c t, .memPtr k' c' t' => k == k' && c == c' && Ty.beq t t'
-  | .func r ps cl, .func r' ps' cl' => Ty.beq r r' && Ty.beqList ps ps' && cl == cl'
+  | .func r ps cl rc, .func r' ps' cl' rc' => Ty.beq r r' && Ty.beqList ps ps' && cl == cl' && rc == rc'
   | _, _ => false
 def Ty.beqList : List Ty → List Ty → Bool
   | [], [] => true
@@ -84,7 +86,7 @@ theorem Ty.beq_iff : ∀ a b : Ty, Ty.beq a b = true ↔ a = b
   | .enumT e, .enumT e' => by simp [Ty.beq]
   | .classT k, .classT k' => by simp [Ty.beq]
   | .memPtr k c t, .memPtr k' c' t' => by simp [Ty.beq, Ty.beq_iff t t', and_assoc]
-  | .func r ps cl, .func r' ps' cl' => by simp [Ty.beq, Ty.beq_iff r r', Ty.beqList_iff ps ps', and_assoc]
+  | .func r ps cl rc, .func r' ps' cl' rc' => by simp [Ty.beq, Ty.beq_iff r r', Ty.beqList_iff ps ps', and_assoc]
   | .basic _, .ptr ..
   | .basic _, .array ..
   | .basic _, .ref ..

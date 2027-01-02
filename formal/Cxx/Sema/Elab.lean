@@ -2351,17 +2351,16 @@ def isFnTy : Ty → Bool
 /-- S92: the function type of a function that is not a member ([dcl.fct]/1): its return type, its parameter-type-list, and the
 language linkage of the linkage-specification of its first declaration ([dcl.link]/1, /5: also where its name has none, the
 `f4` of /5's example: `cLinkage || cSpec`). -/
-def FunSig.fnTy (sig : FunSig) : Ty := .func sig.ret sig.params (sig.cLinkage || sig.cSpec)
+def FunSig.fnTy (sig : FunSig) : Ty := .func sig.ret sig.params (sig.cLinkage || sig.cSpec) sig.retConst
 
 /-- S92, [expr.prim.id.unqual]/3, [expr.prim.id.qual]: an id-expression designating the function `sig` (named `n`): an lvalue
 of its function type, in the tree as the pointer to it (`TExpr.fnAddr`, MODEL.md 9.1's S92 [D]). Ill-formed where it is
-deleted ([dcl.fct.def.delete]/2, S89's text) or `main` ([basic.start.main]/3); a function with a const-qualified return type
-([dcl.fct]/1) stops. The function is odr-used where the expression is potentially evaluated ([basic.def.odr]/4, /8;
+deleted ([dcl.fct.def.delete]/2, S89's text) or `main` ([basic.start.main]/3); S93: a const-qualified return type is part of
+its type ([dcl.fct]/1; before, a stop). The function is odr-used where the expression is potentially evaluated ([basic.def.odr]/4, /8;
 `TExpr.odrFns`). -/
 def Env.fnDesignator (env : Env) (sig : FunSig) (n : String) : Except Err R := do
   env.selectedOk sig n
   env.notMain sig.fn
-  if sig.retConst then err env "a function type with a const-qualified return type is not in the reference yet" else
   pure { e := .fnAddr sig.fn, ty := sig.fnTy, cat := .lvalue }
 
 /-- S92, [expr.unary.op]/3: `&` of a function lvalue: a prvalue pointer to the function ("a pointer to function"), the same
@@ -6583,8 +6582,7 @@ def Env.staticFnDesig (env : Env) (mf : MemberFound) (desig : ClassId) (m : Stri
     if !c.m.static then err env "a pointer to member function, or a non-static member function named without an object other than to call it, is not in the reference yet"
     else if !env.memberOkIn c.homes desig none then err env s!"'{m}' is a private or protected member"
     else if c.m.deleted then err env (withReason s!"the member function '{m}' is deleted" c.m.deleteText)
-    else if c.m.retConst then err env "a function type with a const-qualified return type is not in the reference yet"
-    else pure { e := .fnAddr c.m.fn, ty := .func c.m.ret c.m.params false, cat := .lvalue }
+    else pure { e := .fnAddr c.m.fn, ty := .func c.m.ret c.m.params false c.m.retConst, cat := .lvalue }
   | some _ => err env "the address of an overload set of member functions is not in the reference yet"
   | none => err env "the class is incomplete here"
 
@@ -8275,7 +8273,7 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
       -- parameter the target of an argument designating an overload set ([over.over]/1)
       let callThrough (rf : R) : Except Err R := do
         match (rvalue rf).ty with
-        | .ptr _ ft@(.func ret ps _) =>
+        | .ptr _ ft@(.func ret ps _ rc) =>
           if args.length != ps.length then
             err env s!"a call through an expression of type {(rvalue rf).ty.describe} takes {ps.length} argument(s), {args.length} given ([expr.call]/7, [dcl.fct.default]/3)"
           -- [expr.call]/15: a prvalue result has a complete type; /7: no parameter of abstract class type
@@ -8284,7 +8282,8 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
           else if env.abstract ret then err env "a prvalue of abstract class type"
           else do
             let vs ← (args.zip ps).mapM fun (a, pt) => elabArg fuel env pt a
-            pure (callResult ret false (.callPtr ft (rvalue rf).e vs .unset))
+            -- S93: a const-qualified class return type gives a const prvalue ([expr.type]/2), as a call by name
+            pure (callResult ret rc (.callPtr ft (rvalue rf).e vs .unset))
         | _ => err env "the postfix-expression of a call has neither function type nor function pointer type ([expr.call]/1)"
       -- S92, [over.match.call.general]/2: the address of an overload set as the postfix-expression: overload resolution
       -- with that set; with one function and as many arguments as parameters that is the call through the pointer, otherwise
@@ -13166,7 +13165,7 @@ def _root_.Cxx.TExpr.odrFns (env : Env) : Nat → TExpr → List Lookup.FunId
      -- expression, not of a virtual function); a call through a pointer potentially invokes the destructors of its parameters,
      -- of the function type's parameter types ([expr.call]/7)
      | .fnAddr f => [f]
-     | .callPtr (.func _ ps _) _ _ _ => ps.flatMap env.dtorOf
+     | .callPtr (.func _ ps _ _) _ _ _ => ps.flatMap env.dtorOf
      | .temp t _ | .extend _ _ t _ | .throwE t _ | .done t _ => env.dtorOf t
      | .newArray t .. => env.dtorOf t
      | .deleteObj _ (some (_, d, _)) _ _ | .deleteArray _ (some (_, d)) _ _ | .dtorCall _ d _ _ => [d]

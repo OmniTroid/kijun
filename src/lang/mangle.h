@@ -385,7 +385,8 @@ struct Mangler {
         // S92: `FY ... E` for C language linkage (5.1.5.3), which Clang 21 and GCC 16 do not mangle: a stop (Mangle.lean)
         if (x.c) return fail("a function type with C language linkage (Clang and GCC mangle no 'Y', 5.1.5.3)");
         put("F");
-        if (!type(x.inner, fuel - 1)) return false;
+        // S93: a const-qualified return type is `K <type>` (Mangle.lean)
+        if (!qual(x.bound == 1, x.inner, fuel - 1)) return false;
         if (x.psN == 0) put("v");
         for (u32 k = 0; k < x.psN; k++)
           if (!type(types.params[x.ps + k], fuel - 1)) return false;

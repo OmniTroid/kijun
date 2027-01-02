@@ -29,15 +29,15 @@ namespace Parse
 theorem qualify_false (t : Ty) : qualify false t = (false, t) := by
   cases t <;> rfl
 
-theorem qualify_not_array (c : Bool) (t : Ty) (h : ∀ k e n, t ≠ .array k e n) (hf : ∀ r ps cl, t ≠ .func r ps cl) :
+theorem qualify_not_array (c : Bool) (t : Ty) (h : ∀ k e n, t ≠ .array k e n) (hf : ∀ r ps cl rc, t ≠ .func r ps cl rc) :
     qualify c t = (c, t) := by
   cases t with
   | array k e n => exact absurd rfl (h k e n)
-  | func r ps cl => exact absurd rfl (hf r ps cl)
+  | func r ps cl rc => exact absurd rfl (hf r ps cl rc)
   | _ => rfl
 
 /-- S93, [dcl.fct]/12: `const` over a function type (a typedef-name's) is ignored. -/
-theorem qualify_func (c : Bool) (r : Ty) (ps : List Ty) (cl : Bool) : qualify c (.func r ps cl) = (false, .func r ps cl) := rfl
+theorem qualify_func (c : Bool) (r : Ty) (ps : List Ty) (cl rc : Bool) : qualify c (.func r ps cl rc) = (false, .func r ps cl rc) := rfl
 
 theorem qualify_array (c k : Bool) (e : Ty) (n : Nat) :
     qualify c (.array k e n) = (false, if c then .array true (constOver e) n else .array k e n) := by

@@ -228,10 +228,11 @@ def type (C : Ctx) : Nat → Ty → M String
       pure ("M" ++ cl ++ (← qual C fuel c u))
   -- S92: a function type with C language linkage would be `FY ... E` (5.1.5.3); Clang 21 and GCC 16 mangle no `Y`
   -- (`typeid(CF).name()` is `FiiE` for an `extern "C"` typedef `CF` of `int(int)`), so it stops
-  | fuel + 1, t@(.func r ps cl) =>
+  | fuel + 1, t@(.func r ps cl rc) =>
     if cl then throw "a function type with C language linkage (Clang and GCC mangle no 'Y', 5.1.5.3)" else
     sub (.ty t) do
-      pure ("F" ++ (← type C fuel r) ++ (← params C fuel ps) ++ "E")
+      -- S93: a const-qualified return type is `K <type>` (`FKivE`, `FK1SiE`, as Clang 21 and GCC 16)
+      pure ("F" ++ (← qual C fuel rc r) ++ (← params C fuel ps) ++ "E")
   | fuel + 1, .enumT e => do
       let x ← lift (C.enm e)
       entName C fuel (.enm e) (unq x) x.parent

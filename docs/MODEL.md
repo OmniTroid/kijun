@@ -1079,8 +1079,20 @@ declaration's linkage-specification, whether its name has language linkage or no
 static member function's type is C++'s. Printed `int(*)(int)`, `int(&)(int)` (`Ty.describe`), `func(int;int)` and
 `func(int;int;C)` in the event log; mangled `F <return> <parameters> E`, where `Y` (5.1.5.3) would mark C language linkage:
 Clang and GCC do not mangle it (`typeid(CF).name()` is `FiiE`), so `typeid` of such a type stops. The subset's function types
-have no cv-qualifier-seq, ref-qualifier, exception specification or ellipsis and no const-qualified return type: each stops or
-is ill-formed where the declarator would form it.
+have no cv-qualifier-seq, ref-qualifier, exception specification or ellipsis: each stops or is ill-formed where the declarator
+would form it (S93: a const-qualified return type is in the type, the [D] below).
+
+**[D]** (S93, step 8) A function type holds whether its return type is const-qualified, `Ty.func r ps cl rc` (C++ `Type::bound` of a
+`TyKind::Func`, `Types::func`'s `rc`): [dcl.fct]/1's footnote, "cv-qualifiers are a significant component in function return
+types", so `const int()` and `int()` are distinct types (`typeid(CI()) == typeid(int())` false; no implicit conversion between
+`int(*)()` and `const int(*)()`). The return type itself stays cv-unqualified, as `FunSig.retConst` beside `FunSig.ret` since S39;
+`FunSig.fnTy` carries it, so [over.over], pointers and references to such functions and calls through them see it, a call through
+a pointer to a function returning `const S` giving a const class prvalue ([expr.type]/2, `callResult`) and of a scalar type the
+prvalue without const. The parser forms it where S92 and S93 stopped (`fnConstReturn`, gone): `const S (*p)()`, `typedef const int
+F(int);`, `typeid(CI())`, a parameter `const int g(int)`. Printed `const int(*)()` (`Ty.describe`) and `func(const int;...)` in the
+event log (only when set: every earlier log unchanged); mangled `F K <return> ... E` (`FKivE`, `FK1SiE`, `PFK1SvE`, as Clang 21 and
+GCC 16). Considered: a cv-qualified type node for the return type (the subset has none elsewhere; every consumer of `Ty.func`'s
+return would have to strip it).
 
 **[D]** (S93) [dcl.fct]/5's adjustment is the parser's: a parameter's type in `Param.ty` is the adjusted one (`Ty.adjustParam`: "array of
 T" to "pointer to T" with the elements' const, a function type to a pointer to it), given by `paramAdjust` for an array declarator
@@ -5178,8 +5190,8 @@ Error = ill-formed(message) | not in the reference yet(message)
     as a pointer's, the policy's S80 entry); before S92 every pointer and reference to function stopped ("a declarator of a
     pointer or reference to an array or a function", "naming the function ... other than to call it", "a call of something
     other than a named function"); since S93 parameters of array and function type, type aliases of function types, function
-    type-ids with parameters and functions returning pointers and references to functions by parenthesized function declarators
-    are in the subset (section 14), and what stops of them is: a parameter of type pointer to or reference to an array (`int
+    type-ids with parameters, functions returning pointers and references to functions by parenthesized function declarators and
+    function types with a const-qualified return type are in the subset (section 14, MODEL.md 4), and what stops of them is: a parameter of type pointer to or reference to an array (`int
     a[][3]`, `int (&a)[2]`: "a parameter of type pointer to or reference to an array", `later-param-adjust-pointer-to-array.cpp`,
     `-reference-to-array`), an array bound of zero in a function declarator of a pointer, reference or type-id (no parameter record
     carries it), a typedef of a function type returning a pointer to function by a parenthesized declarator
@@ -7170,7 +7182,7 @@ and `Env.inClass` in `formal/Cxx/Sema/Elab.lean`):
   ([dcl.fct]/1), compared on redeclaration ([basic.link]/11), on a definition outside the class and on
   overriding ([class.virtual]/8), and makes `const int main()` not `int main()` ([basic.start.main]/3; it
   stops with the other forms of `main`); `typeid` of a function type with a const-qualified return type
-  (`FKivE`) stops, the subset's function types not holding it.
+  (`FKivE`) stopped, the subset's function types not holding it, until S93 (MODEL.md 4's S93 step 8 [D]).
 - **[I]** (S39) A nested-name-specifier whose type-name denotes `const C` ([expr.prim.id.qual]/4: it designates
   the entity its type-name denotes) is the lookup context of `C` ([class.qual]/1), the cv-qualification
   ignored as for a base-specifier ([class.derived.general]/2), and `using enum CE;` with `typedef const E CE;`

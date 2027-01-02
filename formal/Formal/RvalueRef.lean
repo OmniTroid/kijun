@@ -100,7 +100,7 @@ theorem callResult_lvalue (c : Bool) (t : Ty) (rc : Bool) (call : TExpr) (hf : i
 
 /-- S92, [expr.call]/15: a call returning a reference to function, lvalue or rvalue, is a function lvalue. -/
 theorem callResult_fn (c : Bool) (r : Ty) (ps : List Ty) (cl rv rc : Bool) (call : TExpr) :
-    callResult (.ref c (.func r ps cl) rv) rc call = { e := call, ty := .func r ps cl, cat := .lvalue } := rfl
+    callResult (.ref c (.func r ps cl rc) rv) rc call = { e := call, ty := .func r ps cl rc, cat := .lvalue } := rfl
 
 theorem constCast_rvalue_xvalue (env : Env) (tc : Bool) (t : Ty) (r r' : R)
     (h : constCast env (.ref tc t true) r = .ok r') : r'.cat = .xvalue := by

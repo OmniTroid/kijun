@@ -3014,7 +3014,13 @@ DESIGN.md, build order).
   (no earlier test had the form); now ill-formed (`ovlDistinct`, `Env.overOver`, `ovlSelect`; C++ `ovlSelected`'s `many`), and
   `udecl-example-10.cpp` runs the example's `static_cast<int(*)(int)>(f)(1)`, which selects `A::f` (`B::f(int)` returning `void`
   as in the draft). `Formal/FuncPtr.lean`'s `ovlSelected_*` and `overOver_deleted` restated (`mem_ovlDistinct`,
-  `mem_ovlDistinct_fold`, `overOver_many` new).
+  `mem_ovlDistinct_fold`, `overOver_many` new). Step 8, in a commit of its own: function types with a const-qualified return
+  type (MODEL.md 4's S93 step 8 [D]): `Ty.func r ps cl rc` (C++ `Type::bound`), so `const int()` is not `int()`, `typeid(CI())` is
+  `FKivE`, `const S (*p)()`, `typedef const int F(int);` and its declarations, references, arguments and static member functions
+  run, a call through such a pointer gives a const class prvalue; `fnConstReturn` and `Elab.lean`'s `retConst` stops gone;
+  `later-typedef-const-function-type.cpp` lifted (now `fn-const-return-typeid.cpp`, exit 0). Tests: 7 run (`fn-const-return-*.cpp`),
+  2 ill-. Proofs: `Formal/ParamAdjust.lean`'s `mangle_const_return`, `func_const_return_ne`, `fnTy_retConst`; `Formal/FuncPtr.lean`,
+  `ConstAlias.lean`, `RvalueRef.lean`, `ParamAdjust.lean` restated for the field.
 - Next: first the rest of object representations (waiting on the draft): pointer arithmetic through `char*` and
   `unsigned char*` into an object's representation if the draft settles
   [expr.add]/6 (CWG1701; `later-repr-arithmetic-into-int.cpp`, and with it the bytes of a union beyond its active member and a padding
@@ -3031,9 +3037,7 @@ DESIGN.md, build order).
   `later-repr-read-padding-folded-reference-temporary-user-constructor.cpp`); the bytes of records of the dynamic type with pointers' bytes
   (`later-repr-read-record-*.cpp`, `later-repr-read-padding-folded-polymorphic.cpp`); and, if another stop needs it, a reason on each
   not-known padding range (S84 gave one to the wide bit-field's; S87's old member's bytes beyond the new one have the generic message,
-  `later-union-pad-old-member-beyond-new.cpp`, the ended-storage question); then what S93 leaves of functions: function types
-  with a const-qualified return type (`typedef const int CI; typeid(CI())`, `FKivE`, [dcl.fct]/1; `later-typedef-const-function-type.cpp`,
-  the stops of `fnConstReturn` and `Elab.lean`'s `retConst`: a [D] in MODEL.md 4 for where `Ty.func` keeps the return's const),
+  `later-union-pad-old-member-beyond-new.cpp`, the ended-storage question); then what S93 leaves of functions:
   pointers and references to arrays in declarators and type-ids (`int (*pa)[2]`, `int (&ra)[2]`, `(int(&)[2])a`,
   `later-cstyle-cast-reference-to-array.cpp`), and with them parameters of type pointer to or reference to an array (`int a[][3]`,
   `int (&a)[2]`: `later-param-adjust-pointer-to-array.cpp`, `-reference-to-array`); a function declared through a typedef-name of

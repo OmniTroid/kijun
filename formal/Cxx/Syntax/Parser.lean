@@ -1234,8 +1234,6 @@ declaration's. -/
 def defaultNotHere : String :=
   "a default argument shall be specified only in the parameter-declaration-clause of a function declaration, not within a declarator or abstract-declarator of a parameter-declaration ([dcl.fct.default]/3)"
 
-/-- [dcl.fct]/1: the message for a const-qualified return type of a function type the subset forms. -/
-def fnConstReturn : String := "a function type with a const-qualified return type is not in the reference yet"
 
 /-- Whether a type is or has, as its array element, a pointer to member whose member type is a function type: a pointer to
 member function, outside the subset. -/
@@ -1321,8 +1319,8 @@ declarator `[N]` or `[]` or the parameters-and-qualifiers of a function declarat
 after the adjustment to a pointer (`Ty.adjustParam`), and whether the array bound is zero, which [dcl.array]/1 makes ill-formed
 and a dialect may accept (semantic analysis's, `Param.zeroBound`). The array type is checked before the adjustment
 ([dcl.array]/4, `arrayElemWhy`); an array of arrays, adjusted to a pointer to an array, and a pointer or reference to an array
-stop (`paramPtrArray`); a function type returning an array or a function is ill-formed ([dcl.fct]/16), one with a
-const-qualified return type stops (`fnConstReturn`). Anything else is unchanged. -/
+stop (`paramPtrArray`); a function type returning an array or a function is ill-formed ([dcl.fct]/16); a const-qualified return
+type is the function type's (its last field). Anything else is unchanged. -/
 def paramAdjust (st : State) (fuel : Nat) (ptr : Bool) (c : Bool) (t : Ty) : P (Bool × Ty × Bool) := fun ts =>
   let arr (ty : Ty) (zero : Bool) (ts : List Token) : Except Err ((Bool × Ty × Bool) × List Token) :=
     match arrayElemWhy ty with
@@ -1342,12 +1340,11 @@ def paramAdjust (st : State) (fuel : Nat) (ptr : Bool) (c : Bool) (t : Ty) : P (
     let (ty, rest) ← arraySuffix c t ts
     arr ty (match ty with | .array _ _ 0 => true | _ => false) rest
   | { tok := .punct "(", .. } :: _ => do
-    if topConst c t then fail ts fnConstReturn else
     match t with
     | .array .. => fail ts functionReturnsArray
     | .func .. => fail ts functionReturnsFunction
     | _ => do
-      let (f, rest) ← fnSuffix st fuel t ts
+      let (f, rest) ← fnSuffix st fuel t (topConst c t) ts
       if isPunct "(" rest then fail rest functionReturnsFunction else
       if isPunct "[" rest then fail rest functionReturnsArray else
       .ok ((false, Ty.adjustParam f, false), rest)
@@ -1361,13 +1358,13 @@ termination_by (fuel, 3)
 declarator that is no function's own (a pointer, reference or array declarator, or a type-id): the function type, C's
 language linkage in a linkage-specification ([dcl.link]/5, `State.cLink`); a cv-qualifier-seq or ref-qualifier ill-formed
 (/6), a noexcept-specifier and a trailing-return-type stopping. -/
-def fnSuffix (st : State) (fuel : Nat) (r : Ty) : P Ty := fun ts => do
+def fnSuffix (st : State) (fuel : Nat) (r : Ty) (rc : Bool := false) : P Ty := fun ts => do
   let (_, ts) ← expect "(" ts
   let (ps, ts) ← fnParams st fuel [] [] ts
   if isKw "const" ts || isKw "volatile" ts || isPunct "&" ts || isPunct "&&" ts then fail ts fnQualifierHere
   else if isKw "noexcept" ts || isKw "throw" ts then fail ts "a noexcept-specifier is not in the reference yet"
   else if isPunct "->" ts then fail ts "a trailing-return-type is not in the reference yet"
-  else pure (.func r ps st.cLink, ts)
+  else pure (.func r ps st.cLink rc, ts)
 termination_by (fuel, 1)
 
 /-- S92: `( ptr-operators declarator-id-or-nothing ) parameters-and-qualifiers` after a decl-specifier-seq and ptr-operators
@@ -1390,8 +1387,7 @@ def ptrFnInner (st : State) (fuel : Nat) (c : Bool) (t : Ty) (ts : List Token) :
     match named with
     | none => none
     | some n => some do
-      if topConst c t then fail ts fnConstReturn else
-      let (f, after) ← fnSuffix st fuel t after
+      let (f, after) ← fnSuffix st fuel t (topConst c t) after
       if isPunct "(" after then fail after functionReturnsFunction else
       if isPunct "[" after then fail after functionReturnsArray else
       let ((c', t'), _) := ptrOps st inner false f false
@@ -1419,7 +1415,6 @@ cv-qualifier-seq or ref-qualifier, which [dcl.fct]/11 allows here but the subset
 noexcept-specifier, a trailing-return-type and a const-qualified return type stop; a function returning a function or an
 array is ill-formed ([dcl.fct]/16). -/
 def fnAliasSuffix (st : State) (c : Bool) (t : Ty) : P Ty := fun ts => do
-  if topConst c t then fail ts fnConstReturn else
   match t with
   | .array .. => fail ts functionReturnsArray
   | .func .. => fail ts functionReturnsFunction
@@ -1432,7 +1427,7 @@ def fnAliasSuffix (st : State) (c : Bool) (t : Ty) : P Ty := fun ts => do
   else if isPunct "->" ts then fail ts "a trailing-return-type is not in the reference yet"
   else if isPunct "(" ts then fail ts functionReturnsFunction
   else if isPunct "[" ts then fail ts functionReturnsArray
-  else pure (.func t ps st.cLink, ts)
+  else pure (.func t ps st.cLink (topConst c t), ts)
 
 /-- type-id for the subset: specifiers and pointer operators; S92: or `T(*)(P)`, `T(&)(P)`, `T(&&)(P)`, a pointer or
 reference to a function type ([dcl.name]/1). -/
@@ -1659,7 +1654,7 @@ def fnTypeId (st : State) (ts : List Token) : Option (Except Err ((Bool × Ty) �
       | .array .. => fail r.2 functionReturnsArray
       | .func .. => fail r.2 functionReturnsFunction
       | _ => pure ()
-      let (f, rest) ← fnSuffix st depthLimit r.1.2 r.2
+      let (f, rest) ← fnSuffix st depthLimit r.1.2 k r.2
       if isPunct "(" rest then fail rest functionReturnsFunction else
       if isPunct "[" rest then fail rest functionReturnsArray else
       pure ((k, f), rest))
@@ -1966,9 +1961,8 @@ def postfixExpr (st : State) (fuel : Nat) : P Expr := fun ts =>
       if startsType st ts && fnTypeIdFollows st ts && !ptrFnTypeIdFollows st ts then
         match fnTypeId st ts with
         | some x => do
-          let ((k, t), rest) ← x
-          -- [dcl.fct]/1: the return type, its const included, is part of the function type
-          if k then fail ts "a function type with a const-qualified return type is not in the reference yet" else
+          -- [dcl.fct]/1: the return type, its const included, is part of the function type (S93; before, a stop)
+          let ((_, t), rest) ← x
           let (_, ts) ← expect ")" rest
           postfixRest st fuel (.typeidType t) ts
         | none => fail ts "a function type or a parenthesized abstract declarator in a type-id is not in the reference yet"
@@ -2394,8 +2388,7 @@ def declaratorAN (fuel : Nat) (st : State) (c : Bool) (b : Ty) (spec : Bool := t
       -- function type returning `T` ([dcl.meaning.general]/8, [dcl.fct]/1): a pointer or reference to a function, an array of
       -- pointers to functions
       | .ok (g, after@({ tok := .punct "(", .. } :: _)) => do
-        if topConst c t then fail ts fnConstReturn else
-        let (f, after) ← fnSuffix st fuel t after
+        let (f, after) ← fnSuffix st fuel t (topConst c t) after
         if isPunct "(" after then fail after functionReturnsFunction else
         if isPunct "[" after then fail after functionReturnsArray else
         let (d, left) ← declaratorAN fuel st false f false fnOk ((g.drop 1).dropLast)
@@ -3467,13 +3460,13 @@ def memberDeclarators (st : State) (cid : Lookup.ClassId) (fuel : Nat) (c : Bool
           pure ((out, st), ts)
     -- S93, [dcl.fct]/11's example, [dcl.fct]/19: a member function declared through a typedef-name of function type (`F m;`),
     -- not defined there
-    else if let .func r fps _ := t then do
+    else if let .func r fps _ rc := t then do
       if !al.isEmpty then fail ts (alignNotHere "a function") else
       if n == "operator=" then fail ts "an assignment operator declared through a typedef-name of function type is not in the reference yet" else
       if isPunct "{" ts then fail ts fnTypedefDefinition else
       if !(isPunct ";" ts || isPunct "," ts) then
         fail ts "a member function declared through a typedef-name of function type with a virt-specifier, a pure-specifier or an initializer is not in the reference yet" else
-      let m : MethodDef := { name := n, ret := r, params := fps.map fun p => { name := "", const := false, ty := p }, const := false, access := acc,
+      let m : MethodDef := { name := n, ret := r, retConst := rc, params := fps.map fun p => { name := "", const := false, ty := p }, const := false, access := acc,
                              body := none, line := line, static := stc, id := some st.len, virt := virt,
                              place := (out.data.length, out.nested.length), constexpr := cx }
       let st := { st.declareMember cid acc n .nonType with memberFns := ⟨st.len⟩ :: st.memberFns }
@@ -4613,7 +4606,7 @@ def simple (st : State) (fuel : Nat) : P (Stmt × State) := fun ts =>
               fail r fnTypedefInit
             else pure none
           -- S93, [dcl.fct]/19: a function declared through a typedef-name of function type (`F k;`), no definition
-          | .ok (((n, _, .func r fps cl, false), al), ts) => do
+          | .ok (((n, _, .func r fps cl rc, false), al), ts) => do
             leadNone (lead ++ al) ts (alignNotHere "a function")
             if isPunct "{" ts then fail ts fnTypedefDefinition else
             if isPunct "=" ts || isPunct "(" ts then fail ts fnTypedefInit else
@@ -4623,7 +4616,7 @@ def simple (st : State) (fuel : Nat) : P (Stmt × State) := fun ts =>
             let (_, ts) ← expect ";" ts
             let prior := priorRef st n
             let (st', id) := declareId st n .nonType
-            pure (some ((Stmt.funDecl line false r n (fps.map fun p => { name := "", const := false, ty := p }) id prior (nsOf st.innermostNs) cx, st'), ts))
+            pure (some ((Stmt.funDecl line rc r n (fps.map fun p => { name := "", const := false, ty := p }) id prior (nsOf st.innermostNs) cx, st'), ts))
           | _ => pure none : Except Err (Option ((Stmt × State) × List Token)))
         match fn with
         | some r => pure r
@@ -5334,7 +5327,7 @@ def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st
                               cLinkage := inC, id := some id, prior := prior, ns := nsOf st.innermostNs, nsScope := st.innermostNs.id,
                               static := stat, inline := inl, constexpr := cx, noexcept := nx }
           topLevel emit (st.after inner) fuel (← emit out (.func f) (st.after inner)) braces ts
-      else if let .func r fps cl := t then do
+      else if let .func r fps cl rc := t then do
         -- S93, [dcl.fct]/19: "A typedef of function type may be used to declare a function but shall not be used to define a
         -- function" (`F f;` with `typedef int F(int);`: a function declaration, its parameters unnamed, no function parameter
         -- scope, [basic.scope.param]/1, since no parameter-declaration-clause is written)
@@ -5348,7 +5341,7 @@ def topLevel {σ : Type} (emit : σ → TopDecl → State → Except Err σ) (st
         let (_, ts) ← expect ";" ts
         let prior := priorRef st n
         let (st, id) := declareId st n .nonType
-        let f : FunDef := { line := line, ret := r, name := n, params := fps.map fun p => { name := "", const := false, ty := p }, body := none,
+        let f : FunDef := { line := line, ret := r, retConst := rc, name := n, params := fps.map fun p => { name := "", const := false, ty := p }, body := none,
                             cLinkage := inC, id := some id, prior := prior, ns := nsOf st.innermostNs, nsScope := st.innermostNs.id,
                             static := stat, inline := inl, constexpr := cx }
         topLevel emit st fuel (← emit out (.func f) st) braces ts

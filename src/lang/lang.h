@@ -63,9 +63,10 @@ struct Types {
   TypeId ref(bool c, TypeId t, bool rv = false) { return intern(Type{TyKind::Ref, Basic::Void, c, t, rv ? 1u : 0u, {}, {}}); }
   bool isRvalueRef(TypeId i) const { return v[i].kind == TyKind::Ref && v[i].bound == 1; }
   // A function type ([dcl.fct]/1) returning `r` with the parameter types `ps` (`n` of them, after [dcl.fct]/5's
-  // adjustments) and C language linkage if `cl` ([dcl.link]/1; S92, Ty.func in Ast.lean).
-  TypeId func(TypeId r, const TypeId* ps = nullptr, u32 n = 0, bool cl = false) {
-    Type t{TyKind::Func, Basic::Void, cl, r, 0, {}, {}};
+  // adjustments) and C language linkage if `cl` ([dcl.link]/1; S92, Ty.func in Ast.lean); S93: `rc` (in `bound`) if the return
+  // type is const-qualified ([dcl.fct]/1: part of the function type).
+  TypeId func(TypeId r, const TypeId* ps = nullptr, u32 n = 0, bool cl = false, bool rc = false) {
+    Type t{TyKind::Func, Basic::Void, cl, r, rc ? 1u : 0u, {}, {}};
     t.psN = n;
     TypeId tmp[64];
     if (n > 64) n = 64;

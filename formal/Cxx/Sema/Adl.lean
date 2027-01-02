@@ -55,7 +55,7 @@ def entities (tb : Tables) : Ty → List Entity
     .cls c :: ((tb.outer c).toList ++ basesOf tb 1000 [c] []).map .cls
   | .enumT e => .enm e :: (tb.enumOuter e).toList.map .cls
   | .ptr _ t | .array _ t _ | .ref _ t _ => entities tb t
-  | .func r ps _ => entities tb r ++ entitiesList tb ps
+  | .func r ps _ _ => entities tb r ++ entitiesList tb ps
   | .memPtr c _ t => entities tb t ++ entities tb (.classT c)
 where
   entitiesList (tb : Tables) : List Ty → List Entity
