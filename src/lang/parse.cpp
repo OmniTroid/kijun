@@ -47,6 +47,9 @@ const char* const kMemberParenInit =
 // The stop for an immediate function ([dcl.constexpr]/2, [expr.const.imm]; immediateFunction in Parser.lean, S51; before
 // S51 every constexpr function stopped).
 const char* const kImmediateFunction = "an immediate function is not in the reference yet";
+// [dcl.fct]/11 (functionReturnsFunction, functionReturnsArray in Parser.lean, S92)
+const char* const kFunctionReturnsFunction = "a function shall not have a return type of type function ([dcl.fct]/11)";
+const char* const kFunctionReturnsArray = "a function shall not have a return type of type array ([dcl.fct]/11)";
 const char* const kConstexprTwice =
     "at most one of 'constexpr', 'consteval' and 'constinit' in a decl-specifier-seq ([dcl.spec.general]/2)";
 const char* const kConstexprMember = "'constexpr' on a non-static data member, which is not a variable ([dcl.constexpr]/1)";
@@ -3254,6 +3257,13 @@ struct Parser {
       u32 after = pos;
       pos = open + 1;
       if (!declaratorCore(c, outer, name, dc, t, unknown, fuel - 1, spec && outer == t)) return false;
+      // S92: a function declarator in the parentheses (`int (h());`; called ill-formed before, a bug): a function returning a
+      // function or an array if a suffix follows them ([dcl.fct]/11), else a form the subset does not model (Parser.lean)
+      if (pos != close && isPunct("(")) {
+        if (isPunct("(", close + 1)) { pos = close + 1; return fail(kFunctionReturnsFunction); }
+        if (isPunct("[", close + 1)) { pos = close + 1; return fail(kFunctionReturnsArray); }
+        return fail("a function declarator in parentheses is not in the reference yet");
+      }
       if (pos != close) return fail("expected ')'");
       pos = after;
       return true;

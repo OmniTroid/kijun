@@ -2106,6 +2106,10 @@ def leadOther : String :=
 def withAligns (lead : List AlignSpec) (d : VarDecl) : VarDecl :=
   if lead.isEmpty then d else { d with aligns := lead ++ d.aligns }
 
+/-- [dcl.fct]/11: the messages for a function declarator whose return type would be a function or an array type. -/
+def functionReturnsFunction : String := "a function shall not have a return type of type function ([dcl.fct]/11)"
+def functionReturnsArray : String := "a function shall not have a return type of type array ([dcl.fct]/11)"
+
 /-- Whether the tokens begin a ptr-operator ([dcl.decl.general]/4): `*`, `&`, `&&`, or a
 nested-name-specifier followed by `*`. -/
 def startsPtrOp : List Token → Bool
@@ -2134,9 +2138,16 @@ def declaratorAN (fuel : Nat) (st : State) (c : Bool) (b : Ty) (spec : Bool := t
       else pure (d, after)
     else match group "(" ")" 0 [] (lp :: rest) with
       | .ok (g, after) => do
-        let (t', after) ← arraySuffix c t after
+        let (t', after') ← arraySuffix c t after
         let (d, left) ← declaratorAN fuel st c t' (spec && t' == t) ((g.drop 1).dropLast)
-        if !left.isEmpty then fail left "expected ')'" else pure (d, after)
+        -- S92: a function declarator in the parentheses (`int (h());`, [dcl.meaning.general]/8; called ill-formed before,
+        -- "expected ')'", a bug): a function returning a function or an array if a suffix follows them ([dcl.fct]/11), else a
+        -- function declaration the subset does not model in this form
+        if isPunct "(" left then
+          if isPunct "(" after then fail after functionReturnsFunction
+          else if isPunct "[" after then fail after functionReturnsArray
+          else fail left "a function declarator in parentheses is not in the reference yet"
+        else if !left.isEmpty then fail left "expected ')'" else pure (d, after')
       | .error e => .error e
   | _, _ =>
   match ts with

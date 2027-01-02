@@ -601,6 +601,8 @@ struct EnumInfo {
 // A function that is not a member ([dcl.fct]), the function `fn` ([basic.link]/8); mirrors FunSig
 // in Elab.lean. `defaults` holds, per parameter, the default argument supplied so far converted to
 // the parameter's type, or NONE ([dcl.fct.default]/4, /5).
+// [basic.start.main]/3 (Env.notMain in Elab.lean, S92)
+const char* const kMainNamed = "the function main shall not be named by an expression ([basic.start.main]/3)";
 // [dcl.constexpr]/1: the message for a declaration of a function without `constexpr` beside one with it (S51).
 const char* const kConstexprMismatch =
     "every declaration of the function contains the constexpr specifier if one does ([dcl.constexpr]/1)";
@@ -1076,6 +1078,12 @@ struct Sema {
     for (u32 i = 0; i < nothrowFns.n; i++)
       if (nothrowFns[i] == f) return true;
     return false;
+  }
+  // [basic.start.main]/3: whether `f` is `main`, the function of the global namespace of the name (Env.isMain).
+  bool isMain(lookup::FunId f) const {
+    if (f.v >= prog.functions.size()) return false;
+    const lookup::Fun& k = prog.functions[f];
+    return k.tag == lookup::FunKind::Free && k.ns.v == NONE && k.name == Str("main");
   }
   // Whether `f` is a function of the implementation's library: a member function, implicitly declared
   // or not, of a class its headers define (component 12; Env.implFun).
@@ -14344,6 +14352,8 @@ struct Sema {
       snprintf(dm, sizeof dm, "the function '%.*s' is deleted", (int)funs[fi].name.n, funs[fi].name.p);
       return done(err(withReason(dm, funs[fi].delHas, funs[fi].delFrom, funs[fi].delN)));
     }
+    // [basic.start.main]/3: main is not named by an expression, a call included (S92; Env.notMain)
+    if (isMain(funs[fi].fn)) return done(err(kMainNamed));
     // [expr.call]/15: a prvalue result has a complete type
     if (isClass(ret) && !complete(ret)) return done(err("the function returns an incomplete class type"));
     // [expr.call]/7: no parameter of abstract class type; [basic.lval]/9: nor a prvalue result

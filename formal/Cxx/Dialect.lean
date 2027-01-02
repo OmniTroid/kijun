@@ -799,6 +799,11 @@ def catalogue : List Entry := [
     behavior := "Clang accepts the definition, as of one of the two functions."
     switch := none
     clang := .has probed, gcc := .lacks probed, msvc := .unknown },
+  { id := "main-named-by-expression", kind := .extension, rules := ["[basic.start.main]/3"]
+    standard := "The function main shall not be named by an expression: a call `main()` is ill-formed (S92)."
+    behavior := "Clang 21 and GCC 16 accept it, warning only with -pedantic (Clang's -Wmain, GCC's -Wpedantic)."
+    switch := none
+    clang := .has probed, gcc := .has probed, msvc := .unknown  },
   { id := "c-linkage-main", kind := .extension, rules := ["[basic.start.main]/3", "[dcl.link]/5"]
     standard := "A program that declares an entity named `main` with C language linkage, in any namespace, is ill-formed, and the main function shall not be declared with a linkage-specification other than `\"C++\"`: `namespace N { extern \"C\" int main(); }` and `extern \"C\" int main() { }` are ill-formed."
     behavior := "Clang and GCC accept both."

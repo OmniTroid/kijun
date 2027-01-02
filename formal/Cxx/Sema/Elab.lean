@@ -2307,6 +2307,17 @@ too, its note); one that selects another is not affected, whatever else the over
 def Env.selectedOk (env : Env) (sig : FunSig) (n : String) : Except Err Unit :=
   if sig.deleted then err env (withReason s!"the function '{n}' is deleted" sig.deleteText) else pure ()
 
+/-- [basic.start.main]/3: whether `f` is the function `main`, the function of the global namespace of the name. -/
+def Env.isMain (env : Env) (f : Lookup.FunId) : Bool :=
+  match env.fns.get? f with
+  | some (.free n _ _ none) => n == "main"
+  | _ => false
+
+/-- [basic.start.main]/3: "The function main shall not be named by an expression": a call of it too (S92; accepted before, a
+bug since the first commit), in an unevaluated operand too. -/
+def Env.notMain (env : Env) (f : Lookup.FunId) : Except Err Unit :=
+  if env.isMain f then err env "the function main shall not be named by an expression ([basic.start.main]/3)" else pure ()
+
 /-- [expr.type]/2: the const of a prvalue whose type is initially `const t` (`c`): kept for a class type,
 dropped for the other types (non-class, non-array; the subset has no prvalue of array type). -/
 def prvalueConst (c : Bool) (t : Ty) : Bool :=
@@ -8081,6 +8092,7 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
           | some (sig, _) => do
           -- [dcl.fct.def.delete]/2: the function selected is deleted (S86; in an unevaluated operand too, its note)
           env.selectedOk sig n
+          env.notMain sig.fn
           -- [expr.call]/15: a prvalue result has a complete type
           if !(match sig.ret with | .classT _ => env.complete sig.ret | _ => true) then
             err env s!"'{n}' returns an incomplete class type"
