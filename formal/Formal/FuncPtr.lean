@@ -10,7 +10,8 @@ the cheap properties.
   prvalue pointer to its type, the same tree, and converting it to that pointer type takes no conversion, an Exact Match.
 - `ptrCompatible_func_void`: a pointer to function converts to no pointer to void implicitly ([conv.ptr]/2).
 - `ovlSelected_sub`, `ovlSelected_ty`, `ovlSelected_none`: [over.over]'s selection keeps functions of the overload set whose
-  type is the target's function type, and none where no function has it.
+  type is the target's function type, and none where no function has it (S93: each function once, `mem_ovlDistinct`,
+  `mem_ovlDistinct_fold`); `overOver_many` (S93): two or more selected are ill-formed ([over.over]/5).
 - `fnDesignator_deleted`, `fnDesignator_main`, `overOver_deleted`: an id-expression designating a deleted function, or
   `main`, is never accepted, also where an overload set's selection chose it.
 - `fnDesignator_ok`: otherwise it is the function lvalue whose tree is the pointer to the function.
@@ -57,20 +58,45 @@ theorem ptrCompatible_func_void (a : Ty) (ps : List Ty) (cl : Bool) :
     ptrCompatible false (.basic .void) false (.func a ps cl) = false := by
   simp [ptrCompatible, Overload.qualConv, Overload.decompose]
 
+/-- S93: `ovlDistinct`'s step keeps what it had and adds an element of the list. -/
+theorem mem_ovlDistinct_fold (l acc : List FunSig) (sig : FunSig)
+    (h : sig ∈ l.foldl (fun acc s => if acc.any (·.fn == s.fn) then acc else acc ++ [s]) acc) : sig ∈ acc ∨ sig ∈ l := by
+  induction l generalizing acc with
+  | nil => exact .inl h
+  | cons x xs ih =>
+    rcases ih _ h with h' | h'
+    · simp only at h'
+      split at h'
+      · exact .inl h'
+      · rcases List.mem_append.1 h' with h'' | h''
+        · exact .inl h''
+        · exact .inr (by simp at h''; simp [h''])
+    · exact .inr (List.mem_cons_of_mem _ h')
+
+theorem mem_ovlDistinct (l : List FunSig) (sig : FunSig) (h : sig ∈ ovlDistinct l) : sig ∈ l := by
+  rcases mem_ovlDistinct_fold l [] sig h with h' | h'
+  · simp at h'
+  · exact h'
+
 theorem ovlSelected_sub (target : Ty) (sigs : List FunSig) (sig : FunSig) (h : sig ∈ ovlSelected target sigs) :
-    sig ∈ sigs := (List.mem_filter.1 h).1
+    sig ∈ sigs := (List.mem_filter.1 (mem_ovlDistinct _ _ h)).1
 
 theorem ovlSelected_ty (target : Ty) (sigs : List FunSig) (sig : FunSig) (h : sig ∈ ovlSelected target sigs) :
     some sig.fnTy = targetFnTy target := by
-  have := (List.mem_filter.1 h).2
+  have := (List.mem_filter.1 (mem_ovlDistinct _ _ h)).2
   simpa using this
 
 theorem ovlSelected_none (target : Ty) (sigs : List FunSig) (h : ∀ sig ∈ sigs, some sig.fnTy ≠ targetFnTy target) :
     ovlSelected target sigs = [] := by
   unfold ovlSelected
-  rw [List.filter_eq_nil_iff]
-  intro sig hs
-  simpa using h sig hs
+  rw [(List.filter_eq_nil_iff).2 (fun sig hs => by simpa using h sig hs)]
+  rfl
+
+/-- S93, [over.over]/5: two or more functions selected make the resolution ill-formed (before, the first was taken). -/
+theorem overOver_many (env : Env) (target : Ty) (amp : Bool) (n : String) (sigs : List FunSig) (a b : FunSig)
+    (rest : List FunSig) (hs : ovlSelected target sigs = a :: b :: rest) : ∃ e, env.overOver target amp n sigs = .error e := by
+  simp only [Env.overOver, hs, err]
+  exact ⟨_, rfl⟩
 
 theorem fnDesignator_deleted (env : Env) (sig : FunSig) (n : String) (h : sig.deleted = true) :
     ∃ e, env.fnDesignator sig n = .error e := by
@@ -87,7 +113,7 @@ theorem fnDesignator_ok (env : Env) (sig : FunSig) (n : String) (hd : sig.delete
 
 /-- [dcl.fct.def.delete]/2 through [over.over]: where the selected function is deleted, the resolution is ill-formed. -/
 theorem overOver_deleted (env : Env) (target : Ty) (amp : Bool) (n : String) (sigs : List FunSig) (sig : FunSig)
-    (rest : List FunSig) (hs : ovlSelected target sigs = sig :: rest) (h : sig.deleted = true) :
+    (hs : ovlSelected target sigs = [sig]) (h : sig.deleted = true) :
     ∃ e, env.overOver target amp n sigs = .error e := by
   obtain ⟨e, he⟩ := fnDesignator_deleted env sig n h
   exact ⟨e, by simp [Env.overOver, hs, he, bind, Except.bind]⟩

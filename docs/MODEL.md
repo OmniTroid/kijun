@@ -6926,7 +6926,10 @@ Assignment operators (`AssignInfo`, `selectAssign` and the assignment operators 
   has a target type (`elabFor`: an object or reference initialized, the right side of `=`, a return value, an explicit type
   conversion; a parameter by `ovlSelect` for each candidate's implicit conversion sequence and by `Env.resolveOvl` where the
   selected candidate's argument is converted, docs/UNCLEAR.md's [over.over]/1 entry): the function whose type is the target's
-  function type (/2, /4), ill-formed if none (/5); with no target, two or more functions selected are ill-formed (/2, /5). The
+  function type (/2, /4), ill-formed if none (/5) and (S93) if two or more functions are, each function counted once by its
+  `FunId` (`ovlDistinct`; two of one type named through using-declarations, `using A::f; using B::f;`: before S93 the first was
+  taken, and the two tools took different ones, a bug of S92; as an argument no implicit conversion sequence); with no target,
+  two or more functions selected are ill-formed (/2, /5). The
   subset has no templates, constraints or function pointer conversions, so /3 and /5's eliminations never apply.
 - **[D]** (S92) The function-to-pointer conversion ([conv.func]) is an Lvalue Transformation: `rvalue` performs it, a sequence
   with it alone is the identity (Exact Match), and [over.ics.rank]/3.2.1 ignores it; [over.ics.rank]/3.2.4 (`functionRule`)

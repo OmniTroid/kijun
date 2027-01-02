@@ -3132,21 +3132,28 @@ struct Sema {
     if ((x.kind == TyKind::Ptr || x.kind == TyKind::Ref) && types[x.inner].kind == TyKind::Func) return x.inner;
     return NONE;
   }
-  // S92 (ovlSelected): the first function of the set `ref` whose type is the target's function type, NONE if none.
-  u32 ovlSelected(TypeId target, u32 ref) {
+  // S92 (ovlSelected): the function of the set `ref` whose type is the target's function type, NONE if none; S93: `*many` if
+  // two or more functions (by FunId) are (before, the first was taken, a bug).
+  u32 ovlSelected(TypeId target, u32 ref, bool* many = nullptr) {
     TypeId ft = targetFnTy(target);
     Vec<u32> fs;
     fnsNamed(ref, fs);
     u32 r = NONE;
-    for (u32 i = 0; i < fs.n && r == NONE; i++)
-      if (ft != NONE && fnTy(fs[i]) == ft) r = fs[i];
+    if (many) *many = false;
+    for (u32 i = 0; i < fs.n; i++)
+      if (ft != NONE && fnTy(fs[i]) == ft) {
+        if (r == NONE) r = fs[i];
+        else if (!(funs[fs[i]].fn == funs[r].fn) && many) *many = true;
+      }
     free(fs.p);
     return r;
   }
   // S92 (Env.overOver): the overload set resolved for the target type ([over.over]/2, /5).
   bool overOver(TypeId target, bool amp, u32 ref, R& out) {
-    u32 fi = ovlSelected(target, ref);
+    bool many;
+    u32 fi = ovlSelected(target, ref, &many);
     if (fi == NONE) return err("no function of the overload set has the function type of the target type ([over.over]/2, /5)");
+    if (many) return err("more than one function of the overload set has the function type of the target type ([over.over]/2, /5)");
     if (!fnDesignator(fi, out)) return false;
     if (amp) out = addrOfFn(out);
     return true;
@@ -3156,8 +3163,9 @@ struct Sema {
   bool ovlSelect(TypeId pt, R r, R& out) {
     out = r;
     if (r.ovlRef == NONE) return true;
-    u32 fi = ovlSelected(pt, r.ovlRef);
-    if (fi == NONE) return false;
+    bool many;
+    u32 fi = ovlSelected(pt, r.ovlRef, &many);
+    if (fi == NONE || many) return false;
     u32 e = mk(TK::FnAddr);
     prog.exprs[e].fn = funs[fi].fn;
     out = R{e, fnTy(fi), true, false, false};

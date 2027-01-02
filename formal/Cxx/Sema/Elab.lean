@@ -2381,6 +2381,10 @@ def Env.overloadSetOf (env : Env) : Expr → Option (Bool × String × List FunS
   | .unary "&" (.ident n r) => let fs := env.fnsNamed r; if fs.length ≥ 2 && !env.ambiguousRef r then some (true, n, fs) else none
   | _ => none
 
+/-- S93: the functions of `sigs`, each once by its `FunId`, in their order. -/
+def ovlDistinct (sigs : List FunSig) : List FunSig :=
+  sigs.foldl (fun acc s => if acc.any (·.fn == s.fn) then acc else acc ++ [s]) []
+
 /-- S92, [over.over]/2, /4: the function type of a target type, a pointer to function or a reference to function type
 (functions that are not members match those), if it is one. -/
 def targetFnTy : Ty → Option Ty
@@ -2388,19 +2392,24 @@ def targetFnTy : Ty → Option Ty
   | _ => none
 
 /-- S92, [over.over]/2, /5: the functions of `sigs` selected for the target type `target`: those whose type is its function
-type (the subset has no function pointer conversion, [conv.fctptr], and no templates). -/
+type (the subset has no function pointer conversion, [conv.fctptr], and no templates), each function once by its `FunId` (two
+declarations of one function are one function, [basic.link]/8; S93: before, the first of two functions of the type was taken,
+a bug of S92, `ovlDistinct`). -/
 def ovlSelected (target : Ty) (sigs : List FunSig) : List FunSig :=
-  sigs.filter fun sig => some sig.fnTy == targetFnTy target
+  ovlDistinct (sigs.filter fun sig => some sig.fnTy == targetFnTy target)
 
 /-- S92, [over.over]: the overload set `sigs` named `n` (`&` before it if `amp`) resolved for the target type `target`: the one
-function selected (/5: "there shall remain exactly one selected function"; two functions of one name and type are one
-function, [basic.link]/8), as a function lvalue or, after `&`, its address; ill-formed where none is selected. -/
+function selected (/5: "there shall remain exactly one selected function"; two declarations of one function are one function,
+[basic.link]/8), as a function lvalue or, after `&`, its address; ill-formed where none is selected, and (S93) where two or more
+functions are, of one type found through using-declarations (`using A::f; using B::f;`; before, the first was taken, a bug of
+S92). -/
 def Env.overOver (env : Env) (target : Ty) (amp : Bool) (n : String) (sigs : List FunSig) : Except Err R :=
   match ovlSelected target sigs with
-  | sig :: _ => do
+  | [sig] => do
     let r ← env.fnDesignator sig n
     pure (if amp then addrOfFn r else r)
   | [] => err env s!"no function of the overload set '{n}' has the function type of the target type {target.describe} ([over.over]/2, /5)"
+  | _ => err env s!"more than one function of the overload set '{n}' has the function type of the target type {target.describe} ([over.over]/2, /5)"
 
 /-- S92, [over.over]/2, /5: the message for an overload set of two or more functions with no target. -/
 def overloadNoTarget (n : String) : String :=
@@ -2409,17 +2418,17 @@ def overloadNoTarget (n : String) : String :=
 /-- S92: the argument `r` that designates an overload set (`R.ovl`) resolved for the parameter type `pt`, as an implicit
 conversion sequence considers it ([over.best.ics.general]/1, [over.over]/1's "a parameter of a function"; docs/UNCLEAR.md's
 [over.over]/1 entry): the function selected as the argument, with no check of its deletedness (diagnosed if the candidate is
-selected, [over.best.ics.general]/2); none where no function is selected, which makes the candidate not viable. An argument
-that designates no overload set is itself. -/
+selected, [over.best.ics.general]/2); none where no function or (S93) more than one is selected, which makes the candidate not
+viable. An argument that designates no overload set is itself. -/
 def ovlSelect (pt : Ty) (r : R) : Option R :=
   match r.ovl with
   | none => some r
   | some (amp, _, sigs) =>
     match ovlSelected pt sigs with
-    | sig :: _ =>
+    | [sig] =>
       let f : R := { e := .fnAddr sig.fn, ty := sig.fnTy, cat := .lvalue }
       some (if amp then addrOfFn f else f)
-    | [] => none
+    | _ => none
 
 /-- S92: the argument `r` resolved for the parameter type `pt` where it is converted: the overload set's function selected
 (`Env.overOver`, its checks included); any other argument itself. -/
