@@ -4161,6 +4161,8 @@ def checkTy (env : Env) : Ty → Except Err Unit
     if n == 0 && !env.dialect.zeroLengthArray then err env "an array bound must be greater than zero"
     else match t with
       | .ref .. => err env "an array of references"
+      -- S93: reachable through a typedef-name of function type (`F a[2];`)
+      | .func .. => err env "the element type of an array shall not be a function type ([dcl.array]/4)"
       | _ => checkTy env t
   | .ptr _ (.ref ..) => err env "a pointer to a reference"
   | .ptr _ t => checkTy env t
@@ -4172,6 +4174,22 @@ def checkTy (env : Env) : Ty → Except Err Unit
   | .memPtr _ _ (.basic .void) => err env "a pointer to member of type void"
   | .memPtr _ _ t => checkTy env t
   | _ => pure ()
+
+/-- S93: the message for a cast to a function type, which none of the casts converts to: [expr.static.cast]/6 ("No other
+conversion can be performed using static_cast"; /4's `T t(E);` declares no variable of a function type), [expr.dynamic.cast]/1,
+[expr.const.cast]/1, and for the cast notation, and the functional notation with one expression ([expr.type.conv]/2), none of
+the conversions [expr.cast]/4 lists. -/
+def funcCastMsg : CastKind → String
+  | .static => "a static_cast to a function type, which no conversion of [expr.static.cast] gives ([expr.static.cast]/6)"
+  | .dynamic => "a dynamic_cast to a function type, which is no pointer or reference to a complete class type or pointer to cv void ([expr.dynamic.cast]/1)"
+  | .const => "a const_cast to a function type, which no conversion of [expr.const.cast] gives ([expr.const.cast]/1)"
+  | .cstyle | .functional =>
+    "an explicit type conversion to a function type, which none of the conversions of [expr.cast]/4 gives ([expr.type.conv]/2 for the functional notation)"
+
+/-- S93, [dcl.array]/1: no parameter declared of an array type with a zero bound (`Param.zeroBound`, recorded before
+[dcl.fct]/5 adjusted it to a pointer), unless the dialect accepts zero-length arrays, as `checkTy` for other arrays. -/
+def checkZeroBound (env : Env) (ps : List Param) : Except Err Unit :=
+  if !env.dialect.zeroLengthArray && ps.any (·.zeroBound) then err env "an array bound must be greater than zero" else pure ()
 
 /-- [expr.cond]/5: whether the second and third operands `ra` and `rb` (of class type if `cls`), after /4's
 conversions, are "glvalues of the same value category and the same type" that give a glvalue of that category
@@ -8396,6 +8414,9 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
         match (rvalue rf).ty with
         | .ptr _ (.func ..) => callThrough rf
         | _ => err env "a call of something other than a named function or a pointer to function is not in the reference yet"
+    -- S93: no cast converts to a function type (reachable through a typedef-name, `(F)g`, `F(g)`, and by the type-id of a named
+    -- cast, `static_cast<int(int)>(g)`)
+    | .cast kind _ (.func ..) _ => err env (funcCastMsg kind)
     -- [expr.dynamic.cast]: to an lvalue reference type, throwing on failure (/10)
     | .cast .dynamic _ (.ref c t rv) a => do
       checkTy env (.ref c t rv)
@@ -8429,7 +8450,9 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
       checkTy env ty
       -- [expr.alignof]/1: a complete object type, an array thereof or a reference to one
       let ty' := match ty with | .ref _ r _ => r | r => r
-      if !env.complete ty' then err env "alignof applied to an incomplete type"
+      -- S93: a function type is no object type (reachable through a typedef-name, `alignof(F)`)
+      if (match ty' with | .func .. => true | _ => false) then err env "alignof applied to a function type ([expr.alignof]/1)"
+      else if !env.complete ty' then err env "alignof applied to an incomplete type"
       else pure (prInt .ulong (.intLit .ulong (env.alignOfTy ty)))
     | .member a n arrow | .memberQ a _ n arrow => do
       let r ← elabExpr fuel env a
@@ -10953,6 +10976,7 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
           (o.static || m.static || (o.const == m.const && (o.refQual == m.refQual || o.refQual.isNone || m.refQual.isNone))) then
         return ← err env s!"duplicate member '{m.name}'"
       checkTy env m.ret
+      checkZeroBound env m.params
       m.params.forM fun p => checkTy env p.ty
       match m.ret with
       | .array .. | .func .. => return ← err env "a function cannot return an array or a function"   -- [dcl.fct]/11
@@ -11091,6 +11115,7 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
     | m :: ms => do
       let env := { env with line := m.line }
       let ps := m.params.map (·.ty)
+      checkZeroBound env m.params
       ps.forM (checkTy env ·)
       if ps.any (· == .basic .void) then return ← err env "a parameter cannot have type void"
       -- [class.mem.general]/8: a member is not declared twice
@@ -11294,6 +11319,7 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
       let env := { env with line := m.line }
       match m.params with
       | [p] => do
+        checkZeroBound env m.params
         checkTy env p.ty
         checkTy env m.ret
         match m.ret with
@@ -12275,9 +12301,12 @@ def elabStmt (fuel : Nat) (env : Env) : Stmt → Except Err (Env × TStmt)
       -- scope, a different entity, not to an enumeration
       if prior.decls.any (fun i => ((env.entity i).map (!·.isType)).getD false) then return ← err env s!"'{n}' redeclared as a function"
       checkTy env ret
+      checkZeroBound env ps
       ps.forM fun p => checkTy env p.ty
       match ret with
       | .array .. => err env "a function cannot return an array"           -- [dcl.fct]
+      -- S93, [dcl.fct]/16: reachable through a typedef-name of function type (`F g();`)
+      | .func .. => err env "a function shall not have a return type of type function ([dcl.fct]/16)"
       | _ => pure ()
       -- the named parameters are variables of the table, as those of a declaration of namespace scope
       let (penv, _) ← bindParams { env with depth := env.depth + 1, level := env.level + 1 } none 0 [] ps
@@ -12535,10 +12564,9 @@ def elabStmt (fuel : Nat) (env : Env) : Stmt → Except Err (Env × TStmt)
           env := env.after e1
           ths := ths ++ [{ ty := none, body := b }]
         | some p =>
-          -- [except.handle]/2: a handler of array type is adjusted to a pointer
-          let t := match p.ty with
-            | .array c et _ => Ty.ptr c et
-            | t => t
+          -- [except.handle]/2: a handler of array type or function type `T` is adjusted to "pointer to T" (S93: the function
+          -- type too, reachable through a typedef-name; [dcl.fct]/5's adjustment, `Ty.adjustParam`)
+          let t := Ty.adjustParam p.ty
           checkTy henv t
           -- [except.handle]/1
           let referred := match t with
@@ -12833,6 +12861,7 @@ def elabDecl1 (env : Env) (prog : Program) : TopDecl → Except Err (Env × Prog
     pure (env, prog)
   | .func f => do
     let env := { env with line := f.line }
+    checkZeroBound env f.params
     match f.member with
     | some cls =>
       -- [class.mfct]/2: the definition of a member function declared in its class
@@ -12909,6 +12938,8 @@ def elabDecl1 (env : Env) (prog : Program) : TopDecl → Except Err (Env × Prog
       if f.prior.decls.any (fun i => ((env.entity i).map (!·.isType)).getD false) then err env s!"'{f.name}' redeclared as a function" else
       match f.ret with
       | .array .. => err env "a function cannot return an array"           -- [dcl.fct]
+      -- S93, [dcl.fct]/16: reachable through a typedef-name of function type (`F g();`)
+      | .func .. => err env "a function shall not have a return type of type function ([dcl.fct]/16)"
       | _ => pure ()
       -- [dcl.fct.default]/5: each default argument is checked as the copy-initialization of a
       -- variable of the parameter's type, where it appears, with the parameters before it and the

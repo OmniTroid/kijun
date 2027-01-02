@@ -4392,6 +4392,8 @@ struct Sema {
       case TyKind::Array:
         if (x.bound == 0 && !dialect.zeroLengthArray) return err("an array bound must be greater than zero");
         if (toRef) return err("an array of references");
+        // S93: reachable through a typedef-name of function type (`F a[2];`)
+        if (types[x.inner].kind == TyKind::Func) return err("the element type of an array shall not be a function type ([dcl.array]/4)");
         return checkTy(x.inner);
       case TyKind::Ptr:
         if (toRef) return err("a pointer to a reference");
@@ -4407,6 +4409,15 @@ struct Sema {
         return checkTy(x.inner);
       default: return true;
     }
+  }
+
+  // S93, [dcl.array]/1 (checkZeroBound in Elab.lean): no parameter declared of an array type with a zero bound before
+  // [dcl.fct]/5's adjustment, unless the dialect accepts zero-length arrays.
+  bool checkZeroBound(u32 from, u32 n) {
+    if (dialect.zeroLengthArray) return true;
+    for (u32 k = 0; k < n; k++)
+      if (ast.params[from + k].zeroBound) return err("an array bound must be greater than zero");
+    return true;
   }
 
   // [expr.cond]/5 (condGlvalue in Elab.lean): two lvalues, or two xvalues of a non-class type, of the same type give
@@ -6348,6 +6359,9 @@ struct Sema {
       }
       case EKind::DynamicCast: {
         R r;
+        // S93: no cast converts to a function type (funcCastMsg in Elab.lean)
+        if (types[x.ty].kind == TyKind::Func)
+          return err("a dynamic_cast to a function type, which is no pointer or reference to a complete class type or pointer to cv void ([expr.dynamic.cast]/1)");
         if (!checkTy(x.ty) || !expr(x.a, r)) return false;
         // [expr.dynamic.cast]: to an lvalue reference type, throwing on failure (/10)
         if (types[x.ty].kind == TyKind::Ref) return dynCastRef(x.ty, r, out);
@@ -6355,6 +6369,9 @@ struct Sema {
       }
       case EKind::Cast: {
         R r;
+        if (types[x.ty].kind == TyKind::Func)
+          return err(x.boolean ? "a static_cast to a function type, which no conversion of [expr.static.cast] gives ([expr.static.cast]/6)"
+                               : "an explicit type conversion to a function type, which none of the conversions of [expr.cast]/4 gives ([expr.type.conv]/2 for the functional notation)");
         // [basic.lval]/9: the result of a cast to a class type is a prvalue of it; S92: the type the target of an operand
         // designating an overload set ([over.over]/1)
         if (!checkTy(x.ty) || !prvalueOk(x.ty) || !exprFor(x.ty, x.a, r)) return false;
@@ -6366,6 +6383,8 @@ struct Sema {
       // [expr.const.cast]
       case EKind::ConstCast: {
         R r;
+        if (types[x.ty].kind == TyKind::Func)
+          return err("a const_cast to a function type, which no conversion of [expr.const.cast] gives ([expr.const.cast]/1)");
         return checkTy(x.ty) && expr(x.a, r) && constCast(x.ty, r, out);
       }
       case EKind::SizeofType: case EKind::AlignofType: {
@@ -6374,6 +6393,8 @@ struct Sema {
         TypeId ty = types[x.ty].kind == TyKind::Ref ? types[x.ty].inner : x.ty;
         // [expr.sizeof]/1: nor a function type
         if (x.kind == EKind::SizeofType && types[ty].kind == TyKind::Func) return err("sizeof applied to a function type ([expr.sizeof]/1)");
+        // S93, [expr.alignof]/1: a function type is no object type (reachable through a typedef-name, `alignof(F)`)
+        if (types[ty].kind == TyKind::Func) return err("alignof applied to a function type ([expr.alignof]/1)");
         if (!complete(ty)) return err("sizeof or alignof applied to an incomplete type");
         u64 v = x.kind == EKind::SizeofType ? sizeOf(x.ty) : alignOf(x.ty);
         out = prInt(Basic::ULong, intLit(Basic::ULong, v));  // [expr.sizeof]
@@ -8474,6 +8495,7 @@ struct Sema {
           }
         }
       if (!checkTy(m.ret)) { methodInfos.n = mFrom; return false; }
+      if (!checkZeroBound(m.paramsFrom, m.paramsN)) { methodInfos.n = mFrom; return false; }
       for (u32 i = 0; i < m.paramsN; i++)
         if (!checkTy(ast.params[m.paramsFrom + i].ty)) { methodInfos.n = mFrom; return false; }
       TyKind rk = types[m.ret].kind;
@@ -8606,6 +8628,7 @@ struct Sema {
       const MethodDef& m = ast.methods[d.methodsFrom + k];
       if (!m.ctor) continue;
       line = m.line;
+      if (!checkZeroBound(m.paramsFrom, m.paramsN)) return false;
       for (u32 i = 0; i < m.paramsN; i++) {
         TypeId pt = ast.params[m.paramsFrom + i].ty;
         if (!checkTy(pt)) return false;
@@ -8778,7 +8801,7 @@ struct Sema {
       // [over.assign]/1: a non-static member function with exactly one non-object parameter
       if (m.paramsN != 1) return err("an assignment operator takes exactly one parameter");
       TypeId pt = ast.params[m.paramsFrom].ty;
-      if (!checkTy(pt) || !checkTy(m.ret)) return false;
+      if (!checkZeroBound(m.paramsFrom, m.paramsN) || !checkTy(pt) || !checkTy(m.ret)) return false;
       TyKind rk = types[m.ret].kind;
       if (rk == TyKind::Array || rk == TyKind::Func) return err("a function cannot return an array or a function");   // [dcl.fct]/11
       if (types.isBasic(pt, Basic::Void)) return err("a parameter cannot have type void");
@@ -17412,9 +17435,11 @@ struct Sema {
         // scope, a different entity, not to an enumeration
         if (anyEntityOf(f.prior, false)) return err("a variable is redeclared as a function");
         if (!checkTy(f.ret)) return false;
+        if (!checkZeroBound(f.paramsFrom, f.paramsN)) return false;
         for (u32 k = 0; k < f.paramsN; k++)
           if (!checkTy(ast.params[f.paramsFrom + k].ty)) return false;
         if (isArray(f.ret)) return err("a function cannot return an array");  // [dcl.fct]
+        if (types[f.ret].kind == TyKind::Func) return err("a function shall not have a return type of type function ([dcl.fct]/16)");   // S93
         // the named parameters are variables of the table, as those of a declaration of namespace scope
         {
           u32 savedScope = scope;
@@ -17779,9 +17804,11 @@ struct Sema {
       if (h.any) {
         th.any = true;
       } else {
-        // [except.handle]/2: a handler of array type is adjusted to a pointer
+        // [except.handle]/2: a handler of array type or function type `T` is adjusted to "pointer to T" (S93: the function
+        // type too, reachable through a typedef-name; [dcl.fct]/5's adjustment)
         TypeId t = h.decl.ty;
         if (types[t].kind == TyKind::Array) t = types.ptr(types[t].c, types[t].inner);
+        else if (types[t].kind == TyKind::Func) t = types.ptr(false, t);
         good = checkTy(t);
         // [except.handle]/1
         bool isRef = types[t].kind == TyKind::Ref;
@@ -17944,6 +17971,8 @@ struct Sema {
       // a copy: the analysis of a function that is not a member decides its language linkage and its
       // target namespace
       FunDef f = ast.funs[td.func];
+      line = f.line;
+      if (!checkZeroBound(f.paramsFrom, f.paramsN)) return false;
       if (f.member.v != NONE) {
         // [class.mfct]/2: the definition of a member function declared in its class
         const ClassInfo* ci = nullptr;
@@ -18011,6 +18040,7 @@ struct Sema {
       // to an enumeration
       if (anyEntityOf(f.prior, false)) return err("a variable is redeclared as a function");
       if (isArray(f.ret)) return err("a function cannot return an array");  // [dcl.fct]
+        if (types[f.ret].kind == TyKind::Func) return err("a function shall not have a return type of type function ([dcl.fct]/16)");   // S93
       if (!checkTy(f.ret)) return false;
       for (u32 k = 0; k < f.paramsN; k++)
         if (!checkTy(ast.params[f.paramsFrom + k].ty)) return false;

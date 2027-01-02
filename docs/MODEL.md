@@ -254,6 +254,18 @@ is outside the subset), and the declarator functions of the parser return no sta
 declaration, which its lookup would find, stops. Considered: entering a function parameter scope in the log for each such
 declarator, which would change the log of every such program for events nothing reads.
 
+**[D]** (S93) The function parameter scopes of the declarators S93 adds. A parameter of function type (`int g(int x)`, the
+abstract `int(C)` and `int()`, [dcl.ambig.res]/1, /3) gets none for its own parameter-declaration-clause, which is parsed for the
+type only, as S92's. A function declared through a typedef-name of function type (`F f;`, [dcl.fct]/19) has no
+parameter-declaration-clause, so no function parameter scope ([basic.scope.param]/1) and no parameter events; its definition
+(`int f(int x) { ... }`) has its own. In a parenthesized declarator that declares a function (`int (*h(int x))(int)`,
+`int (&k())(int)`, `int (h());`, [dcl.meaning.general]/8), the inner function declarator's parameter-declaration-clause is the
+function's own: the parser moves its parameters-and-qualifiers in front of the tokens after the outer suffix (`declaratorAN`'s
+`fnOk`, which only the declarations that may declare a function set; C++ `Parser::Jump`, `takeJumps`), so the function's
+parameter scope, its parameters' `decl` events and the scope its body enters again are those of `int h(int x)`, at the inner
+clause's tokens, and the outer clause (the returned function type's) is for the type only, after it in the token order but
+parsed first. Every log of a program that did not stop on these forms is unchanged (S93's snapshot of both tools).
+
 ### 2.2 Declaration properties carried by events
 
 ```
@@ -1069,6 +1081,24 @@ static member function's type is C++'s. Printed `int(*)(int)`, `int(&)(int)` (`T
 Clang and GCC do not mangle it (`typeid(CF).name()` is `FiiE`), so `typeid` of such a type stops. The subset's function types
 have no cv-qualifier-seq, ref-qualifier, exception specification or ellipsis and no const-qualified return type: each stops or
 is ill-formed where the declarator would form it.
+
+**[D]** (S93) [dcl.fct]/5's adjustment is the parser's: a parameter's type in `Param.ty` is the adjusted one (`Ty.adjustParam`: "array of
+T" to "pointer to T" with the elements' const, a function type to a pointer to it), given by `paramAdjust` for an array declarator
+(`int a[2]`, `int a[]`), the parameters-and-qualifiers of a function declarator (`int g(int)`, `int(C)`, `int()`) and an array or
+function type through a typedef-name, in `params` (with events) and in S92's `fnParams` (for the type only). So the parameter's type
+in the body (`sizeof(a)` a pointer's), the parameter-type-list of `FunSig` and of the `Fun` keys (the log's `params=[...]`), overload
+resolution, `Fun.same` (`void f(int*); void f(int a[5]) { }` one function, [basic.scope.scope]/4) and the mangling (`Z1fPiE`) see
+the adjusted types. The declared array type is checked first ([dcl.array]/4, in the parser, `arrayElemWhy`: elements of reference,
+cv `void` or function type ill-formed with the rule) and its zero bound in semantic analysis by the dialect ([dcl.array]/1,
+`Param.zeroBound`, `Elab.checkZeroBound`: ill-formed in the standard dialect, as `void j(int[0]);` in /5's example; Clang's and GCC's
+dialects accept it, catalogue `zero-length-array`); an array of unknown bound of an incomplete class is a valid parameter type
+(/4 does not forbid it). A parameter whose adjusted type is a pointer to an array (`int a[][3]`, an array of arrays) and one whose
+declarator is a pointer or reference to an array (`int (&a)[2]`) stop. Considered: keeping the declared type in `Param` and adjusting
+in semantic analysis, where every reader of a parameter's type would have to adjust it. A handler of function type is adjusted as a
+parameter ([except.handle]/2, the same function). A type alias of a function type (`typedef int F(int);`, `using F = int(int);`,
+`Parse.fnAliasSuffix`) denotes `Ty.func` with the adjusted parameter types and, in a linkage-specification, C's language linkage
+([dcl.link]/5); `const` over it through a typedef-name is ignored ([dcl.fct]/12, `qualify`), a cv-qualifier-seq or ref-qualifier in
+the typedef (which [dcl.fct]/11 allows there) stops, the subset's function types having none.
 
 ## 5. Queries and when a result may be reused
 
@@ -3453,7 +3483,7 @@ automatic storage duration with temporaries without saying which; CWG1634). `Not
 `Env.constStop` stop, naming the case; `constInit` never accepts it (`CRoot.static` is false for such a root, so
 `staticPtr` fails, `Formal/ClassTemp.lean`'s `constInit_addr_temp`), and no value pointing into one is kept. Clang and GCC
 reject the constexpr variable and initialize the other dynamically (`later-constexpr-class-temporary-dangling-order.cpp`).
-Rechecked 2027-01-01 (S88): CWG1634 still open (CWG list revision 121c, issues up to CWG3270), the [I] unchanged. Rechecked again 2027-01-01 (S89) and 2027-01-02 (S90, S91): the same.
+Rechecked 2027-01-01 (S88): CWG1634 still open (CWG list revision 121c, issues up to CWG3270), the [I] unchanged. Rechecked again 2027-01-01 (S89) and 2027-01-02 (S90, S91, S93): the same.
 
 Potentially-constant references ([expr.const.init]/6: "it has reference ... type"): a reference declared with an
 initializer is classified as a constexpr variable's initialization is (`Env.potentialRef` with `constexprVerdict`):
@@ -5147,7 +5177,18 @@ Error = ill-formed(message) | not in the reference yet(message)
     functions and of the allocation functions (`later-operator-new-address.cpp`), and the bytes of a pointer to function (opaque,
     as a pointer's, the policy's S80 entry); before S92 every pointer and reference to function stopped ("a declarator of a
     pointer or reference to an array or a function", "naming the function ... other than to call it", "a call of something
-    other than a named function");
+    other than a named function"); since S93 parameters of array and function type, type aliases of function types, function
+    type-ids with parameters and functions returning pointers and references to functions by parenthesized function declarators
+    are in the subset (section 14), and what stops of them is: a parameter of type pointer to or reference to an array (`int
+    a[][3]`, `int (&a)[2]`: "a parameter of type pointer to or reference to an array", `later-param-adjust-pointer-to-array.cpp`,
+    `-reference-to-array`), an array bound of zero in a function declarator of a pointer, reference or type-id (no parameter record
+    carries it), a typedef of a function type returning a pointer to function by a parenthesized declarator
+    (`later-fn-alias-typedef-returning-pointer-to-function.cpp`), a qualified declarator-id in parentheses (`int (*S::h())(int)`,
+    `later-fn-qualified-declarator-in-parentheses.cpp`; before S93 called ill-formed, "expected ')'", a false report), a function
+    declared through a typedef-name with an initializer (docs/UNCLEAR.md's [dcl.fct]/19 entry) or of a function type of another
+    language linkage ([dcl.link]/5's `FUNC f2`, `later-fn-alias-linkage.cpp`), with other declarators, a member function declared
+    through one with a virt-specifier or pure-specifier (`later-fn-alias-member-pure.cpp`), a condition-declaration of such a type
+    (docs/UNCLEAR.md, probe 2; Clang and GCC reject it), a typedef of a function type with a cv-qualifier-seq or ref-qualifier;
   - noexcept-specifiers ("a noexcept-specifier is not in the reference yet", since S23; before, "'noexcept'
     after a function declarator") and the noexcept operator ("the noexcept operator", `later-noexcept-operator.cpp`),
     function-try-blocks ("a function-try-block", `later-function-try-block*.cpp`; before S23 `int f() try {`
@@ -6899,6 +6940,22 @@ Assignment operators (`AssignInfo`, `selectAssign` and the assignment operators 
 - **[D]** (S92) A call of the address of one function with as many arguments as parameters is the call through the pointer; with
   fewer (default arguments) or of an overload set of two or more it stops (docs/UNCLEAR.md's [over.match.call.general]/2 entry:
   Clang 21 applies default arguments, GCC 16 rejects the call).
+- **[D]** (S93) A declaration through a typedef-name of function type whose declarator gives the function type itself (`F f;`)
+  declares a function ([dcl.fct]/19): at namespace scope a `FunDef` without a body, at block scope a block-scope function
+  declaration, in a class a member function (static, virtual or `const F` as [dcl.fct]/12's example; [dcl.fct]/11's example), its
+  parameters unnamed, defined by a later definition that spells them (`int f(int x) { }`, [basic.link]/11 comparing the types after
+  the typedef-name is replaced). `F f { }` is [dcl.fct]/19's error; `static F f;` in a block [dcl.stc]/4's; `F g();` and `using G =
+  F();` return a function ([dcl.fct]/16); `F a[2];` is an array of functions ([dcl.array]/4). Stops: an initializer
+  (docs/UNCLEAR.md's [dcl.fct]/19 entry), a function type whose language linkage is not the declaration's ([dcl.link]/5's example
+  `FUNC f2`: `FunSig` has one linkage for the name and the type), other declarators after it, and in a class a virt-specifier or a
+  pure-specifier after it.
+- **[D]** (S93) The type-id of a named cast may be a function type (`static_cast<int(int)>(g)`; before, "expected '>'"), and a
+  typedef-name gives one to the cast notation and the functional notation (`(F)g`, `F(g)` where it is not a declaration): semantic
+  analysis calls each ill-formed with its rule ([expr.static.cast]/6, [expr.dynamic.cast]/1, [expr.const.cast]/1, [expr.cast]/4 with
+  [expr.type.conv]/2; `Elab.funcCastMsg`). The cast notation's `(int(int))0` and `sizeof(int(int))` stay what S47 made them: their
+  parenthesized tokens are no nofun-type-id ([expr.cast]/2, [expr.unary.general]/1, [dcl.name]/1), so they are expressions that do
+  not parse (ill-formed, "expected '('"). `typeid(T(P))` is the function type `T(P)` with adjusted parameters (`Parse.fnTypeId`; its
+  `type_info` name `FviE`, `FiilE`, `FvPiE`, as Clang's and GCC's).
 - **[D]** [basic.indet]/2: an erroneous value of `unsigned char` produced by the
   right operand of a simple assignment to an `unsigned char` lvalue replaces its
   value, without erroneous behavior, where the right operand is a read of an

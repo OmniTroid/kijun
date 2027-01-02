@@ -1697,7 +1697,11 @@ Where the work actually stands, and what was deliberately done out of order:
   implicit copy members, and the implicit move assignment operator keyed by `X&&` (S91), and pointers and references to
   functions: the function type with its parameter-type-list and language linkage, declarators and type-ids, function lvalues,
   the function-to-pointer conversion, `&f`, calls through pointers and function lvalues, comparisons, [over.over]'s address of
-  an overload set, the address of a deleted function and of `main` ill-formed, and their constant values (S92), and so is
+  an overload set, the address of a deleted function and of `main` ill-formed, and their constant values (S92), and parameters
+  of array and function type adjusted to pointers by the parser ([dcl.fct]/5, the array declarator checked first by [dcl.array]),
+  type aliases of function types and the functions and member functions declared through them ([dcl.fct]/19), function type-ids
+  with parameters (`typeid(void(int))`) and casts to function types ill-formed, and functions returning pointers and references to
+  functions by parenthesized function declarators, whose inner parameter-declaration-clause is the function's own (S93), and so is
   overloading of functions, member functions,
   constructors and assignment operators (S3, S4); templates are not.
 - Step 1 is built for what the subset uses (S6):

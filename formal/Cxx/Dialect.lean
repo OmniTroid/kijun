@@ -355,7 +355,7 @@ def catalogue : List Entry := [
     switch := none
     clang := .lacks recalled, gcc := .lacks recalled, msvc := .has recalled },
   { id := "zero-length-array", kind := .extension, rules := ["[dcl.array]/1", "[dcl.init.aggr]/11"]
-    standard := "An array bound shall be greater than zero, and an array without a bound shall not be initialized with `{}`; so shall a later bound of an array new-expression ([expr.new]/6: `new float[n][0]` ill-formed, probe 3) and the bound of the parenthesized nofun-type-id's array type (probe 4; S64)."
+    standard := "An array bound shall be greater than zero, and an array without a bound shall not be initialized with `{}`; so shall a later bound of an array new-expression ([expr.new]/6: `new float[n][0]` ill-formed, probe 3) and the bound of the parenthesized nofun-type-id's array type (probe 4; S64), and the bound of a parameter's array declarator before [dcl.fct]/5 adjusts it to a pointer ([dcl.fct]/5's example `void j(int[0]);`, probe 5; S93)."
     behavior := "Both declare an array of no elements, with a diagnostic only when pedantic."
     switch := some (·.zeroLengthArray)
     clang := .has probed, gcc := .has probed, msvc := .unknown },
@@ -800,7 +800,7 @@ def catalogue : List Entry := [
     switch := none
     clang := .has probed, gcc := .lacks probed, msvc := .unknown },
   { id := "function-type-language-linkage", kind := .extension, rules := ["[dcl.link]/1", "[dcl.link]/5"]
-    standard := "Two function types with different language linkages are distinct types even if they are otherwise identical: a pointer to a C function does not convert to a pointer to a C++ function of the same parameters and return type, nor the other way: `extern \"C\" int c(int); int (*pc)(int) = c;` (probe 1) and `extern \"C\" { typedef int (*CF)(int); } CF x = g;` for a C++ `g` (probe 2) are ill-formed (S92)."
+    standard := "Two function types with different language linkages are distinct types even if they are otherwise identical: a pointer to a C function does not convert to a pointer to a C++ function of the same parameters and return type, nor the other way: `extern \"C\" int c(int); int (*pc)(int) = c;` (probe 1) and `extern \"C\" { typedef int (*CF)(int); } CF x = g;` for a C++ `g` (probe 2) are ill-formed (S92), and so is `extern \"C\" { typedef int CF(int); } CF* x = g;` (probe 3, a type alias of a function type; S93)."
     behavior := "Clang 21 and GCC 16 accept both: their function types carry no language linkage, and Itanium mangling has no `Y` in either (`typeid(CF).name()` is `FiiE`)."
     switch := none
     clang := .has probed, gcc := .has probed, msvc := .unknown  },
@@ -935,12 +935,12 @@ def catalogue : List Entry := [
     switch := none
     clang := .has probed, gcc := .has probed, msvc := .unknown },
   { id := "sizeof-function-type-accepted", kind := .extension, rules := ["[expr.unary.general]/1", "[dcl.name]/1", "[expr.sizeof]/1"]
-    standard := "`sizeof(X(void))` and `sizeof(int(int))` are no nofun-type-ids ([dcl.name]/1), so their operands are the expressions `X(void)` and `int(int)`, which do not parse: the programs are ill-formed (and sizeof of a function type is ill-formed too, [expr.sizeof]/1)."
+    standard := "`sizeof(X(void))` and `sizeof(int(int))` are no nofun-type-ids ([dcl.name]/1), so their operands are the expressions `X(void)` and `int(int)`, which do not parse: the programs are ill-formed (and sizeof of a function type is ill-formed too, [expr.sizeof]/1), as is `sizeof(F)` for a typedef-name `F` of a function type (probe 3; S93)."
     behavior := "GCC accepts them as sizeof applied to a function type, giving 1, with only a warning (-Wpointer-arith); Clang rejects them."
     switch := none
     clang := .lacks probed, gcc := .has probed, msvc := .unknown },
   { id := "alignof-function-type", kind := .extension, rules := ["[expr.unary.general]/1", "[expr.alignof]/1", "[dcl.name]/1"]
-    standard := "The operand of alignof is a nofun-type-id ([expr.unary.general]/1, [expr.alignof]/1), with no expression form, and `X()` and `X(void)` are none ([dcl.name]/1): `alignof(X())` and `alignof(X(void))` are ill-formed."
+    standard := "The operand of alignof is a nofun-type-id ([expr.unary.general]/1, [expr.alignof]/1), with no expression form, and `X()` and `X(void)` are none ([dcl.name]/1): `alignof(X())` and `alignof(X(void))` are ill-formed, and so is `alignof(F)` for a typedef-name `F` of a function type, which is no complete object type (probe 3; S93)."
     behavior := "GCC accepts alignof applied to the function type, giving 1, without a diagnostic; Clang rejects it (\"invalid application of 'alignof' to a function type\")."
     switch := none
     clang := .lacks probed, gcc := .has probed, msvc := .unknown },

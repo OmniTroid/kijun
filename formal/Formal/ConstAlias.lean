@@ -7,8 +7,9 @@ import Cxx.Syntax.Parser
 `Cxx/Sema/Elab.lean`).
 
 - `qualify_false`, `qualify_not_array`: the decl-specifier-seq's `(const, type)` over a type that is not an
-  array is what it was before S39 (`(c, t)`), and over any type without const unchanged; `qualify_array`:
-  `const` over an array type is in its elements, the top-level const false.
+  array or (S93) a function type is what it was before S39 (`(c, t)`), and over any type without const unchanged;
+  `qualify_array`: `const` over an array type is in its elements, the top-level const false; `qualify_func` (S93): over a
+  function type it is ignored ([dcl.fct]/12).
 - `alias_as_spelled`: a type alias of what a declarator gives (`aliasType`; an array's const already in its
   elements), used with or without a `const` of its own, gives the `(const, type)` that spelling its type
   there gives, redundant cv-qualifications ignored ([dcl.type.cv]/1); `alias_ref`: for a reference type the
@@ -28,10 +29,15 @@ namespace Parse
 theorem qualify_false (t : Ty) : qualify false t = (false, t) := by
   cases t <;> rfl
 
-theorem qualify_not_array (c : Bool) (t : Ty) (h : ∀ k e n, t ≠ .array k e n) : qualify c t = (c, t) := by
+theorem qualify_not_array (c : Bool) (t : Ty) (h : ∀ k e n, t ≠ .array k e n) (hf : ∀ r ps cl, t ≠ .func r ps cl) :
+    qualify c t = (c, t) := by
   cases t with
   | array k e n => exact absurd rfl (h k e n)
+  | func r ps cl => exact absurd rfl (hf r ps cl)
   | _ => rfl
+
+/-- S93, [dcl.fct]/12: `const` over a function type (a typedef-name's) is ignored. -/
+theorem qualify_func (c : Bool) (r : Ty) (ps : List Ty) (cl : Bool) : qualify c (.func r ps cl) = (false, .func r ps cl) := rfl
 
 theorem qualify_array (c k : Bool) (e : Ty) (n : Nat) :
     qualify c (.array k e n) = (false, if c then .array true (constOver e) n else .array k e n) := by

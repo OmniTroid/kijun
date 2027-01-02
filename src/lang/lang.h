@@ -460,6 +460,7 @@ struct Param {
   TypeId ty;
   u32 dflt = NONE;   // its default argument, an expression id ([dcl.fct.default]/1), or NONE
   u32 id = NONE;     // the event that declares it in its function parameter scope; NONE if unnamed
+  bool zeroBound = false;   // S93: declared of an array type with a zero bound, before [dcl.fct]/5's adjustment (Param.zeroBound)
 };
 
 // handler ([except.pre]/1), in Ast::handlers: its exception-declaration, declared as a parameter is,

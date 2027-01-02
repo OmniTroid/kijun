@@ -67,6 +67,14 @@ end
 
 instance : BEq Ty := ⟨Ty.beq⟩
 
+/-- S93, [dcl.fct]/5: "any parameter of type 'array of T' or of function type T is adjusted to be 'pointer to T'"; every
+other type unchanged. An array's const is its elements' ([basic.type.qualifier]/3), which the pointer points to; a function
+type has no cv-qualification ([dcl.fct]/12). -/
+def Ty.adjustParam : Ty → Ty
+  | .array c e _ => .ptr c e
+  | f@(.func ..) => .ptr false f
+  | t => t
+
 mutual
 theorem Ty.beq_iff : ∀ a b : Ty, Ty.beq a b = true ↔ a = b
   | .basic a, .basic b => by simp [Ty.beq]
@@ -302,6 +310,10 @@ structure Param where
   id : Option Nat := none
   /-- Its default argument, the initializer-clause after `=` ([dcl.fct.default]/1). -/
   dflt : Option Expr := none
+  /-- S93: it was declared of an array type whose bound is zero, before [dcl.fct]/5 adjusted it to a pointer (`ty`):
+  ill-formed by [dcl.array]/1 in the standard dialect, which semantic analysis checks (the dialects of Clang and GCC accept
+  zero-length arrays, `Dialect.zeroLengthArray`). -/
+  zeroBound : Bool := false
 
 /-- S77: an alignment-specifier ([dcl.attr.grammar]/1, [dcl.align]) of a declaration, with its line: `alignas (
 constant-expression )` holds the expression, `alignas ( nofun-type-id )` the expression `alignof ( nofun-type-id )`, whose

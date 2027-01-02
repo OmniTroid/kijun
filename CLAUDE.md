@@ -181,7 +181,8 @@ DESIGN.md, build order).
   after its copy (S88, below); and [basic.def.odr]/12 by odr-use, with defaulted assignment operators with the `&` ref-qualifier
   (S89, below); and rvalue references, with xvalues and the casts to them (S90, below); and move constructors and move
   assignment operators, with the implicit move constructor (S91, below); and pointers and references to functions, with the
-  address of an overload set and of a deleted function (S92, below).
+  address of an overload set and of a deleted function (S92, below); and parameters of array and function type, type aliases
+  of function types and function type-ids (S93, below).
   `tests/run/run.py` checks each
   program's result against its expectation and against binaries built by the
   compilers.
@@ -2954,6 +2955,59 @@ DESIGN.md, build order).
   `bindRefWith_cast_direct`, `bindRefWith_cast_temp`, `Formal/BitConst.lean`'s `scalar_ptr_none`, and the `CPtr` cases of
   `Formal/BaseConst.lean`, `DynConst.lean`, `ConstMono.lean` (`constInit_mono` holds). docs/UNCLEAR.md: new, [over.over]/1 with
   [over.best.ics.general]/1, [over.match.call.general]/2 with [dcl.fct.default]/1, [dcl.link]/5.
+- Parameters of array and function type, type aliases of function types and function type-ids (S93, MODEL.md 2.1, 4 and 14,
+  DESIGN.md step 5). Step 1: the gate (`make test`, `lake build Formal`) passed on S92's `21bf7aa`. [dcl.fct]/5's adjustment is the
+  parser's (MODEL.md 4's S93 [D]): `Parse.paramAdjust` (C++ the same) after a parameter's declarator in `params` and S92's
+  `fnParams` takes an array declarator (`int a[2]`, `int a[]`), the parameters-and-qualifiers of a function declarator (`int
+  g(int)`, `int(C)`, `int()`: [dcl.ambig.res]/1, /3, S47's shapes) or an array or function type through a typedef-name and gives
+  `Ty.adjustParam` of it ("array of T" to "pointer to T" with the elements' const, a function type to a pointer to it), so the body,
+  `FunSig`, the `Fun` keys (`params=[...]`), `Fun.same` (`void f(int*); void f(int a[5]) { }` one function) and the mangling
+  (`Z1fPiE`) see the adjusted types; the declared array type is checked first, [dcl.array]/4 in the parser (`arrayElemWhy`:
+  elements of reference, cv `void`, function type ill-formed with the rule), the zero bound in semantic analysis by the dialect
+  (`Param.zeroBound`, `Elab.checkZeroBound`, C++ `checkZeroBound`; catalogue `zero-length-array` probe 5); a parameter whose
+  adjusted type is a pointer to an array or whose declarator is a pointer or reference to an array stops (`paramPtrArray`); a
+  handler of function type through a typedef-name is adjusted too ([except.handle]/2). Type aliases of function types
+  (`Parse.fnAliasSuffix`, C++ the same): `typedef int F(int);`, `using F = int(int);` at namespace, block and class scope, `Ty.func`
+  with the adjusted parameters, C's language linkage in a linkage-specification ([dcl.link]/5), `const` over one ignored
+  ([dcl.fct]/12, `qualify`); `F* p`, `F& r`, `F&& r`, `static_cast<F*>(g)`, `typeid(F)`; `F f;` declares a function at namespace
+  and block scope and a member function in a class (static, virtual, `const F`), its parameters unnamed and no function parameter
+  scope (MODEL.md 2.1's S93 [D]), defined by a spelled definition; `F f { }` ill-formed ([dcl.fct]/19), `F g();` and `using G =
+  F();` ([dcl.fct]/16), `F a[2];` ([dcl.array]/4), `static F f;` in a block ([dcl.stc]/4), `alignof(F)` ([expr.alignof]/1, new),
+  `sizeof(F)` and `new F` (as before); an initializer stops (docs/UNCLEAR.md's new [dcl.fct]/19 entry), so do a function type of
+  another language linkage ([dcl.link]/5's `FUNC f2`), other declarators, a virt-specifier or pure-specifier in a class, a
+  condition-declaration of such a type (docs/UNCLEAR.md's [stmt.pre]/4 entry, probe 2) and a cv-qualifier-seq in the typedef.
+  Function type-ids: `typeid(T(P))` (`Parse.fnTypeId` over `fnSuffix`, C++ `fnTypeId` returning 0/1/2), `FviE`, `FiilE`, `FvPiE`,
+  `FvPFiiEE` checked against Clang's and GCC's `name()`; a named cast's type-id may be a function type and every cast to one, the
+  cast notation's and the functional notation's through a typedef-name too, is ill-formed with its rule (`Elab.funcCastMsg`:
+  [expr.static.cast]/6, [expr.dynamic.cast]/1, [expr.const.cast]/1, [expr.cast]/4); `(int(int))0` and `sizeof(int(int))` stay
+  S47's (no nofun-type-id: expressions that do not parse). Parenthesized function declarators (MODEL.md 2.1's S93 [D]): where a
+  declaration may declare a function (`declaratorAN`'s `fnOk`, set by the namespace-scope, block-scope and member declarations),
+  the inner function declarator of `int (*h(int x))(int)`, `int (&k())(int)`, `int (h());` is the function's own, its
+  parameters-and-qualifiers moved before the tokens after the outer suffix (C++ `Jump`, `takeJumps`), so the function's parameter
+  scope, events and body scope are `int h(int x)`'s and the outer clause is for the type only; `int (*(*pp)(long))(int)` was S92's.
+  The machine and constant evaluation needed nothing: constexpr functions with array and function parameters run in
+  `static_assert`, and a namespace-scope pointer initialized by a constexpr `h()` returning a pointer to function is
+  constant-initialized (`fn-return-fn-ptr-constant-init.cpp`). No event, read or schema field: every earlier outcome, message,
+  layout and log of both tools is unchanged (snapshot compared) but the seven `later-` programs lifted
+  (`later-typeid-function-parameters.cpp`, `later-typedef-array-parameter.cpp`, `later-function-declarator-parenthesized.cpp`,
+  `later-func-returning-func-ptr.cpp`, `later-dcl-ambig-res-type-name-in-parentheses.cpp`,
+  `later-dcl-ambig-res-function-type-parameter.cpp`, `later-alias-declaration-function-type.cpp`, now `fn-typeid-parameters.cpp`,
+  `param-adjust-typedef-array.cpp`, `fn-declarator-parenthesized.cpp`, `fn-return-fn-ptr.cpp`,
+  `dcl-ambig-res-type-name-in-parentheses.cpp`, `dcl-ambig-res-function-type-parameter.cpp`, `fn-alias-declaration.cpp`, exit 0).
+  Bugs found: `int (*S::h())(int)` (a qualified declarator-id in parentheses) was called ill-formed ("expected ')'", since S92),
+  now a stop; during development `F g();` was accepted before the return type's check covered function types. Tests: 38 run
+  (`param-adjust-*.cpp`, `fn-alias-*.cpp`, `fn-typeid-*.cpp`, `fn-return-fn-*.cpp`; Clang 21.1.8 and GCC 16.2.0 agree at -O0 and
+  -O2) and the 7 lifted, 12 ill-, 6 later-. `Formal/ParamAdjust.lean` (`adjustParam_array`, `adjustParam_func`,
+  `adjustParam_other`, `adjustParam_idem`, `adjustParam_bound`, `arrayElemWhy_not_array`, `arrayElemWhy_int`, `arrayElemWhy_void`,
+  `arrayElemWhy_ref`, `paramAdjust_plain`, `paramAdjust_typedef_func`, `fnAliasSuffix_func`, `qualify_old` against S92's copied,
+  `same_adjusted`, `mangle_adjusted_array`, `mangle_adjusted_function`, `mangle_typeid_params`) proves the cheap properties;
+  `Formal/ConstAlias.lean`'s `qualify_not_array` restated for function types (`qualify_func` new); `constInit_mono`,
+  `Formal/Angelic.lean`, `typeAccess_s79` and every other proof hold. Catalogue: probe 3 of `function-type-language-linkage`
+  (Clang and GCC), of `sizeof-function-type-accepted` and of `alignof-function-type` (GCC), probe 5 of `zero-length-array` (Clang
+  and GCC). docs/UNCLEAR.md: new, [dcl.fct]/19 with [dcl.init.general]/1 (a function declared through a typedef-name with an
+  initializer); updated, [stmt.pre]/4 (probe 2); rechecked 2027-01-02 (revision 121c, issues up to CWG3270, no change, compilers
+  unchanged): CWG3024, [expr.add]/6 (CWG1701), [expr.assign]/2 (P1839), CWG3139, the partly reused and ended-storage entries,
+  S89's two, S91's anonymous union entry, S92's three, CWG1634 (MODEL.md).
 - Next: first the rest of object representations (waiting on the draft): pointer arithmetic through `char*` and
   `unsigned char*` into an object's representation if the draft settles
   [expr.add]/6 (CWG1701; `later-repr-arithmetic-into-int.cpp`, and with it the bytes of a union beyond its active member and a padding
@@ -2970,13 +3024,21 @@ DESIGN.md, build order).
   `later-repr-read-padding-folded-reference-temporary-user-constructor.cpp`); the bytes of records of the dynamic type with pointers' bytes
   (`later-repr-read-record-*.cpp`, `later-repr-read-padding-folded-polymorphic.cpp`); and, if another stop needs it, a reason on each
   not-known padding range (S84 gave one to the wide bit-field's; S87's old member's bytes beyond the new one have the generic message,
-  `later-union-pad-old-member-beyond-new.cpp`, the ended-storage question); then what S92 leaves of functions: type aliases
-  of function types and `F* p` (`later-alias-declaration-function-type.cpp`), parameters of function type adjusted to pointers
-  ([dcl.fct]/5: `later-dcl-ambig-res-function-type-parameter.cpp`, `later-dcl-ambig-res-type-name-in-parentheses.cpp`),
-  `typeid(void(int))` (`later-typeid-function-parameters.cpp`), a function returning a pointer to function by a parenthesized
-  function declarator (`later-func-returning-func-ptr.cpp`) and a function declarator in redundant parentheses
-  (`later-function-declarator-parenthesized.cpp`), the full example of [namespace.udecl]/10 with its `static_cast` to a pointer to
-  function (`udecl-example-10.cpp`'s comment), the address of an allocation function (`later-operator-new-address.cpp`; the
+  `later-union-pad-old-member-beyond-new.cpp`, the ended-storage question); then what S93 leaves of functions: function types
+  with a const-qualified return type (`typedef const int CI; typeid(CI())`, `FKivE`, [dcl.fct]/1; `later-typedef-const-function-type.cpp`,
+  the stops of `fnConstReturn` and `Elab.lean`'s `retConst`: a [D] in MODEL.md 4 for where `Ty.func` keeps the return's const),
+  the full example of [namespace.udecl]/10 with its `static_cast` to a pointer to function (`udecl-example-10.cpp`'s comment),
+  pointers and references to arrays in declarators and type-ids (`int (*pa)[2]`, `int (&ra)[2]`, `(int(&)[2])a`,
+  `later-cstyle-cast-reference-to-array.cpp`), and with them parameters of type pointer to or reference to an array (`int a[][3]`,
+  `int (&a)[2]`: `later-param-adjust-pointer-to-array.cpp`, `-reference-to-array`); a function declared through a typedef-name of
+  a function type of another language linkage ([dcl.link]/5's `FUNC f2`, `later-fn-alias-linkage.cpp`: a function record with
+  one linkage for its name and another for its type), with an initializer if the draft settles it (docs/UNCLEAR.md's
+  [dcl.fct]/19 entry), with other declarators, and in a class with a virt-specifier or pure-specifier
+  (`later-fn-alias-member-pure.cpp`); a typedef of a function type returning a pointer to function by a parenthesized declarator
+  (`later-fn-alias-typedef-returning-pointer-to-function.cpp`) and a qualified declarator-id in parentheses (`int (*S::h())(int)`,
+  `later-fn-qualified-declarator-in-parentheses.cpp`); a typedef of a function type with a cv-qualifier-seq or ref-qualifier
+  ([dcl.fct]/11's `FIC`, with pointers to member functions); a condition-declaration of a function type through a typedef-name if
+  the draft settles [stmt.pre]/4 (docs/UNCLEAR.md, probe 2; Clang and GCC reject it); the address of an allocation function (`later-operator-new-address.cpp`; the
   implicit declarations have no `FunId`, MODEL.md 3's [D]), the call of the address of an overload set if the draft settles
   default arguments there (docs/UNCLEAR.md; `later-func-ptr-address-overload-call.cpp`, the probes of the entry), and function types with a const-qualified return
   type, noexcept and reinterpret_casts between function pointer types (`later-func-ptr-reinterpret-cast.cpp`); then pointers to

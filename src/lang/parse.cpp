@@ -54,6 +54,12 @@ const char* const kFunctionReturnsArray = "a function shall not have a return ty
 const char* const kFnQualifierHere = "a function type with a cv-qualifier-seq or a ref-qualifier shall appear only as a non-static member function's, the one a pointer to member refers to, the top-level one of a function typedef declaration or alias-declaration, or in a template argument ([dcl.fct]/6)";
 const char* const kDefaultNotHere = "a default argument shall be specified only in the parameter-declaration-clause of a function declaration, not within a declarator or abstract-declarator of a parameter-declaration ([dcl.fct.default]/3)";
 const char* const kFnConstReturn = "a function type with a const-qualified return type is not in the reference yet";
+// S93 (paramPtrArray, fnTypedefDefinition in Parser.lean)
+const char* const kParamPtrArray = "a parameter of type pointer to or reference to an array is not in the reference yet";
+const char* const kQualifiedInParens = "a qualified declarator-id in a parenthesized declarator is not in the reference yet";
+const char* const kFnTypedefDefinition = "a typedef of function type shall not be used to define a function ([dcl.fct]/19)";
+const char* const kFnTypedefInit = "an initializer in the declaration of a function through a typedef-name of function type is not in the reference yet";
+const char* const kFnTypedefLinkage = "a function declared through a typedef-name of a function type of another language linkage is not in the reference yet";
 const char* const kConstexprTwice =
     "at most one of 'constexpr', 'consteval' and 'constinit' in a decl-specifier-seq ([dcl.spec.general]/2)";
 const char* const kConstexprMember = "'constexpr' on a non-static data member, which is not a variable ([dcl.constexpr]/1)";
@@ -1882,6 +1888,8 @@ struct Parser {
         if (c) base = constOver(base);
         c = false;
       }
+      // S93, [dcl.fct]/12: cv-qualifiers over a function type through a typedef-name are ignored (qualify in Parser.lean)
+      if (types[base].kind == TyKind::Func) c = false;
     }
     free(ks.p);
     return good;
@@ -2282,6 +2290,71 @@ struct Parser {
       t = x.inner;
     }
   }
+  // S93, [dcl.fct]/5: a parameter of type "array of T" or of function type T adjusted to "pointer to T", every other type
+  // unchanged (Ty.adjustParam in Ast.lean).
+  TypeId adjustParam(TypeId t) {
+    const Type& x = types[t];
+    if (x.kind == TyKind::Array) return types.ptr(x.c, x.inner);
+    if (x.kind == TyKind::Func) return types.ptr(false, t);
+    return t;
+  }
+  // S93, [dcl.array]/4: why an array type is not a valid type, or nullptr (arrayElemWhy in Parser.lean).
+  const char* arrayElemWhy(TypeId t) const {
+    while (types[t].kind == TyKind::Array) {
+      TypeId e = types[t].inner;
+      TyKind k = types[e].kind;
+      if (k == TyKind::Ref) return "the element type of an array shall not be a reference type ([dcl.array]/4)";
+      if (types.isBasic(e, Basic::Void)) return "the element type of an array shall not be cv void ([dcl.array]/4)";
+      if (k == TyKind::Func) return "the element type of an array shall not be a function type ([dcl.array]/4)";
+      t = e;
+    }
+    return nullptr;
+  }
+  // S93, [dcl.fct]/5, [dcl.array], [dcl.fct]/1 (paramAdjust in Parser.lean): after a parameter's declarator-id, or where an
+  // abstract one's would be, whose ptr-operators and parentheses gave `c`, `t` (`ptr`: parentheses around ptr-operators), the
+  // array declarator or the parameters-and-qualifiers of a function declarator, or an array or function type through a
+  // typedef-name: `c`, `t` the parameter's after the adjustment to a pointer, `zero` whether the array bound is zero.
+  bool paramAdjust(u32 fuel, bool ptr, bool& c, TypeId& t, bool& zero) {
+    zero = false;
+    if (ptr && (isPunct("[") || isPunct("(")))
+      return fail(isPunct("[") ? kParamPtrArray : "a parenthesized declarator or a function type in a parameter is not in the reference yet");
+    auto arr = [&](TypeId ty) -> bool {
+      if (const char* why = arrayElemWhy(ty)) return fail(why);
+      if (types[types[ty].inner].kind == TyKind::Array) return fail(kParamPtrArray);
+      if (isPunct("(")) return fail("the element type of an array shall not be a function type ([dcl.array]/4)");
+      c = false;
+      t = adjustParam(ty);
+      return true;
+    };
+    if (isPunct("[")) {
+      bool unknown = false;
+      TypeId ty = t;
+      if (!arraySuffix(c, ty, &unknown)) return false;
+      zero = !unknown && types[ty].bound == 0;
+      return arr(ty);
+    }
+    if (isPunct("(")) {
+      if (topConst(c, t)) return fail(kFnConstReturn);
+      if (types[t].kind == TyKind::Array) return fail(kFunctionReturnsArray);
+      if (types[t].kind == TyKind::Func) return fail(kFunctionReturnsFunction);
+      TypeId f;
+      if (!fnSuffix(fuel, t, f)) return false;
+      if (isPunct("(")) return fail(kFunctionReturnsFunction);
+      if (isPunct("[")) return fail(kFunctionReturnsArray);
+      c = false;
+      t = adjustParam(f);
+      return true;
+    }
+    if (types[t].kind == TyKind::Array) {
+      zero = types[t].bound == 0;
+      return arr(t);
+    }
+    if (types[t].kind == TyKind::Func) {
+      c = false;
+      t = adjustParam(t);
+    }
+    return true;
+  }
   // [dcl.fct]/3, /5: the clause after its `(`, the parameter types after /5's adjustments in `out`, `pos` after the `)`.
   bool fnParams(u32 fuel, Vec<TypeId>& out) {
     if (fuel == 0) return fail("too many parameters");
@@ -2305,15 +2378,18 @@ struct Parser {
       if (!declSpecs(c, t)) return false;
       u32 beforeOps = pos;
       ptrOps(c, t);
+      TypeId t1 = t;
       Str name("", 0);
       int k = ptrFnInner(fuel - 1, c, t, name);
       if (k == 2) return false;
       if (k == 0 && !parenDeclarator(64, c, t, name, pos == beforeOps) && isIdent(pos)) name = ts[pos++].text;
       if (isKw("alignas")) return alignNotHere("a function parameter ([dcl.fct]/2)");
       if (hasMemFn(t)) return fail("a pointer to member function is not in the reference yet");
-      if (isPunct("(") || types[t].kind == TyKind::Func)
-        return fail("a parenthesized declarator or a function type in a parameter is not in the reference yet");
-      if (isPunct("[") || types[t].kind == TyKind::Array) return fail("a parameter of array type is not in the reference yet");
+      // S93, [dcl.fct]/5: an array or function declarator, or such a type through a typedef-name, adjusted to a pointer
+      bool zero;
+      if (!paramAdjust(fuel - 1, t != t1, c, t, zero)) return false;
+      if (zero)
+        return fail("a parameter of array type with a zero bound in a function declarator of a pointer, reference or array declarator or a type-id is not in the reference yet");
       if (isPunct("=")) return fail(kDefaultNotHere);
       // [dcl.fct]/2: `void` only as the whole clause `( void )`
       if (types.isBasic(t, Basic::Void)) return fail("a parameter of type void, other than the parameter-declaration-clause '(void)' ([dcl.fct]/2)");
@@ -2429,22 +2505,30 @@ struct Parser {
   // [dcl.ambig.res]/2 after `typeid (`: a type-id of a function type or with a parenthesized abstract declarator, of
   // which the subset models only `T()` (fnTypeIdFollows in Parser.lean).
   bool fnTypeIdFollows(u32 at) { return funTypeIdFollows(at) || nofunTypeIdFollows(at); }
-  // The type-id `T()` or `T(void)` at `at`: a function type with no parameters returning `T` ([dcl.fct]/2,
-  // /3), whether `T` is const-qualified (`k`, topConst), which a function type of the subset does not hold,
-  // and the position after it (fnTypeId in Parser.lean).
-  bool fnTypeId(u32 at, TypeId& out, u32& rest, bool* k = nullptr) {
+  // The type-id of a function type at `at`, `T()`, `T(void)` or, S93, `T(P)` (fnTypeId in Parser.lean): 0, none (`pos`
+  // unchanged); 1, the function type in `out`, whether `T` is const-qualified (`k`, topConst), which a function type of the
+  // subset does not hold, and the position after it in `rest`; 2, an error.
+  int fnTypeId(u32 at, TypeId& out, u32& rest, bool* k = nullptr) {
     u32 save = pos;
     Diag saved = diag;
     pos = at;
     bool c;
     TypeId t;
-    bool r = false;
+    int r = 0;
     if (declSpecs(c, t)) {
       ptrOps(c, t);
-      if (isPunct("(") && isPunct(")", pos + 1)) { r = true; rest = pos + 2; }
-      else if (isPunct("(") && isKw("void", pos + 1) && isPunct(")", pos + 2)) { r = true; rest = pos + 3; }
-      if (r) out = types.func(t);
-      if (r && k) *k = topConst(c, t);
+      if (isPunct("(") && !startsPtrOp(pos + 1) && !isPunct("(", pos + 1)) {
+        if (k) *k = topConst(c, t);
+        diag = saved;
+        TypeId f;
+        if (types[t].kind == TyKind::Array) { fail(kFunctionReturnsArray); r = 2; }
+        else if (types[t].kind == TyKind::Func) { fail(kFunctionReturnsFunction); r = 2; }
+        else if (!fnSuffix(kDepthLimit, t, f)) r = 2;
+        else if (isPunct("(")) { fail(kFunctionReturnsFunction); r = 2; }
+        else if (isPunct("[")) { fail(kFunctionReturnsArray); r = 2; }
+        else { r = 1; out = f; rest = pos; }
+        if (r == 2) return 2;
+      }
     }
     pos = save;
     diag = saved;
@@ -2764,7 +2848,7 @@ struct Parser {
       bool c;
       TypeId t;
       u32 e;
-      if (!expect("<") || !typeId(c, t) || !expect(">") || !expect("(") || !expression(e) || !expect(")"))
+      if (!expect("<") || !typeId(c, t) || !castFnTypeId(c, t) || !expect(">") || !expect("(") || !expression(e) || !expect(")"))
         return false;
       r = mk(EKind::Cast, ln);
       ast.exprs[r].tyConst = c;
@@ -2780,7 +2864,7 @@ struct Parser {
       bool c;
       TypeId t;
       u32 e;
-      if (!expect("<") || !typeId(c, t) || !expect(">") || !expect("(") || !expression(e) || !expect(")"))
+      if (!expect("<") || !typeId(c, t) || !castFnTypeId(c, t) || !expect(">") || !expect("(") || !expression(e) || !expect(")"))
         return false;
       r = mk(dyn ? EKind::DynamicCast : EKind::ConstCast, ln);
       ast.exprs[r].tyConst = c;
@@ -2798,7 +2882,9 @@ struct Parser {
         TypeId t;
         u32 rest;
         bool k = false;
-        if (!fnTypeId(pos, t, rest, &k))
+        int fk = fnTypeId(pos, t, rest, &k);
+        if (fk == 2) return false;
+        if (fk == 0)
           return fail("a function type or a parenthesized abstract declarator in a type-id is not in the reference yet");
         // [dcl.fct]/1: the return type, its const included, is part of the function type
         if (k) return fail("a function type with a const-qualified return type is not in the reference yet");
@@ -3351,10 +3437,21 @@ struct Parser {
   u32 declAlignFrom = 0, declAlignN = 0;
   // A declarator and the alignment-specifiers after its declarator-id, for the declarations of variables and data members,
   // which take them (declaratorA in Parser.lean).
-  bool declaratorA(bool c, TypeId b, Str& name, bool& dc, TypeId& t, bool& unknown, u32& alFrom, u32& alN) {
+  // S93: the parenthesized function declarators a declarator with `fnOk` left for the caller (declaratorAN in Parser.lean
+  // moves the function declarator's parameters-and-qualifiers before the tokens after the outer suffix): once the caller
+  // has parsed them up to the `)` at `close`, the tokens continue at `after` (takeJumps), innermost first.
+  struct Jump { u32 close, after; };
+  Vec<Jump> jumps;
+  void takeJumps() {
+    u32 k = 0;
+    while (k < jumps.n && pos == jumps[k].close) pos = jumps[k++].after;
+    jumps.n = 0;
+  }
+  bool declaratorA(bool c, TypeId b, Str& name, bool& dc, TypeId& t, bool& unknown, u32& alFrom, u32& alN, bool fnOk = false) {
     declAlignFrom = ast.aligns.n;
     declAlignN = 0;
-    bool ok = declaratorCore(c, b, name, dc, t, unknown);
+    jumps.n = 0;
+    bool ok = declaratorCore(c, b, name, dc, t, unknown, 64, true, fnOk);
     alFrom = declAlignFrom;
     alN = declAlignN;
     return ok;
@@ -3369,7 +3466,7 @@ struct Parser {
     }
     return true;
   }
-  bool declaratorCore(bool c, TypeId b, Str& name, bool& dc, TypeId& t, bool& unknown, u32 fuel = 64, bool spec = true) {
+  bool declaratorCore(bool c, TypeId b, Str& name, bool& dc, TypeId& t, bool& unknown, u32 fuel = 64, bool spec = true, bool fnOk = false) {
     t = b;
     u32 at0 = pos;
     ptrOps(c, t, spec);
@@ -3394,8 +3491,17 @@ struct Parser {
           if (isPunct("[")) return fail(kFunctionReturnsArray);
           u32 after = pos;
           pos = open + 1;
-          if (!declaratorCore(false, f, name, dc, t, unknown, fuel - 1, false)) return false;
+          if (!declaratorCore(false, f, name, dc, t, unknown, fuel - 1, false, fnOk)) return false;
+          // S93: where the caller declares a function (`fnOk`), the function declarator inside is the function's own
+          // (`int (*h())(int)`); its parameters-and-qualifiers at `pos`, then the tokens continue at `after` (takeJumps)
+          if (pos != close && isPunct("(") && fnOk && couldBeParams(pos + 1)) {
+            if (hasMemFn(t)) { pos = open; return fail("a pointer to member function is not in the reference yet"); }
+            jumps.push(Jump{close, after});
+            return true;
+          }
           if (pos != close && isPunct("(")) return fail("a function returning a pointer or reference to a function is not in the reference yet");
+          // S93: a qualified declarator-id in parentheses (before, "expected ')'", a false ill-formed report)
+          if (pos != close && isPunct("::")) return fail(kQualifiedInParens);
           if (pos != close) return fail("expected ')'");
           if (hasMemFn(t)) { pos = open; return fail("a pointer to member function is not in the reference yet"); }
           pos = after;
@@ -3414,14 +3520,20 @@ struct Parser {
       if (!arraySuffix(c, outer)) return false;
       u32 after = pos;
       pos = open + 1;
-      if (!declaratorCore(c, outer, name, dc, t, unknown, fuel - 1, spec && outer == t)) return false;
+      if (!declaratorCore(c, outer, name, dc, t, unknown, fuel - 1, spec && outer == t, fnOk)) return false;
       // S92: a function declarator in the parentheses (`int (h());`; called ill-formed before, a bug): a function returning a
-      // function or an array if a suffix follows them ([dcl.fct]/11), else a form the subset does not model (Parser.lean)
+      // function or an array if a suffix follows them ([dcl.fct]/16); S93: where the caller declares a function, the function's
+      // own (takeJumps); else a form the subset does not model (Parser.lean)
       if (pos != close && isPunct("(")) {
         if (isPunct("(", close + 1)) { pos = close + 1; return fail(kFunctionReturnsFunction); }
         if (isPunct("[", close + 1)) { pos = close + 1; return fail(kFunctionReturnsArray); }
+        if (fnOk && couldBeParams(pos + 1)) {
+          jumps.push(Jump{close, after});
+          return true;
+        }
         return fail("a function declarator in parentheses is not in the reference yet");
       }
+      if (pos != close && isPunct("::")) return fail(kQualifiedInParens);
       if (pos != close) return fail("expected ')'");
       pos = after;
       return true;
@@ -3978,6 +4090,46 @@ struct Parser {
     return true;
   }
 
+  // S93, [dcl.typedef]/1, /2, [dcl.fct]/1 (fnAliasSuffix in Parser.lean): the parameters-and-qualifiers at `(` of a type
+  // alias of a function type returning `c t`, the function type in `f`.
+  bool fnAliasSuffix(bool c, TypeId t, TypeId& f) {
+    if (topConst(c, t)) return fail(kFnConstReturn);
+    if (types[t].kind == TyKind::Array) return fail(kFunctionReturnsArray);
+    if (types[t].kind == TyKind::Func) return fail(kFunctionReturnsFunction);
+    if (!expect("(")) return false;
+    Vec<TypeId> ps;
+    bool ok = fnParams(kDepthLimit, ps);
+    if (ok) {
+      if (isKw("const") || isKw("volatile") || isPunct("&") || isPunct("&&"))
+        ok = fail("a function type with a cv-qualifier-seq or a ref-qualifier is not in the reference yet");
+      else if (isKw("noexcept") || isKw("throw")) ok = fail("a noexcept-specifier is not in the reference yet");
+      else if (isPunct("->")) ok = fail("a trailing-return-type is not in the reference yet");
+      else if (isPunct("(")) ok = fail(kFunctionReturnsFunction);
+      else if (isPunct("[")) ok = fail(kFunctionReturnsArray);
+      else f = types.func(t, ps.p, ps.n, cLink);
+    }
+    free(ps.p);
+    return ok;
+  }
+
+  // S93: the type-id of a named cast of a function type (`static_cast<int(int)>(g)`), which semantic analysis rejects (the
+  // named cast in Parser.lean).
+  bool castFnTypeId(bool& c, TypeId& t) {
+    if (!isPunct("(") || startsPtrOp(pos + 1) || isPunct("(", pos + 1)) return true;
+    TypeId f;
+    if (!fnAliasSuffix(c, t, f)) return false;
+    c = false;
+    t = f;
+    return true;
+  }
+  // S93: the parameters of a function declared through a typedef-name of the function type `t`, unnamed, in ast.params.
+  void fnTypeParams(TypeId t, u32& from, u32& n) {
+    const Type x = types[t];
+    from = ast.params.n;
+    n = x.psN;
+    for (u32 k = 0; k < x.psN; k++) ast.params.push(Param{Str("", 0), false, types.params[x.ps + k]});
+  }
+
   // The declarators of a typedef declaration over the decl-specifier-seq's type `b` (`c` its const), up
   // to and including `;` ([dcl.typedef]/1), each declaring its type alias (aliasOne); `count` counts those
   // it declares. With `link`, the typedef name for linkage purposes of the unnamed class or enumeration
@@ -3994,7 +4146,13 @@ struct Parser {
       TypeId t;
       if (!declarator(c, b, n, dc, t, unknown)) return false;
       if (unknown) return fail("a type alias of an array of unknown bound is not in the reference yet");
-      if (isPunct("(")) return fail("a type alias of a function type is not in the reference yet");
+      // S93: a type alias of a function type (`typedef int F(int);`)
+      if (isPunct("(")) {
+        TypeId f;
+        if (!fnAliasSuffix(dc, t, f)) return false;
+        dc = false;
+        t = f;
+      }
       if (!aliasOne(cid, acc, cls, n, dc, t, fresh)) return false;
       if (fresh && count) ++*count;
       if (fresh && hasLink && !*hasLink && t == b && !topConst(dc, t)) {
@@ -4049,9 +4207,17 @@ struct Parser {
       }
       TypeId before = t;
       if (!arraySuffix(c, t)) return false;
-      // [dcl.name]/1: a defining-type-id with a function declarator or a parenthesized abstract declarator (`using F =
-      // int();`; before S47 called ill-formed, "expected ';'", a bug)
-      if (isPunct("(")) return fail("a function type or a parenthesized abstract declarator in a type-id is not in the reference yet");
+      // S93: a defining-type-id of a function type (`using F = int(int);`); [dcl.name]/1: a parenthesized abstract
+      // declarator stops still
+      if (isPunct("(")) {
+        if (startsPtrOp(pos + 1) || isPunct("(", pos + 1))
+          return fail("a function type or a parenthesized abstract declarator in a type-id is not in the reference yet");
+        if (types[t].kind == TyKind::Array) return fail("the element type of an array shall not be a function type ([dcl.array]/4)");
+        TypeId f;
+        if (!fnAliasSuffix(c, t, f)) return false;
+        c = false;
+        t = f;
+      }
       if (!expect(";")) return false;
       bool fresh;
       if (!aliasOne(cid, acc, cls, n, t != before ? false : c, t, fresh)) return false;
@@ -4379,7 +4545,7 @@ struct Parser {
       }
       // S77: with the alignment-specifiers after its declarator-id ([dcl.meaning.general]/1), after those at the start
       u32 alF0, alN0, alF, alN;
-      if (!declaratorA(c, b, name, dc, t, unknown, alF0, alN0)) return false;
+      if (!declaratorA(c, b, name, dc, t, unknown, alF0, alN0, true)) return false;
       joinAligns(leadF, leadN, alF0, alN0, alF, alN);
       if (!freshMember(name)) return false;
       if (isPunct("(")) {
@@ -4403,6 +4569,7 @@ struct Parser {
         m.nplace = npos;
         if (!params(m.paramsFrom, m.paramsN, false, &m.paramScope) || !cvQualifiers(m.c, m.rq, true)) return false;
         m.noexcept_ = implNoexcept();
+        takeJumps();   // S93
         // member-declarator: declarator virt-specifier-seq? pure-specifier? ([class.mem.general]/1);
         // whether the function is virtual, which they need (/17, /19), is decided with the class
         if (!virtSpecifiers(m.override_, m.final_) || !pureSpecifier(m.pure)) return false;
@@ -4433,6 +4600,30 @@ struct Parser {
           bodies.push(start);
           break;
         }
+        meths.push(m);
+        bodies.push(NONE);
+      } else if (types[t].kind == TyKind::Func) {
+        // S93, [dcl.fct]/11's example, [dcl.fct]/19: a member function declared through a typedef-name of function type
+        // (`F m;`), not defined there (Parser.lean)
+        if (alN) return alignNotHere("a function");
+        if (name == Str("operator=")) return fail("an assignment operator declared through a typedef-name of function type is not in the reference yet");
+        if (isPunct("{")) return fail(kFnTypedefDefinition);
+        if (!isPunct(";") && !isPunct(","))
+          return fail("a member function declared through a typedef-name of function type with a virt-specifier, a pure-specifier or an initializer is not in the reference yet");
+        MethodDef m{};
+        m.name = name;
+        m.ret = types[t].inner;
+        m.access = acc;
+        m.line = ln;
+        m.isStatic = st;
+        m.virt = virt;
+        m.isConstexpr = cx;
+        m.place = out.n;
+        m.nplace = npos;
+        fnTypeParams(t, m.paramsFrom, m.paramsN);
+        m.id = lk.next();
+        lk.memberFns.push(EventId{lk.next()});
+        declareMember(cid, acc, name, false, 0);
         meths.push(m);
         bodies.push(NONE);
       } else {
@@ -5506,8 +5697,9 @@ struct Parser {
         bool dc, unknown = false;
         TypeId t;
         u32 alF, alN;
-        bool fn = declaratorA(c, b, name, dc, t, unknown, alF, alN) && !unknown && isPunct("(") &&
-                  (couldBeParams(pos + 1));
+        bool dok = declaratorA(c, b, name, dc, t, unknown, alF, alN) && !unknown;
+        // S93: through a typedef-name of function type too
+        bool fn = dok && ((isPunct("(") && couldBeParams(pos + 1)) || (!isPunct("(") && types[t].kind == TyKind::Func));
         if (!diag.ok) diag = Diag{};
         if (fn) return fail("a function declaration within a block declared 'static' ([dcl.stc]/4)");
         pos = at;
@@ -5580,11 +5772,38 @@ struct Parser {
     bool dc, unknown = false;
     TypeId t;
     u32 alF, alN;
-    bool ok = declaratorA(c, b, name, dc, t, unknown, alF, alN);
+    bool ok = declaratorA(c, b, name, dc, t, unknown, alF, alN, true);
+    // S93, [dcl.fct]/19: a function declared through a typedef-name of function type (`F k;`), no definition
+    if (ok && !unknown && types[t].kind == TyKind::Func && isPunct("(") && !couldBeParams(pos + 1))
+      return fail(kFnTypedefInit) ? 1 : -1;
+    if (ok && !unknown && types[t].kind == TyKind::Func && !isPunct("(")) {
+      if (leadN || alN) return alignNotHere("a function") ? 1 : -1;
+      if (isPunct("{")) return fail(kFnTypedefDefinition) ? 1 : -1;
+      if (isPunct("=")) return fail(kFnTypedefInit) ? 1 : -1;
+      if (types[t].c != cLink) return fail(kFnTypedefLinkage) ? 1 : -1;
+      if (!notTypedef(name)) return -1;
+      if (isPunct(",")) return fail("a declaration of a function with other declarators is not in the reference yet") ? 1 : -1;
+      if (!expect(";")) return -1;
+      FunDef f{};
+      f.line = ln;
+      f.isConstexpr = cx;
+      f.ret = types[t].inner;
+      f.name = name;
+      f.member = ClassId{};
+      fnTypeParams(t, f.paramsFrom, f.paramsN);
+      f.prior = priorRef(name);
+      f.id = declareId(name);
+      f.ns = ns;
+      ast.funs.push(f);
+      r = mkStmt(SKind::FunDecl, ln);
+      ast.stmts[r].e = ast.funs.n - 1;
+      return 1;
+    }
     // [dcl.ambig.res]/1
     if (!ok || unknown || !isPunct("(") || !(couldBeParams(pos + 1))) {
       pos = save;
       diag = saved;
+      jumps.n = 0;
       return 0;
     }
     // S77: alignment-specifiers appertaining to a function ([dcl.align]/1)
@@ -5599,7 +5818,9 @@ struct Parser {
     f.retConst = topConst(dc, t);
     f.name = name;
     f.member = ClassId{};
-    if (!params(f.paramsFrom, f.paramsN, true) || !funTail()) return -1;
+    if (!params(f.paramsFrom, f.paramsN, true)) return -1;
+    takeJumps();   // S93
+    if (!funTail()) return -1;
     for (u32 i = 0; i < f.paramsN; i++)
       if (ast.params[f.paramsFrom + i].dflt != NONE) {
         pos = at;
@@ -5761,6 +5982,8 @@ struct Parser {
     for (u32 q = declStart; q < pos; q++) bracket = bracket || isPunct("[", q);
     if (unknown || bracket) return fail("the declarator of a condition specifies an array ([stmt.pre]/4)");
     if (types[t].kind == TyKind::Array) return fail("a condition-declaration of an array type through a typedef-name is not in the reference yet");
+    // S93: whether a declarator whose type is a function type through a typedef-name "specifies a function", as for arrays
+    if (types[t].kind == TyKind::Func) return fail("a condition-declaration of a function type through a typedef-name is not in the reference yet");
     if (!notTypedef(name)) return false;
     u32 prior = priorRef(name);
     u32 id = declareId(name);   // [basic.scope.pdecl]/1: declared before its initializer
@@ -6156,6 +6379,7 @@ struct Parser {
         if (!declSpecs(c, t)) { good = false; break; }
         u32 beforeOps = pos;
         ptrOps(c, t);
+        TypeId t1 = t;
         Str name("", 0);
         // S92: a pointer or reference to a function (ptrFnInner)
         int pk = ptrFnInner(64, c, t, name);
@@ -6164,12 +6388,12 @@ struct Parser {
         if (pk == 0 && !parenDeclarator(64, c, t, name, pos == beforeOps) && pos < ts.n && ts[pos].kind == TokKind::Ident) name = ts[pos++].text;
         // S77: after its declarator-id ([dcl.meaning.general]/1)
         if (isKw("alignas")) { good = alignNotHere("a function parameter ([dcl.fct]/2)"); break; }
+        // S93, [dcl.fct]/5: an array declarator or the parameters-and-qualifiers of a function declarator, or an array or
+        // function type through a typedef-name, adjusted to a pointer (paramAdjust in Parser.lean)
+        bool zero;
+        if (!paramAdjust(64, t != t1, c, t, zero)) { good = false; break; }
         // what else a parameter-declaration can have ([dcl.fct]/3, [dcl.fct.default]/1)
-        const char* later = isPunct("(") ? "a parenthesized declarator or a function type in a parameter is not in the reference yet"
-                            // [dcl.fct]/5: through a typedef-name as when spelled
-                            : isPunct("[") || types[t].kind == TyKind::Array ? "a parameter of array type is not in the reference yet"
-                            : isPunct("=") && !defaults ? "a default argument of a member function is not in the reference yet" : nullptr;
-        if (later) { good = fail(later); break; }
+        if (isPunct("=") && !defaults) { good = fail("a default argument of a member function is not in the reference yet"); break; }
         // declared in the function parameter scope at its locus, after its declarator
         // ([basic.scope.pdecl]/1): the parameters before it and the parameter itself are in scope
         // in its default argument
@@ -6183,6 +6407,7 @@ struct Parser {
         if (isPunct("...")) { good = fail("a variadic function is not in the reference yet"); break; }
         Param p{name, c, t, dflt};
         p.id = id;
+        p.zeroBound = zero;
         ps.push(p);
         if (isPunct(",")) { pos++; continue; }
         good = expect(")");
@@ -6894,7 +7119,7 @@ struct Parser {
       }
       pos = afterSpecs;
       u32 alF, alN;
-      if (!declaratorA(c, b, name, dc, t, unknown, alF, alN)) return false;
+      if (!declaratorA(c, b, name, dc, t, unknown, alF, alN, true)) return false;
       // [dcl.ambig.res]/1: a parenthesized list that cannot be a parameter-declaration-clause is
       // an initializer
       bool function = isPunct("(") && (couldBeParams(pos + 1));
@@ -6916,6 +7141,7 @@ struct Parser {
         if (!notTypedef(name) || !params(f.paramsFrom, f.paramsN, true, &psc)) return false;
         // S62: `noexcept` of the implementation's <new> (implNoexcept)
         f.noexcept_ = implNoexcept();
+        takeJumps();   // S93
         if (!funTail()) return false;
         // [basic.start.main]/3: a program that defines main as deleted is ill-formed (S86)
         if (name == Str("main") && nsOf(lk.innermostNs()).v == NONE && isPunct("=") && isKw("delete", pos + 1))
@@ -6942,6 +7168,33 @@ struct Parser {
           if (!expect("{") || !body(psc, f.bodyFrom, f.bodyN)) return false;
           f.hasBody = true;
         }
+        ast.funs.push(f);
+        ast.top.push(TopDecl{true, ln, ast.funs.n - 1, 0, 0});
+      } else if (types[t].kind == TyKind::Func) {
+        // S93, [dcl.fct]/19: a function declared through a typedef-name of function type (`F f;`), its parameters unnamed,
+        // no function parameter scope (Parser.lean)
+        if (leadN || alN) return alignNotHere("a function");
+        if (isPunct("{")) return fail(kFnTypedefDefinition);
+        if (isPunct("=") || isPunct("(")) return fail(kFnTypedefInit);
+        if (types[t].c != inC) return fail(kFnTypedefLinkage);
+        if (cx && name == Str("main") && nsOf(lk.innermostNs()).v == NONE) return fail("'main' is declared constexpr ([basic.start.main]/3)");
+        if (!notTypedef(name)) return false;
+        if (isPunct(",")) return fail("a declaration of a function through a typedef-name with other declarators is not in the reference yet");
+        if (!expect(";")) return false;
+        FunDef f{};
+        f.line = ln;
+        f.isConstexpr = cx;
+        f.ret = types[t].inner;
+        f.name = name;
+        f.cLinkage = inC;
+        f.member = ClassId{};
+        fnTypeParams(t, f.paramsFrom, f.paramsN);
+        f.prior = priorRef(name);
+        f.id = declareId(name);
+        f.ns = nsOf(lk.innermostNs());
+        f.nsScope = lk.innermostNs().id.v;
+        f.isStatic = stat;
+        f.isInline = inl;
         ast.funs.push(f);
         ast.top.push(TopDecl{true, ln, ast.funs.n - 1, 0, 0});
       } else {

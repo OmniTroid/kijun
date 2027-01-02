@@ -784,6 +784,7 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
   new-expression, not how much), CWG2960 (open, "Introduce discontiguous object lifetime"). Rechecked in S82 (2027-01-01): still revision 121c (issues up to CWG3270), no new issue on partial reuse (CWG1530 drafting, CWG2960 and CWG3064 open); compilers unchanged (21.1.8, 16.2.0), probes not rerun; kijun keeps its reading. Rechecked in S83 (2027-01-01): still revision 121c (issues up to CWG3270), no change; compilers unchanged, probes not rerun. Rechecked in S84 (2027-01-01): still revision 121c (issues up to CWG3270), no change; compilers unchanged (21.1.8, 16.2.0), probes not rerun. Probes:
   `tests/unclear/basic-life-2-partly-reused.{1,...,8}.cpp`; `tests/run/later-storage-reuse-subobject-not-reused.cpp`,
   `later-storage-reuse-element-not-reused.cpp`, `later-implicit-object-placement-class-element-not-reused.cpp`. Rechecked 2027-01-02 (S90): the CWG list is still revision 121c, issues up to CWG3270, no change; Clang 21.1.8 and GCC 16.2.0 unchanged, so the probes were not rerun. Rechecked 2027-01-02 (S91): still revision 121c, issues up to CWG3270, no change; compilers unchanged (21.1.8, 16.2.0), probes not rerun.
+  Rechecked in S93 (2027-01-02): revision 121c, issues up to CWG3270, no change; compilers unchanged (clang 21.1.8, GCC 16.2.0), probes not rerun.
 - **S73**: the same question for the array S71 makes the object of class type placed first at the start of an allocation function
   call's storage the first element of (`Alloc.around`): a float placed in the storage of its second element ends that element's
   lifetime and the array's, the array's storage being partly reused (probe 8: `X* z = x + 2; z->a = 2; new (x + 1) float(1.5f);
@@ -953,6 +954,7 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
   `tests/run/later-repr-arithmetic-into-int.cpp`); reads of byte 0 now run (the entry on char access above). Rechecked in S81
   (2026-12-31): still no P1839 wording, the CWG list unchanged (revision 121c, issues up to CWG3270, CWG1701 open); kijun keeps the
   stop; compilers unchanged, probes not rerun. Rechecked in S82 (2027-01-01): still revision 121c (issues up to CWG3270), CWG1701 still open, no P1839 wording in the tracked draft; compilers unchanged (21.1.8, 16.2.0), probes not rerun; kijun keeps its reading. Rechecked in S83 (2027-01-01): still revision 121c (issues up to CWG3270), CWG1701 still open, no P1839 wording; compilers unchanged, probes not rerun. Rechecked in S84 (2027-01-01): still revision 121c (issues up to CWG3270), CWG1701 still open, no P1839 wording; compilers unchanged, probes not rerun. Probes: `tests/unclear/expr-add-6-char-arithmetic.{1,2}.cpp`. Rechecked in S85 (2027-01-01): still revision 121c (issues up to CWG3270), CWG1701 still open; compilers unchanged (Clang 21.1.8, GCC 16.2.0), probes not rerun. Rechecked in S86 (2027-01-01): still revision 121c (issues up to CWG3270), no change; compilers unchanged (21.1.8, 16.2.0), probes not rerun. Rechecked in S87 (2027-01-01): still revision 121c (issues up to CWG3270), no change; compilers unchanged (21.1.8, 16.2.0), probes not rerun. Rechecked 2027-01-02 (S90): the CWG list is still revision 121c, issues up to CWG3270, no change; Clang 21.1.8 and GCC 16.2.0 unchanged, so the probes were not rerun. Rechecked 2027-01-02 (S91): still revision 121c, issues up to CWG3270, no change; compilers unchanged (21.1.8, 16.2.0), probes not rerun.
+  Rechecked in S93 (2027-01-02): revision 121c, issues up to CWG3270, no change; compilers unchanged (clang 21.1.8, GCC 16.2.0), probes not rerun.
 - Rechecked 2027-01-01 (S88): CWG list revision 121c, issues up to CWG3270, no change; Clang 21.1.8 and GCC 16.2.0 unchanged, probes not rerun. CWG1701 still open.
 - Rechecked 2027-01-01 (S89): CWG list revision 121c, issues up to CWG3270 (CWG1701, CWG3024, CWG1634 open), no change; Clang 21.1.8 and GCC 16.2.0 unchanged, probes not rerun.
 
@@ -1363,6 +1365,7 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
   CWG3270), CWG3024 still open; compilers unchanged (21.1.8, 16.2.0), probes not rerun; kijun keeps its stop. Rechecked in S81
   (2026-12-31): still revision 121c (issues up to CWG3270), CWG3024 still open, compilers unchanged, probes not rerun; kijun keeps
   its stop. Rechecked in S82 (2027-01-01): still revision 121c (issues up to CWG3270), CWG3024 still open; compilers unchanged (21.1.8, 16.2.0), probes not rerun; kijun keeps its reading. Rechecked in S83 (2027-01-01): still revision 121c (issues up to CWG3270), CWG3024 still open; compilers unchanged, probes not rerun. Rechecked in S84 (2027-01-01): still revision 121c (issues up to CWG3270), CWG3024 still open; compilers unchanged, probes not rerun. Probes: `tests/unclear/dcl-align-1-reference.{1,2}.cpp`. Rechecked in S85 (2027-01-01): still revision 121c (issues up to CWG3270), CWG3024 still open; compilers unchanged (Clang 21.1.8, GCC 16.2.0), probes not rerun. Rechecked in S86 (2027-01-01): still revision 121c (issues up to CWG3270), no change; compilers unchanged (21.1.8, 16.2.0), probes not rerun. Rechecked in S87 (2027-01-01): still revision 121c (issues up to CWG3270), no change; compilers unchanged (21.1.8, 16.2.0), probes not rerun. Rechecked 2027-01-02 (S90): the CWG list is still revision 121c, issues up to CWG3270, no change; Clang 21.1.8 and GCC 16.2.0 unchanged, so the probes were not rerun. Rechecked 2027-01-02 (S91): still revision 121c, issues up to CWG3270, no change; compilers unchanged (21.1.8, 16.2.0), probes not rerun.
+  Rechecked in S93 (2027-01-02): revision 121c, issues up to CWG3270, no change; compilers unchanged (clang 21.1.8, GCC 16.2.0), probes not rerun.
 - Rechecked 2027-01-01 (S88): CWG list revision 121c, issues up to CWG3270, no change; Clang 21.1.8 and GCC 16.2.0 unchanged, probes not rerun. CWG3024 still open.
 - Rechecked 2027-01-01 (S89): CWG list revision 121c, issues up to CWG3270 (CWG1701, CWG3024, CWG1634 open), no change; Clang 21.1.8 and GCC 16.2.0 unchanged, probes not rerun.
 
@@ -1483,6 +1486,14 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
   for-range-declarations, not this). Rechecked in S80 (2026-12-31): still revision 121c, now with issues up to CWG3270; the issues on
   [stmt.pre] are CWG3083, CWG3085 and CWG3132 (C++26), none about it; kijun keeps its stop. Probe:
   `tests/unclear/stmt-pre-4-condition-typedef-array.1.cpp`.
+- **S93** (2027-01-02): the same question for a function type through a typedef-name, reachable since type aliases of function
+  types entered the subset (`typedef int F(int); ... if (F f = g)`): under reading (a) the declarator specifies no function and
+  the rule that forbids it is another (the declaration of a function has no initializer; this file's [dcl.fct]/19 entry); under
+  (b) [stmt.pre]/4 forbids it. kijun: not decided, a stop ("a condition-declaration of a function type through a typedef-name is
+  not in the reference yet", `condDeclaration` in both parsers; `tests/unclear/stmt-pre-4-condition-typedef-array.2.cpp`; both compilers reject it, so it is no `later-` program). Clang 21.1.8 rejects
+  probe 2, "a function type is not allowed here" (reading (b)); GCC 16.2.0 rejects it, "function 'int f(int)' is initialized like
+  a variable" (reading (a) with the other rule); they agree the program is ill-formed. Probe:
+  `tests/unclear/stmt-pre-4-condition-typedef-array.2.cpp`. CWG list rechecked: revision 121c, issues up to CWG3270, none on it.
 
 
 ### [conv.lval]/3, [expr.assign]/2, [basic.lval]/11: what value does a glvalue of type `char` or `unsigned char` read of, and write to, an object of another type?
@@ -1515,6 +1526,7 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
 - **Status**: candidate Core issue (the congruence bullets of CWG2901, CD7, applied to char access; P1839 not adopted). CWG list read
   2026-12-31 (revision 121c, dated 2026-12-10, issues up to CWG3270): no issue on it; related CWG350 (open, signed char and object
   representations), CWG1701 (open, "Array vs sequence in object representation"). Rechecked in S82 (2027-01-01): still revision 121c (issues up to CWG3270), no issue on char access, no P1839 wording for [expr.assign]/2 (CWG350, CWG1701 open); compilers unchanged (21.1.8, 16.2.0), probes not rerun; kijun keeps its reading. Rechecked in S83 (2027-01-01): still revision 121c (issues up to CWG3270), no P1839 wording for [expr.assign]/2; compilers unchanged, probes not rerun. Rechecked in S84 (2027-01-01): still revision 121c (issues up to CWG3270), no P1839 wording for [expr.assign]/2; compilers unchanged, probes not rerun. Probes: `tests/unclear/conv-lval-3-char-access.{1,2,3}.cpp`. Rechecked in S85 (2027-01-01): still revision 121c (issues up to CWG3270), no P1839 wording in the tracked draft; compilers unchanged (Clang 21.1.8, GCC 16.2.0), probes not rerun. Rechecked in S86 (2027-01-01): still revision 121c (issues up to CWG3270), no change; compilers unchanged (21.1.8, 16.2.0), probes not rerun. Rechecked in S87 (2027-01-01): still revision 121c (issues up to CWG3270), no change; compilers unchanged (21.1.8, 16.2.0), probes not rerun. Rechecked 2027-01-02 (S90): the CWG list is still revision 121c, issues up to CWG3270, no change; Clang 21.1.8 and GCC 16.2.0 unchanged, so the probes were not rerun. Rechecked 2027-01-02 (S91): still revision 121c, issues up to CWG3270, no change; compilers unchanged (21.1.8, 16.2.0), probes not rerun.
+  Rechecked in S93 (2027-01-02): revision 121c, issues up to CWG3270, no change; compilers unchanged (clang 21.1.8, GCC 16.2.0), probes not rerun.
 - Rechecked 2027-01-01 (S88): CWG list revision 121c, issues up to CWG3270, no change; Clang 21.1.8 and GCC 16.2.0 unchanged, probes not rerun. P1839 not in the tracked draft.
 - Rechecked 2027-01-01 (S89): CWG list revision 121c, issues up to CWG3270 (CWG1701, CWG3024, CWG1634 open), no change; Clang 21.1.8 and GCC 16.2.0 unchanged, probes not rerun.
 
@@ -1568,6 +1580,7 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
   16.2.0 (`-std=c++2c -pedantic-errors`, -O0, -O2, `-fsanitize=address,undefined`) exit 9 (the byte keeps `i`'s 2), no sanitizer report.
 - **Status**: candidate Core issue. CWG list read 2026-12-31 (revision 121c): no issue; related CWG3219 (open, acquiring value representations
   and indeterminate values), CWG2960 (open, discontiguous object lifetime). Rechecked in S82 (2027-01-01): still revision 121c (issues up to CWG3270), no issue on the bytes of ended storage or padding in reused storage (CWG3219, CWG2960 open); not decided; compilers unchanged (21.1.8, 16.2.0), probes not rerun; kijun keeps its reading. Rechecked in S83 (2027-01-01): still revision 121c (issues up to CWG3270), CWG3219 and CWG2960 still open; not decided; compilers unchanged, probes not rerun. Rechecked in S84 (2027-01-01): still revision 121c (issues up to CWG3270), CWG3219 and CWG2960 still open; not decided. S84 probed it again for the padding of a created class: an S created where an S whose lifetime an explicit destructor call ended is (S76's exact object), then an unsigned char over its padding byte (`tests/run/later-operator-new-non-allocating-class-padding-over-ended-object.cpp`): Clang 21.1.8 and GCC 16.2.0 exit 7 at -O0 and -O2 (the byte read 0, the old padding), no sanitizer report; kijun stops (the root's padding state not known after the end of a lifetime, `padKnown`). Probes: `tests/unclear/basic-life-2-ended-storage-bytes.{1,2,3}.cpp`. Rechecked in S85 (2027-01-01): still revision 121c (issues up to CWG3270), no issue on the bytes of ended storage or padding in reused storage, still not decided; compilers unchanged (Clang 21.1.8, GCC 16.2.0), probes not rerun. Rechecked in S86 (2027-01-01): still revision 121c (issues up to CWG3270), no change; compilers unchanged (21.1.8, 16.2.0), probes not rerun. Rechecked in S87 (2027-01-01): still revision 121c (issues up to CWG3270), no change (CWG2675, open, on start_lifetime_as, placement new and active union members, and CWG1404, open, on object reallocation in unions, are related and silent on the bytes); compilers unchanged, probe 3 new. Rechecked 2027-01-02 (S90): the CWG list is still revision 121c, issues up to CWG3270, no change; Clang 21.1.8 and GCC 16.2.0 unchanged, so the probes were not rerun. Rechecked 2027-01-02 (S91): still revision 121c, issues up to CWG3270, no change; compilers unchanged (21.1.8, 16.2.0), probes not rerun.
+  Rechecked in S93 (2027-01-02): revision 121c, issues up to CWG3270, no change; compilers unchanged (clang 21.1.8, GCC 16.2.0), probes not rerun.
 - **S88**: a copy from a source whose padding state the machine does not know for this reason (a pseudo-destructor call ended a member of its complete object) gives the destination's union bytes not known too (`tests/run/later-union-pad-copy-unknown-source.cpp`; Clang 21.1.8 and GCC 16.2.0 exit 8). Rechecked 2027-01-01 (S88): CWG list revision 121c, issues up to CWG3270, no change; Clang 21.1.8 and GCC 16.2.0 unchanged, probes not rerun.
 - Rechecked 2027-01-01 (S89): CWG list revision 121c, issues up to CWG3270, no change; compilers unchanged, probes not rerun.
 
@@ -2097,6 +2110,7 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
   /12). Probes: `tests/unclear/basic-def-odr-9-unevaluated-temporary.{1,2,3}.cpp`.
 - **Status**: not checked against the CWG list beyond its table of contents (no issue names it, revision 121c); a note in
   [class.dtor]/14 or [class.temporary]/1 would settle it. Rechecked 2027-01-02 (S90): the CWG list is still revision 121c, issues up to CWG3270, no change; Clang 21.1.8 and GCC 16.2.0 unchanged, so the probes were not rerun. Rechecked 2027-01-02 (S91): still revision 121c, issues up to CWG3270, no change; compilers unchanged (21.1.8, 16.2.0), probes not rerun.
+  Rechecked in S93 (2027-01-02): revision 121c, issues up to CWG3270, no change; compilers unchanged (clang 21.1.8, GCC 16.2.0), probes not rerun.
 
 ### [class.dtor]/12, [basic.def.odr]/8: is a pure virtual destructor odr-used by the implicit destructor of a derived class no object of which is created?
 
@@ -2115,6 +2129,7 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
 - Clang and GCC agree with each other; whether they follow (b) or merely emit nothing is not observable (no diagnostic is
   required). Probes: `tests/unclear/class-dtor-12-pure-virtual-unused-derived.{1,2}.cpp`.
 - **Status**: candidate Core issue (not in the CWG list's table of contents, revision 121c). Rechecked 2027-01-02 (S90): the CWG list is still revision 121c, issues up to CWG3270, no change; Clang 21.1.8 and GCC 16.2.0 unchanged, so the probes were not rerun. Rechecked 2027-01-02 (S91): still revision 121c, issues up to CWG3270, no change; compilers unchanged (21.1.8, 16.2.0), probes not rerun.
+  Rechecked in S93 (2027-01-02): revision 121c, issues up to CWG3270, no change; compilers unchanged (clang 21.1.8, GCC 16.2.0), probes not rerun.
 
 ### [dcl.init.ref]/5.3, /5.4, [class.bit]/3: does a reference to const or an rvalue reference bind a bit-field of a reference-compatible type to a temporary?
 
@@ -2140,6 +2155,7 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
   `static-cast-rvalue-reference-bit-field`.) Probes: `tests/unclear/dcl-init-ref-5-bit-field-temporary.{1,...,5}.cpp`.
 - **Status**: CWG3139 (open, "Temporaries for bit-fields in reference initialization", read 2027-01-02, revision 121c); CWG1295
   (CD3) introduced /5.3's bit-field exclusion. Rechecked 2027-01-02 (S91): CWG3139 still open, revision 121c, issues up to CWG3270; compilers unchanged, probes not rerun.
+  Rechecked in S93 (2027-01-02): revision 121c, issues up to CWG3270, no change; compilers unchanged (clang 21.1.8, GCC 16.2.0), probes not rerun.
 
 ### [class.copy.ctor]/10, [class.copy.assign]/7, [class.union.anon]/1, [class.mem.general]/4: are the defaulted copy and move constructors and assignment operators of a class with an anonymous union member decided by the anonymous union's constructors, or by its members?
 
@@ -2172,6 +2188,7 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
   `tests/unclear/class-copy-ctor-10-anonymous-union.{1,...,4}.cpp`.
 - **Status**: candidate Core issue (the CWG list, revision 121c, issues up to CWG3270, read 2027-01-02, has none on it; CWG2743,
   review, is about copying non-trivial objects nested within a union, CWG2773, open, about naming anonymous union members).
+  Rechecked in S93 (2027-01-02): revision 121c, issues up to CWG3270, no change; compilers unchanged (clang 21.1.8, GCC 16.2.0), probes not rerun.
 
 ### [over.over]/1, [over.best.ics.general]/1, [over.match.viable]/4: what implicit conversion sequence does an argument designating an overload set have?
 
@@ -2195,6 +2212,7 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
 - **Status**: not a defect by the note's intent; candidate Core issue for the normative wording (the CWG list, revision 121c,
   issues up to CWG3270, read 2027-01-02: CWG2572, review, "Address of overloaded function with no target", concerns the
   no-target case; none this one).
+  Rechecked in S93 (2027-01-02): revision 121c, issues up to CWG3270, no change; compilers unchanged (clang 21.1.8, GCC 16.2.0), probes not rerun.
 
 ### [over.match.call.general]/2, [dcl.fct.default]/1, [over.match.viable]/2: does a call of the address of an overload set use default arguments?
 
@@ -2214,6 +2232,7 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
   exit 2.
 - Clang and GCC disagree on probe 1. Probes: `tests/unclear/over-match-call-general-2-default-argument.{1,2}.cpp`.
 - **Status**: candidate Core issue (none on the CWG list, revision 121c, issues up to CWG3270, read 2027-01-02).
+  Rechecked in S93 (2027-01-02): revision 121c, issues up to CWG3270, no change; compilers unchanged (clang 21.1.8, GCC 16.2.0), probes not rerun.
 
 ### [dcl.link]/5, [dcl.name]/1: do the function declarators in the body of a function defined in a linkage-specification, and the abstract declarators of its type-ids, get its language linkage?
 
@@ -2232,3 +2251,26 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
   `tests/unclear/dcl-link-5-function-body-declarators.1.cpp`.
 - **Status**: candidate Core issue (the CWG list, revision 121c, read 2027-01-02: CWG1555, NAD, "Language linkage and function
   type compatibility", confirms that the linkage is part of the type; CWG1185 and CWG678 are about member functions).
+  Rechecked in S93 (2027-01-02): revision 121c, issues up to CWG3270, no change; compilers unchanged (clang 21.1.8, GCC 16.2.0), probes not rerun.
+
+### [dcl.fct]/19, [dcl.init.general]/1: which rule makes ill-formed a function declared through a typedef-name of function type with an initializer?
+
+- **Wording**: "A typedef of function type may be used to declare a function but shall not be used to define a function"
+  ([dcl.fct]/19, its example `F fv { } // error`); the grammar's init-declarator is "declarator initializer" for any declarator,
+  and [dcl.init.general]/1 says only that the process of initialization "applies to all initializations". No sentence found says
+  that the declaration of a function has no initializer: `F f = g;` and `F f(g);` (with `typedef int F(int);`) declare a function
+  `f` with an initializer, which initializes nothing. Readings: (a) ill-formed by [dcl.fct]/19 read broadly (`F fv { }`'s
+  braces taken for an initializer rather than a function-body); (b) ill-formed because only an object or reference can be
+  initialized ([dcl.init.general] speaks of objects and references throughout), a rule the draft leaves implicit; (c) the draft
+  is silent.
+- **kijun**: not decided: such a declaration stops ("an initializer in the declaration of a function through a typedef-name of
+  function type is not in the reference yet", `Parse.fnTypedefInit`, C++ `kFnTypedefInit`; MODEL.md 14's S93 [D]); `F f { }` is
+  [dcl.fct]/19's error.
+- **Clang** (clang version 21.1.8, `-std=c++2c -pedantic-errors`): probe 1 (`F f = g;` at namespace scope) rejected, "illegal
+  initializer (only variables can be initialized)"; probe 2 (`F f(g);` in a block) rejected the same way.
+- **GCC** (g++ (GCC) 16.2.0, same flags): probe 1 rejected, "function 'int f(int)' is initialized like a variable"; probe 2 the
+  same.
+- Clang and GCC agree the programs are ill-formed (reading (b)'s rule); kijun stops. Probes:
+  `tests/unclear/dcl-fct-19-typedef-initializer.{1,2}.cpp`.
+- **Status**: candidate Core issue (none on the CWG list, revision 121c, issues up to CWG3270, read 2027-01-02).
+
