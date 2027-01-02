@@ -23,8 +23,8 @@ or both declare the name with C language linkage, whatever their types and names
 their types must then be the same, [basic.link]/11, which the caller checks). -/
 def Fun.same : Fun → Fun → Bool
   | .free n ps c ns, .free n' ps' c' ns' => n == n' && ((ps == ps' && ns == ns') || (c && c'))
-  | .method k n ps c q s m, .method k' n' ps' c' q' s' m' =>
-    k == k' && n == n' && ps == ps' && m == m' && (s || s' || objectCorresponds c c' q q')
+  | .method k n ps c q s, .method k' n' ps' c' q' s' =>
+    k == k' && n == n' && ps == ps' && (s || s' || objectCorresponds c c' q q')
   | .ctor k ps, .ctor k' ps' => k == k' && ps == ps'
   | .dtor k, .dtor k' => k == k'
   | _, _ => false

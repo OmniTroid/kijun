@@ -1329,8 +1329,8 @@ as `Fun.same` decides it for two declarations of one class ([I]: the object para
 `cv D&` compared without their classes). -/
 def Virtual.overrides (o v : Virtual) : Bool :=
   if v.name == "~" then o.name == "~"
-  else o.name != "~" && (Lookup.Fun.method v.cls o.name o.params o.const o.refQual false false).same
-    (.method v.cls v.name v.params v.const v.refQual false false)
+  else o.name != "~" && (Lookup.Fun.method v.cls o.name o.params o.const o.refQual false).same
+    (.method v.cls v.name v.params v.const v.refQual false)
 
 /-- The entries of the direct base classes' tables (`base`, each with its final overrider in its base
 class, by the class's canonical paths), grouped by subobject and function: each group is the first
@@ -1498,8 +1498,8 @@ structure AssignInfo where
   /-- S89: declared in the member-specification ([class.mem.general]/1), so a definition outside the class of one defaulted or
   deleted there is a redefinition (`Env.methodKey`). -/
   declared : Bool := false
-  /-- The type of its one non-object parameter. The implicitly declared move assignment
-  operator takes `X&&` (/4), which the subset has no type for: it is `X` with `move`. -/
+  /-- The type of its one non-object parameter; the implicitly declared move assignment operator's is `X&&`
+  ([class.copy.assign]/5; before S91, `X` with `move`, the subset having no type for it). -/
   param : Ty
   ret : Ty
   /-- Its return type is const-qualified (`FunDef.retConst`). -/
@@ -1513,7 +1513,7 @@ structure AssignInfo where
   deleteText : Option String := none
   /-- A copy assignment operator ([class.copy.assign]/1). -/
   copy : Bool := false
-  /-- The implicitly declared move assignment operator `X& operator=(X&&)` (/4, /5). -/
+  /-- A move assignment operator: the implicitly declared one `X& operator=(X&&)` (/4, /5). -/
   move : Bool := false
   /-- User-provided ([dcl.fct.def.default]/5). -/
   user : Bool := false
@@ -1527,11 +1527,11 @@ structure AssignInfo where
 
 /-- The key of the assignment operator `a` considered as a member of class `x` ([namespace.udecl]/11,
 [basic.scope.scope]/3, /4): its parameter-type-list and object parameter, as the table of functions keys
-an assignment operator (`Lookup.Fun.method`; the implicitly declared move assignment operator by `move`).
+an assignment operator (`Lookup.Fun.method`).
 Two of them correspond in `x` when their keys are the same function's (`Lookup.Fun.same`), the rule
 `correspondsIn` applies to the other member functions. -/
 def AssignInfo.keyIn (x : ClassId) (a : AssignInfo) : Lookup.Fun :=
-  .method x "operator=" [a.param] a.const a.refQual false a.move
+  .method x "operator=" [a.param] a.const a.refQual false
 
 /-- A declaration the search for `operator=` in the scope of a class finds ([over.match.oper]/3,
 [class.member.lookup]): an assignment operator, the class of which it is a direct member
@@ -2511,8 +2511,8 @@ def Env.methodOf (env : Env) (i : Nat) : Option (ClassId × MethodInfo) :=
 `x`, correspond: the same name and parameter-type-list and, if both are non-static, corresponding object
 parameters, their keys in `x` being the same function's (`Lookup.Fun.same`). -/
 def correspondsIn (x : ClassId) (b m : MethodInfo) : Bool :=
-  (Lookup.Fun.method x b.name b.params b.const b.refQual b.static false).same
-    (.method x m.name m.params m.const m.refQual m.static false)
+  (Lookup.Fun.method x b.name b.params b.const b.refQual b.static).same
+    (.method x m.name m.params m.const m.refQual m.static)
 
 /-- [namespace.udecl]/11: the declarations of `decls`, a lookup set found in the scopes of the classes of
 `homes` (`Lookup.Found.homes`), without the base member functions a using-declarator of a home class `x`
@@ -4463,8 +4463,7 @@ def selectAssign (env : Env) (ci : ClassInfo) (obj : R) (arg : Arg) : Except Err
   let xt : Ty := .classT ci.id
   let set := ci.assignSet
   let cands := assignCands ci
-  -- the implicitly declared move assignment operator of class `X` takes `X&&` ([class.copy.assign]/4)
-  let pt (c : AssignCand) : Ty := if c.a.move then .ref false (.classT c.cls) false else c.a.param
+  let pt (c : AssignCand) : Ty := c.a.param
   let tried ← cands.mapM fun (c, k) => do
     match icsObject env ci.id c.a.const c.a.refQual obj with
     | none => pure none
@@ -10027,7 +10026,7 @@ def methodEntity (cls : ClassId) (m : MethodDef) : VarInfo :=
 def methodKey (cls : ClassId) (m : MethodDef) : Lookup.Fun :=
   if m.ctor then .ctor cls (m.params.map (·.ty))
   else if m.dtor then .dtor cls
-  else .method cls m.name (m.params.map (·.ty)) m.const m.refQual m.static false
+  else .method cls m.name (m.params.map (·.ty)) m.const m.refQual m.static
 
 /-- [namespace.udecl]/11: whether the base member function of the event `i` is left out of the set every
 using-declarator of the class of definition `d` names, at its closing brace: considered as a member of the
@@ -10035,7 +10034,7 @@ class, it corresponds to a member function the class declares ([basic.scope.scop
 def usingHidden (env : Env) (d : ClassDef) (i : Nat) : Bool :=
   match env.methodOf i with
   | some (_, b) => d.methods.any fun m => !m.ctor && !m.dtor &&
-      (methodKey d.id m).same (.method d.id b.name b.params b.const b.refQual b.static false)
+      (methodKey d.id m).same (.method d.id b.name b.params b.const b.refQual b.static)
   | none => false
 
 /-- [namespace.udecl]/8 for member functions, at the class's closing brace, after /11's hiding (S32): "If a
@@ -10056,8 +10055,8 @@ def checkUsingDuplicates (env : Env) (d : ClassDef) : List MemberUsing → List 
 `cv B&` and `cv D&`, are compared as `Fun.same` compares those of two declarations in one class,
 without their classes, since read strictly /3 would never find them the same. -/
 def overridesVirtual (m : MethodInfo) (v : Virtual) : Bool :=
-  v.name != "~" && (Lookup.Fun.method v.cls m.name m.params m.const m.refQual m.static false).same
-    (.method v.cls v.name v.params v.const v.refQual false false)
+  v.name != "~" && (Lookup.Fun.method v.cls m.name m.params m.const m.refQual m.static).same
+    (.method v.cls v.name v.params v.const v.refQual false)
 
 /-- The record of the member function `m`, the function `f`, as its declaration gives it: its name,
 return and parameter types, cv- and ref-qualifiers, `static`, access, `deleted` and event, and whether
@@ -10967,7 +10966,7 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
     [{ param := .ref constForm cty false, ret := .ref false cty false, copy := true, deleted := copyDel, inlined := copyTriv }]
   let implicitMoveA : List AssignInfo :=
     if (userDefs.any fun m => isCopyParams (m.params.map (·.ty))) || userCopyAssign || !dtorDefs.isEmpty then []
-    else [{ param := cty, ret := .ref false cty false, move := true, deleted := moveDel, inlined := moveTriv }]
+    else [{ param := .ref false cty true, ret := .ref false cty false, move := true, deleted := moveDel, inlined := moveTriv }]
   -- a defaulted copy constructor taking `const X&` where the implicit one takes `X&` is deleted
   -- ([dcl.fct.def.default]/2); otherwise as /10 says for its parameter
   let copyDeleted (pc : Bool) : Except Err Bool :=
@@ -10991,7 +10990,7 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
     xs.foldl (fun (acc : Env × List α) x => let (e, f) := acc.1.declareFun (key x); (e, acc.2 ++ [set x f])) (env, [])
   let (env, implicitDefault) := declareAll env implicitDefault (fun c => .ctor d.id c.params) fun c f => { c with fn := f }
   let (env, implicitCopy) := declareAll env implicitCopy (fun c => .ctor d.id c.params) fun c f => { c with fn := f }
-  let akey (a : AssignInfo) : Lookup.Fun := .method d.id "operator=" [a.param] false none false a.move
+  let akey (a : AssignInfo) : Lookup.Fun := .method d.id "operator=" [a.param] false none false
   let (env, implicitCopyA) := declareAll env implicitCopyA akey fun a f => { a with fn := f }
   let (env, implicitMoveA) := declareAll env implicitMoveA akey fun a f => { a with fn := f }
   let (env, dtorFn) := match (withFn.find? (·.1.dtor)) with
@@ -12647,7 +12646,7 @@ def Env.dtorOf (env : Env) : Ty → List Lookup.FunId
 /-- S89: the parameter types of the function `f`, by its key in the table of functions. -/
 def Env.paramTysOf (env : Env) (f : Lookup.FunId) : List Ty :=
   match env.fns.get? f with
-  | some (.free _ ps _ _) | some (.method _ _ ps _ _ _ _) | some (.ctor _ ps) => ps
+  | some (.free _ ps _ _) | some (.method _ _ ps _ _ _) | some (.ctor _ ps) => ps
   | _ => []
 
 /-- S89, [basic.def.odr]/8, /9: the functions a typed expression odr-uses, in the order it names them: those it names in a call
@@ -13176,7 +13175,7 @@ def Env.mangleCtx (env : Env) : Mangle.Ctx :=
         else if cl then pure { name := n, parent := .global, params := none }
         else pure { name := n, parent := (match ns with | some m => .ns m | none => .global),
                     params := if n == "main" && ns.isNone then none else some ps, internal := internal }
-      | some (.method c n ps k rq _ _) => pure { name := n, parent := .cls c, params := some ps, isConst := k, refQual := rq }
+      | some (.method c n ps k rq _) => pure { name := n, parent := .cls c, params := some ps, isConst := k, refQual := rq }
       | some (.ctor ..) => .error "a local entity of a constructor (Clang's encoding has `C1`, GCC's `C4`)"
       | some (.dtor ..) => .error "a local entity of a destructor (Clang's encoding has `D1`, GCC's `D4`)"
       | none => .error "internal: a function without a key" }

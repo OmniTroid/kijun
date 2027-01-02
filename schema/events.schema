@@ -82,7 +82,7 @@ table Enums of EnumKey id EnumId -- The table of enumerations, in the order of t
 
 node Fun -- A function (MODEL.md 3) by its key: a declaration of a function declares the function of the table whose key it has (`Fun.same`: they correspond, [basic.scope.scope]/4, in the same scope, [basic.link]/8), or else a new one; the table only grows
   free name:String params:Ty* cLinkage:Bool ns:NsId?~ -- A function that is not a member: its name and parameter-type-list ([dcl.fct]/5), whether its first declaration gives it C language linkage, which makes its name alone its key in every namespace ([dcl.link]/7), and its target scope, the namespace `ns`, none for the global namespace ([basic.link]/8)
-  method cls:ClassId name:String params:Ty* isConst:Bool refQual:RefQual isStatic:Bool move:Bool -- A member function of class `cls` other than a constructor or destructor, an assignment operator included: its name, parameter-type-list and object parameter ([basic.scope.scope]/3); `move` for the implicitly declared move assignment operator, whose parameter `X&&` the subset has no type for (its `params` are `[X]`)
+  method cls:ClassId name:String params:Ty* isConst:Bool refQual:RefQual isStatic:Bool -- A member function of class `cls` other than a constructor or destructor, an assignment operator included: its name, parameter-type-list and object parameter ([basic.scope.scope]/3); the implicitly declared move assignment operator's `params` are `[X&&]` ([class.copy.assign]/5; S91, before `[X]` with a field `move`)
   ctor cls:ClassId params:Ty* -- A constructor of class `cls` ([class.ctor.general]): its parameter-type-list
   dtor cls:ClassId -- The destructor of class `cls` ([class.dtor])
 

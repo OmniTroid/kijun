@@ -31,7 +31,7 @@ inline bool same(const FunTable& t, const Fun& a, const Fun& b) {
     case FunKind::Free:
       return a.name == b.name && ((sameParams(t, a.params, b.params) && a.ns == b.ns) || (a.cLinkage && b.cLinkage));
     case FunKind::Method:
-      return a.cls == b.cls && a.name == b.name && sameParams(t, a.params, b.params) && a.move == b.move &&
+      return a.cls == b.cls && a.name == b.name && sameParams(t, a.params, b.params) &&
              (a.isStatic || b.isStatic || objectCorresponds(a.isConst, b.isConst, a.refQual, b.refQual));
     case FunKind::Ctor: return a.cls == b.cls && sameParams(t, a.params, b.params);
     case FunKind::Dtor: return a.cls == b.cls;

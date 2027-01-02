@@ -554,7 +554,7 @@ free(name, parameter-type-list, cLinkage, ns)     a function that is not a membe
                                                   ns, none for the global namespace ([dcl.fct]/5 for
                                                   the list; ns since S24)
 method(class, name, parameter-type-list,          a member function other than a constructor or
-       cv, ref-qualifier, static, move)           destructor, assignment operators included
+       cv, ref-qualifier, static)                 destructor, assignment operators included
 ctor(class, parameter-type-list)                  a constructor
 dtor(class)                                       the destructor
 ```
@@ -579,8 +579,17 @@ variable of the global scope with its name would be one entity ([dcl.link]/7): s
 rejects them in either order (catalogue `c-linkage-global-variable`, GCC). `main` is the function
 `free("main", [], _, none)` ([basic.start.main]/3: the function of the global scope; `N::main` is an
 ordinary function). `cLinkage` is that of the first declaration, which a
-redeclaration without a linkage specification keeps ([dcl.link]/6). `move` marks the implicitly
-declared move assignment operator, whose parameter `X&&` the subset has no type for. Semantic
+redeclaration without a linkage specification keeps ([dcl.link]/6). **[D]** (S91) The implicitly declared
+move assignment operator's key has the parameter-type-list `[X&&]` ([class.copy.assign]/5). From S30 to S90 the
+subset had no type for `X&&` and the key carried a field `move` with the parameter-type-list `[X]`. Options
+considered when rvalue references entered the subset: (a) keep `move` with `[X]`, leaving every log as it was,
+but a user-declared `X& operator=(X&&)` would then be keyed `[X&&]` and the implicit one `[X]` with `move`, two
+keys for one signature, which [basic.scope.scope]/4's correspondence and S86's definitions outside the class
+would have to treat as one; (b) drop `move` and key it by `[X&&]`, the draft's parameter-type-list, so a
+declared and an implicitly declared move assignment operator have the same key. (b) is taken: every log that
+prints a member function's key changes in that key only (` move=false` gone, and the implicitly declared move
+assignment operator's `params=[classN] ... move=true` is `params=[rref(classN)] ...`), checked line by line over
+the snapshot of both tools. Semantic
 analysis decides each declaration's function from its key before it stores the ID (E1): the first
 entry whose key it has, or else a new entry at the end (`Funs.declare`). A class's member functions
 that it declares get theirs at their points of declaration ([basic.scope.pdecl]/1), as analysis

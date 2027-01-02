@@ -80,9 +80,9 @@ theorem same_symm (a b : Fun) : a.same b = b.same a := by
   cases a <;> cases b <;> simp only [Fun.same]
   case free.free n ps c ns n' ps' c' ns' =>
     rw [Bool.beq_comm (a := n), Bool.beq_comm (a := ps), Bool.beq_comm (a := ns), Bool.and_comm c]
-  case method.method k n ps c q s m k' n' ps' c' q' s' m' =>
+  case method.method k n ps c q s k' n' ps' c' q' s' =>
     rw [objectCorresponds_symm c c' q q', Bool.beq_comm (a := k), Bool.beq_comm (a := n),
-      Bool.beq_comm (a := ps), Bool.beq_comm (a := m), Bool.or_comm s]
+      Bool.beq_comm (a := ps), Bool.or_comm s]
   case ctor.ctor k ps k' ps' => rw [Bool.beq_comm (a := k), Bool.beq_comm (a := ps)]
   case dtor.dtor k k' => rw [Bool.beq_comm (a := k)]
 

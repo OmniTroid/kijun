@@ -859,15 +859,15 @@ struct CtorInfo {
 // An assignment operator of a class ([over.assign], [class.copy.assign]), declared by the
 // program or implicitly.
 struct AssignInfo {
-  // The type of its one non-object parameter. The implicitly declared move assignment operator
-  // takes `X&&` (/4), which the subset has no type for: it is X with `move`.
+  // The type of its one non-object parameter; the implicitly declared move assignment operator's is `X&&`
+  // ([class.copy.assign]/5; before S91, X with `move`, the subset having no type for it).
   TypeId param;
   TypeId ret;
   bool c;          // the cv-qualifier-seq of the member function
   Access access;
   bool deleted;
   bool copy;       // a copy assignment operator ([class.copy.assign]/1)
-  bool move;       // the implicitly declared move assignment operator `X& operator=(X&&)` (/4, /5)
+  bool move;       // a move assignment operator: the implicitly declared one `X& operator=(X&&)` (/4, /5)
   bool user;       // user-provided ([dcl.fct.def.default]/5)
   int rq = -1;     // the ref-qualifier of the member function, as MethodInfo::rq
   lookup::FunId fn = {};   // the function it is ([basic.link]/8)
@@ -2649,7 +2649,7 @@ struct Sema {
   void declareMethod(const ClassDef& d, const MethodDef& m) {
     lookup::Fun key = m.ctor   ? lookup::Fun::mkCtor(d.id, declParams(m.paramsFrom, m.paramsN))
                       : m.dtor ? lookup::Fun::mkDtor(d.id)
-                               : lookup::Fun::mkMethod(d.id, m.name, declParams(m.paramsFrom, m.paramsN), m.c, m.rq, m.isStatic, false);
+                               : lookup::Fun::mkMethod(d.id, m.name, declParams(m.paramsFrom, m.paramsN), m.c, m.rq, m.isStatic);
     lookup::FunId f = declareFun(key);
     classFns.push(f);
     // [except.spec]/1, /2: `noexcept` makes its exception specification non-throwing
@@ -4080,7 +4080,7 @@ struct Sema {
   // members of one class, correspond: their keys in it are the same function's (AssignInfo.keyIn and Fun.same
   // in Elab.lean, as correspondsIn).
   static bool assignCorresponds(const AssignInfo& b, const AssignInfo& a) {
-    return b.param == a.param && b.move == a.move && lookup::objectCorresponds(b.c, a.c, b.rq, a.rq);
+    return b.param == a.param && lookup::objectCorresponds(b.c, a.c, b.rq, a.rq);
   }
 
   // Overload resolution for `x = y` with `x` of class type, which is `x.operator=(y)`
@@ -4103,11 +4103,7 @@ struct Sema {
   bool selectAssign(const ClassInfo& ci, const R& obj, A& arg, u32& chosen, R& out, const char*& bad) {
     bad = nullptr;
     TypeId xt = types.classT(ci.id);
-    // the implicitly declared move assignment operator of class X takes `X&&` ([class.copy.assign]/4)
-    auto pt = [&](const AssignCand& c) {
-      const AssignInfo& a = assignInfos[c.a];
-      return a.move ? types.ref(false, types.classT(c.cls)) : a.param;
-    };
+    auto pt = [&](const AssignCand& c) { return assignInfos[c.a].param; };
     Vec<u32> ks;
     Vec<overload::Ics> icss;
     for (u32 k = 0, n = assignSetN(ci); k < n; k++) {
@@ -8844,7 +8840,7 @@ struct Sema {
       assignInfos.push(AssignInfo{types.ref(constForm, cty), types.ref(false, cty), false, Access::Public, copyDel, true,
                                   false, false, -1, lookup::FunId{}, copyTriv});
     if (!userCopy && !userCopyAssign && nDtor == 0)
-      assignInfos.push(AssignInfo{cty, types.ref(false, cty), false, Access::Public, moveDel, false, true, false, -1,
+      assignInfos.push(AssignInfo{types.ref(false, cty, true), types.ref(false, cty), false, Access::Public, moveDel, false, true, false, -1,
                                   lookup::FunId{}, moveTriv});
     ci.aN = assignInfos.n - ci.aFrom;
     // [basic.link]/8: the implicitly declared ones are functions of the table too, after those the
@@ -8857,7 +8853,7 @@ struct Sema {
     }
     for (u32 i = implicitA; i < assignInfos.n; i++) {
       AssignInfo& a = assignInfos[i];
-      a.fn = declareFun(lookup::Fun::mkMethod(d.id, Str("operator="), paramsOf(&a.param, 1), false, -1, false, a.move));
+      a.fn = declareFun(lookup::Fun::mkMethod(d.id, Str("operator="), paramsOf(&a.param, 1), false, -1, false));
     }
     // [namespace.udecl]/1, /11: the assignment operators its using-declarators name, not its own: for each, the
     // result of the search for `operator=` in its base class, complete, without those that, considered as

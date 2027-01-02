@@ -269,7 +269,6 @@ struct Fun {
   bool isConst{};
   RefQual refQual{};
   bool isStatic{};
-  bool move{};
   // A function that is not a member: its name and parameter-type-list ([dcl.fct]/5), whether its first declaration gives it C language linkage, which makes its name alone its key in every namespace ([dcl.link]/7), and its target scope, the namespace `ns`, none for the global namespace ([basic.link]/8).
   static Fun mkFree(Str name, Span params, bool cLinkage, NsId ns) {
     Fun x{};
@@ -280,8 +279,8 @@ struct Fun {
     x.ns = ns;
     return x;
   }
-  // A member function of class `cls` other than a constructor or destructor, an assignment operator included: its name, parameter-type-list and object parameter ([basic.scope.scope]/3); `move` for the implicitly declared move assignment operator, whose parameter `X&&` the subset has no type for (its `params` are `[X]`).
-  static Fun mkMethod(ClassId cls, Str name, Span params, bool isConst, RefQual refQual, bool isStatic, bool move) {
+  // A member function of class `cls` other than a constructor or destructor, an assignment operator included: its name, parameter-type-list and object parameter ([basic.scope.scope]/3); the implicitly declared move assignment operator's `params` are `[X&&]` ([class.copy.assign]/5; S91, before `[X]` with a field `move`).
+  static Fun mkMethod(ClassId cls, Str name, Span params, bool isConst, RefQual refQual, bool isStatic) {
     Fun x{};
     x.tag = FunKind::Method;
     x.cls = cls;
@@ -290,7 +289,6 @@ struct Fun {
     x.isConst = isConst;
     x.refQual = refQual;
     x.isStatic = isStatic;
-    x.move = move;
     return x;
   }
   // A constructor of class `cls` ([class.ctor.general]): its parameter-type-list.
@@ -782,8 +780,6 @@ inline void print(FILE* f, const Fun& x, const FunTable& log, const PrintCx& cx)
       printRefQual(f, x.refQual, cx);
       fputs(" isStatic=", f);
       printBool(f, x.isStatic, cx);
-      fputs(" move=", f);
-      printBool(f, x.move, cx);
       return;
     case FunKind::Ctor:
       fputs("ctor", f);

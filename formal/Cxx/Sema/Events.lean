@@ -88,8 +88,8 @@ def NsKey.print : NsKey → String
 inductive Fun where
   /-- A function that is not a member: its name and parameter-type-list ([dcl.fct]/5), whether its first declaration gives it C language linkage, which makes its name alone its key in every namespace ([dcl.link]/7), and its target scope, the namespace `ns`, none for the global namespace ([basic.link]/8) -/
   | free (name : String) (params : List Ty) (cLinkage : Bool) (ns : Option NsId)
-  /-- A member function of class `cls` other than a constructor or destructor, an assignment operator included: its name, parameter-type-list and object parameter ([basic.scope.scope]/3); `move` for the implicitly declared move assignment operator, whose parameter `X&&` the subset has no type for (its `params` are `[X]`) -/
-  | method (cls : ClassId) (name : String) (params : List Ty) (isConst : Bool) (refQual : RefQual) (isStatic : Bool) (move : Bool)
+  /-- A member function of class `cls` other than a constructor or destructor, an assignment operator included: its name, parameter-type-list and object parameter ([basic.scope.scope]/3); the implicitly declared move assignment operator's `params` are `[X&&]` ([class.copy.assign]/5; S91, before `[X]` with a field `move`) -/
+  | method (cls : ClassId) (name : String) (params : List Ty) (isConst : Bool) (refQual : RefQual) (isStatic : Bool)
   /-- A constructor of class `cls` ([class.ctor.general]): its parameter-type-list -/
   | ctor (cls : ClassId) (params : List Ty)
   /-- The destructor of class `cls` ([class.dtor]) -/
@@ -98,7 +98,7 @@ inductive Fun where
 
 def Fun.print : Fun → String
   | .free x_name x_params x_cLinkage x_ns => "free" ++ " name=" ++ printString x_name ++ " params=" ++ (printList printTy) x_params ++ " cLinkage=" ++ printBool x_cLinkage ++ (if x_ns.isNone then "" else " ns=" ++ (printOption printNsId) x_ns)
-  | .method x_cls x_name x_params x_isConst x_refQual x_isStatic x_move => "method" ++ " cls=" ++ printClassId x_cls ++ " name=" ++ printString x_name ++ " params=" ++ (printList printTy) x_params ++ " isConst=" ++ printBool x_isConst ++ " refQual=" ++ printRefQual x_refQual ++ " isStatic=" ++ printBool x_isStatic ++ " move=" ++ printBool x_move
+  | .method x_cls x_name x_params x_isConst x_refQual x_isStatic => "method" ++ " cls=" ++ printClassId x_cls ++ " name=" ++ printString x_name ++ " params=" ++ (printList printTy) x_params ++ " isConst=" ++ printBool x_isConst ++ " refQual=" ++ printRefQual x_refQual ++ " isStatic=" ++ printBool x_isStatic
   | .ctor x_cls x_params => "ctor" ++ " cls=" ++ printClassId x_cls ++ " params=" ++ (printList printTy) x_params
   | .dtor x_cls => "dtor" ++ " cls=" ++ printClassId x_cls
 
