@@ -47,11 +47,11 @@ const char* const kMemberParenInit =
 // The stop for an immediate function ([dcl.constexpr]/2, [expr.const.imm]; immediateFunction in Parser.lean, S51; before
 // S51 every constexpr function stopped).
 const char* const kImmediateFunction = "an immediate function is not in the reference yet";
-// [dcl.fct]/11 (functionReturnsFunction, functionReturnsArray in Parser.lean, S92)
-const char* const kFunctionReturnsFunction = "a function shall not have a return type of type function ([dcl.fct]/11)";
-const char* const kFunctionReturnsArray = "a function shall not have a return type of type array ([dcl.fct]/11)";
-// S92: [dcl.fct]/6, [dcl.fct.default]/3, [dcl.fct]/1 (fnQualifierHere, defaultNotHere, fnConstReturn in Parser.lean)
-const char* const kFnQualifierHere = "a function type with a cv-qualifier-seq or a ref-qualifier shall appear only as a non-static member function's, the one a pointer to member refers to, the top-level one of a function typedef declaration or alias-declaration, or in a template argument ([dcl.fct]/6)";
+// [dcl.fct]/16 (functionReturnsFunction, functionReturnsArray in Parser.lean, S92)
+const char* const kFunctionReturnsFunction = "a function shall not have a return type of type function ([dcl.fct]/16)";
+const char* const kFunctionReturnsArray = "a function shall not have a return type of type array ([dcl.fct]/16)";
+// S92: [dcl.fct]/11, [dcl.fct.default]/3, [dcl.fct]/1 (fnQualifierHere, defaultNotHere, fnConstReturn in Parser.lean)
+const char* const kFnQualifierHere = "a function type with a cv-qualifier-seq or a ref-qualifier shall appear only as a non-static member function's, the one a pointer to member refers to, the top-level one of a function typedef declaration or alias-declaration, or in a template argument ([dcl.fct]/11)";
 const char* const kDefaultNotHere = "a default argument shall be specified only in the parameter-declaration-clause of a function declaration, not within a declarator or abstract-declarator of a parameter-declaration ([dcl.fct.default]/3)";
 // S93 (paramPtrArray, fnTypedefDefinition in Parser.lean)
 const char* const kParamPtrArray = "a parameter of type pointer to or reference to an array is not in the reference yet";
@@ -2389,8 +2389,8 @@ struct Parser {
       if (zero)
         return fail("a parameter of array type with a zero bound in a function declarator of a pointer, reference or array declarator or a type-id is not in the reference yet");
       if (isPunct("=")) return fail(kDefaultNotHere);
-      // [dcl.fct]/2: `void` only as the whole clause `( void )`
-      if (types.isBasic(t, Basic::Void)) return fail("a parameter of type void, other than the parameter-declaration-clause '(void)' ([dcl.fct]/2)");
+      // [dcl.fct]/3: `void` only as the whole clause `( void )`
+      if (types.isBasic(t, Basic::Void)) return fail("a parameter of type void, other than the parameter-declaration-clause '(void)' ([dcl.fct]/3)");
       if (name.n > 0)
         for (u32 j = 0; j < nn; j++)
           if (names[j] == name) return fail("redeclaration of the parameter ([basic.scope.scope]/6)");
@@ -4547,7 +4547,7 @@ struct Parser {
         if (!couldBeParams(pos + 1)) return fail(kMemberParenInit);
         if (alN) return alignNotHere("a function");
         // a member function, [class.mfct]; a constexpr one ([dcl.constexpr]/2, S51)
-        if (unknown) return fail("a function cannot return an array");   // [dcl.fct]/11
+        if (unknown) return fail("a function cannot return an array");   // [dcl.fct]/16
         if (virt && name == Str("operator=")) return fail("a virtual assignment operator is not in the reference yet");
         pos++;
         MethodDef m{};

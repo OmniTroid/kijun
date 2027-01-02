@@ -2913,7 +2913,7 @@ DESIGN.md, build order).
   9.1, 9.2 and 14, DESIGN.md step 5). Probes first (Clang 21.1.8, GCC 16.2.0, both tools, 40 programs): every form stopped, and two
   bugs of earlier steps were found: a call of `main` was accepted ([basic.start.main]/3; now ill-formed, catalogue
   `main-named-by-expression`, Clang and GCC accept it but with -pedantic-errors), and `int (h());` was called ill-formed ("expected
-  ')'"; now a stop, `int (h())(int);` and `int (h())[2];` ill-formed by [dcl.fct]/11). The type (MODEL.md 4's S92 [D], its own
+  ')'"; now a stop, `int (h())(int);` and `int (h())[2];` ill-formed by [dcl.fct]/16). The type (MODEL.md 4's S92 [D], its own
   commit with every snapshot unchanged): `Ty.func r ps cl` with the parameter-type-list after [dcl.fct]/5's adjustments and C
   language linkage (`cl`, [dcl.link]/1: distinct types; catalogue `function-type-language-linkage`: Clang and GCC ignore it;
   CWG1555, NAD); C++ `TyKind::Func` interning its parameters (`Types::params`) and linkage; printed `int(*)(int)`,
@@ -2924,7 +2924,7 @@ DESIGN.md, build order).
   `sizeof`, `alignof`, `typeid`, `alignas` and new-expressions (`ptrFnTypeIdFollows` lifting S47's stop for them); the parameters of
   such a declarator are parsed for the type only (MODEL.md 2.1's S92 [D]: no event); in a linkage-specification the function types
   have C language linkage (`State.cLink`, [I] docs/UNCLEAR.md); ill-formed with the rule: a function returning a function or an
-  array ([dcl.fct]/11), a cv-qualifier-seq or ref-qualifier there ([dcl.fct]/6), a default argument ([dcl.fct.default]/3), a void
+  array ([dcl.fct]/16), a cv-qualifier-seq or ref-qualifier there ([dcl.fct]/11), a default argument ([dcl.fct.default]/3), a void
   parameter; stops: pointers to member functions, a function returning a pointer to function by a parenthesized declarator, a
   const-qualified return type, noexcept. Semantic analysis: a function lvalue is the pointer to the function in the tree
   (`TExpr.fnAddr`, MODEL.md 9.1's S92 [D]), the function-to-pointer conversion `rvalue`'s (Exact Match), `&f`, `*p`, references
@@ -3021,6 +3021,10 @@ DESIGN.md, build order).
   `later-typedef-const-function-type.cpp` lifted (now `fn-const-return-typeid.cpp`, exit 0). Tests: 7 run (`fn-const-return-*.cpp`),
   2 ill-. Proofs: `Formal/ParamAdjust.lean`'s `mangle_const_return`, `func_const_return_ne`, `fnTy_retConst`; `Formal/FuncPtr.lean`,
   `ConstAlias.lean`, `RvalueRef.lean`, `ParamAdjust.lean` restated for the field.
+  Citations corrected in a commit of their own (paragraphs counted with `para.py` in the tracked draft): a function returning a
+  function or an array is [dcl.fct]/16, not /11 (the messages `functionReturnsFunction`, `functionReturnsArray`, since S92, and
+  comments since the first commit); a cv-qualifier-seq or ref-qualifier of a function type [dcl.fct]/11, not /6 (`fnQualifierHere`,
+  S92); a `void` parameter [dcl.fct]/3, not /2; the deletion of top-level cv-qualifiers [dcl.fct]/5, not /4 (two tests' comments).
 - Next: first the rest of object representations (waiting on the draft): pointer arithmetic through `char*` and
   `unsigned char*` into an object's representation if the draft settles
   [expr.add]/6 (CWG1701; `later-repr-arithmetic-into-int.cpp`, and with it the bytes of a union beyond its active member and a padding

@@ -10987,7 +10987,7 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
       checkZeroBound env m.params
       m.params.forM fun p => checkTy env p.ty
       match m.ret with
-      | .array .. | .func .. => return ← err env "a function cannot return an array or a function"   -- [dcl.fct]/11
+      | .array .. | .func .. => return ← err env "a function cannot return an array or a function"   -- [dcl.fct]/16
       | _ => pure ()
       if m.params.any (·.ty == .basic .void) then return ← err env "a parameter cannot have type void"
       -- [dcl.fct.def.default]/1: only a special member function is explicitly defaulted
@@ -11331,7 +11331,7 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
         checkTy env p.ty
         checkTy env m.ret
         match m.ret with
-        | .array .. | .func .. => return ← err env "a function cannot return an array or a function"   -- [dcl.fct]/11
+        | .array .. | .func .. => return ← err env "a function cannot return an array or a function"   -- [dcl.fct]/16
         | _ => pure ()
         if p.ty == .basic .void then return ← err env "a parameter cannot have type void"
         -- [basic.scope.scope]/3, /4, [class.mem.general]/8, as for the other member functions

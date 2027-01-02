@@ -8505,7 +8505,7 @@ struct Sema {
       for (u32 i = 0; i < m.paramsN; i++)
         if (!checkTy(ast.params[m.paramsFrom + i].ty)) { methodInfos.n = mFrom; return false; }
       TyKind rk = types[m.ret].kind;
-      if (rk == TyKind::Array || rk == TyKind::Func) {   // [dcl.fct]/11
+      if (rk == TyKind::Array || rk == TyKind::Func) {   // [dcl.fct]/16
         methodInfos.n = mFrom;
         return err("a function cannot return an array or a function");
       }
@@ -8809,7 +8809,7 @@ struct Sema {
       TypeId pt = ast.params[m.paramsFrom].ty;
       if (!checkZeroBound(m.paramsFrom, m.paramsN) || !checkTy(pt) || !checkTy(m.ret)) return false;
       TyKind rk = types[m.ret].kind;
-      if (rk == TyKind::Array || rk == TyKind::Func) return err("a function cannot return an array or a function");   // [dcl.fct]/11
+      if (rk == TyKind::Array || rk == TyKind::Func) return err("a function cannot return an array or a function");   // [dcl.fct]/16
       if (types.isBasic(pt, Basic::Void)) return err("a parameter cannot have type void");
       // [basic.scope.scope]/3, /4, [class.mem.general]/8, as for the other member functions
       for (u32 j = 0; j < k; j++) {

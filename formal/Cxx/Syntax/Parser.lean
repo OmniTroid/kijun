@@ -1190,9 +1190,9 @@ def afterQualifiers (ts : List Token) : List Token :=
     else ts.drop 1
   else ts
 
-/-- [dcl.fct]/11: the messages for a function declarator whose return type would be a function or an array type. -/
-def functionReturnsFunction : String := "a function shall not have a return type of type function ([dcl.fct]/11)"
-def functionReturnsArray : String := "a function shall not have a return type of type array ([dcl.fct]/11)"
+/-- [dcl.fct]/16: the messages for a function declarator whose return type would be a function or an array type. -/
+def functionReturnsFunction : String := "a function shall not have a return type of type function ([dcl.fct]/16)"
+def functionReturnsArray : String := "a function shall not have a return type of type array ([dcl.fct]/16)"
 
 /-- Whether the tokens begin a ptr-operator ([dcl.decl.general]/4): `*`, `&`, `&&`, or a
 nested-name-specifier followed by `*`. -/
@@ -1225,9 +1225,9 @@ function parameter scope ([basic.scope.param]/1, MODEL.md 2.1's S92 [D]), since 
 it (a default argument there is ill-formed, [dcl.fct.default]/3); two parameters of one name are ill-formed
 ([basic.scope.scope]/6), and a parameter name used again as a later parameter's type name stops. -/
 
-/-- [dcl.fct]/6: the message for a cv-qualifier-seq or ref-qualifier on a function type that is not a member function's. -/
+/-- [dcl.fct]/11: the message for a cv-qualifier-seq or ref-qualifier on a function type that is not a member function's. -/
 def fnQualifierHere : String :=
-  "a function type with a cv-qualifier-seq or a ref-qualifier shall appear only as a non-static member function's, the one a pointer to member refers to, the top-level one of a function typedef declaration or alias-declaration, or in a template argument ([dcl.fct]/6)"
+  "a function type with a cv-qualifier-seq or a ref-qualifier shall appear only as a non-static member function's, the one a pointer to member refers to, the top-level one of a function typedef declaration or alias-declaration, or in a template argument ([dcl.fct]/11)"
 
 /-- [dcl.fct.default]/3: the message for a default argument in a parameter-declaration-clause that is no function
 declaration's. -/
@@ -1300,8 +1300,8 @@ def fnParams (st : State) : Nat → List String → List Ty → P (List Ty)
       let ((_, t, zero), ts) ← paramAdjust st fuel (t != t1) c t ts
       if zero then fail ts "a parameter of array type with a zero bound in a function declarator of a pointer, reference or array declarator or a type-id is not in the reference yet" else
       if isPunct "=" ts then fail ts defaultNotHere else
-      -- [dcl.fct]/2: `void` only as the whole clause `( void )`
-      if t == .basic .void then fail ts "a parameter of type void, other than the parameter-declaration-clause '(void)' ([dcl.fct]/2)" else
+      -- [dcl.fct]/3: `void` only as the whole clause `( void )`
+      if t == .basic .void then fail ts "a parameter of type void, other than the parameter-declaration-clause '(void)' ([dcl.fct]/3)" else
       -- [basic.scope.scope]/6: two parameters of one name in the function parameter scope
       if name != "" && names.contains name then fail ts s!"redeclaration of the parameter '{name}' ([basic.scope.scope]/6)" else
       if isPunct "..." ts then fail ts "a variadic function is not in the reference yet" else
@@ -1357,7 +1357,7 @@ termination_by (fuel, 3)
 /-- S92, [dcl.fct]/1: the parameters-and-qualifiers at `(` after a noptr declarator of a function type returning `r`, in a
 declarator that is no function's own (a pointer, reference or array declarator, or a type-id): the function type, C's
 language linkage in a linkage-specification ([dcl.link]/5, `State.cLink`); a cv-qualifier-seq or ref-qualifier ill-formed
-(/6), a noexcept-specifier and a trailing-return-type stopping. -/
+(/11), a noexcept-specifier and a trailing-return-type stopping. -/
 def fnSuffix (st : State) (fuel : Nat) (r : Ty) (rc : Bool := false) : P Ty := fun ts => do
   let (_, ts) ← expect "(" ts
   let (ps, ts) ← fnParams st fuel [] [] ts
@@ -1370,7 +1370,7 @@ termination_by (fuel, 1)
 /-- S92: `( ptr-operators declarator-id-or-nothing ) parameters-and-qualifiers` after a decl-specifier-seq and ptr-operators
 giving `c`, `t`: a pointer or reference to a function type returning `t`, with the pointer's own const and the name (`""` for
 an abstract declarator) and the tokens after it; none where the tokens have another shape (the caller parses them as before).
-A function returning a function or an array ([dcl.fct]/11) is ill-formed. -/
+A function returning a function or an array ([dcl.fct]/16) is ill-formed. -/
 def ptrFnInner (st : State) (fuel : Nat) (c : Bool) (t : Ty) (ts : List Token) :
     Option (Except Err ((Bool × Ty) × String × List Token)) :=
   if !(isPunct "(" ts && startsPtrOp (ts.drop 1)) then none else
@@ -3418,7 +3418,7 @@ def memberDeclarators (st : State) (cid : Lookup.ClassId) (fuel : Nat) (c : Bool
       if !couldBeParams st (ts.drop 1) then fail ts memberParenInit else
       if !al.isEmpty then fail ts (alignNotHere "a function") else
       -- a member function, [class.mfct]; a constexpr one ([dcl.constexpr]/2, S51)
-      if unknown then fail ts "a function cannot return an array" else   -- [dcl.fct]/11
+      if unknown then fail ts "a function cannot return an array" else   -- [dcl.fct]/16
       if virt && n == "operator=" then fail ts "a virtual assignment operator is not in the reference yet" else
       let ((ps, st, psc), ts) ← paramClause st false (ts.drop 1)
       let (cq, rq, ts) ← cvQualifiers ts true
