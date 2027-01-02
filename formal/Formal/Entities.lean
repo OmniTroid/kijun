@@ -959,14 +959,14 @@ theorem foldl_bindAnon (u : Elab.ClassInfo) (id : VarId) (g : Bool) :
       (∀ i ∈ done, ∃ v, env.entity i = some v ∧ v.var = some id ∧ v.global = g) →
       ∀ i ∈ done ++ l.map (·.2), ∃ v,
         (l.foldl (fun env (x : (Elab.MemberInfo × Nat) × Nat) =>
-          env.bind (some x.2) { var := some id, const := x.1.1.const, ty := x.1.1.ty, global := g, level := env.level,
+          env.bind (some x.2) { var := some id, const := x.1.1.const, ty := x.1.1.ty, global := g, level := env.level, tryLevel := env.tryLevel,
                                 bit := x.1.1.width, anonOf := some (u.id, x.1.2) }) env).entity i = some v ∧
           v.var = some id ∧ v.global = g
   | [], env, done, h => by simpa using h
   | x :: xs, env, done, h => by
     intro i hi
     have := foldl_bindAnon u id g xs
-      (env.bind (some x.2) { var := some id, const := x.1.1.const, ty := x.1.1.ty, global := g, level := env.level,
+      (env.bind (some x.2) { var := some id, const := x.1.1.const, ty := x.1.1.ty, global := g, level := env.level, tryLevel := env.tryLevel,
                              bit := x.1.1.width, anonOf := some (u.id, x.1.2) }) (done ++ [x.2]) (by
         intro j hj
         simp only [Elab.Env.entity, Elab.Env.bind, List.lookup_cons]

@@ -548,6 +548,8 @@ struct VarInfo {
   ClassId memberOf{};
   bool method = false;
   u32 level = 0;               // the function nesting of an automatic variable ([basic.def.odr]/10)
+  // S91: the number of try-blocks whose compound-statements enclose its declaration (VarInfo.tryLevel)
+  u32 tryLevel = 0;
   u32 bit = 0xffffffffu;       // a data member that is a bit-field of this width ([class.bit]/1)
   // A member of an anonymous union ([class.union.anon]/1): the union and the member's index in it;
   // for a member of an anonymous union variable, `var` is that variable, and for a member of an
@@ -1183,6 +1185,7 @@ struct Sema {
   // function, and of the member function a local class is in ([class.access.general]/2).
   Vec<ClassId> access;
   u32 level = 0;                          // function nesting: 0 at namespace scope
+  u32 tryLevel = 0;   // S91: the try-blocks whose compound-statements enclose the point (Env.tryLevel)
   // The function whose body is being analyzed (Env.fnHere), and the local entities analyzed so far, in
   // the order of their declarations (Env.locals).
   lookup::FunId fnHere{};
@@ -1355,6 +1358,24 @@ struct Sema {
   const VarInfo* entity(u32 id) const { return id < entityOf.n && entityOf[id] != NONE ? &entities[entityOf[id]] : nullptr; }
   // The entity a name denotes: that of the first declaration of its lookup set that declares one,
   // as named in the naming class of a member found in the scope of a class (Env.bound).
+  // [expr.prim.id.unqual]/15 (S54; moveEligible in Elab.lean): the operand `rx` of a return statement (S91: or of a
+  // throw-expression, checked by the caller) that is an id-expression designating a variable with automatic storage duration
+  // that is an object, or (S90) an rvalue reference to an object type, is move-eligible, an xvalue
+  void moveEligible(const Expr& rx, R& r) {
+    bool movable = rx.kind == EKind::Ident && prog.exprs[r.e].kind == TK::Var && !prog.exprs[r.e].flag &&
+                   prog.exprs[r.e].obj.var.v != NONE;
+    if (rx.kind == EKind::Ident && prog.exprs[r.e].kind == TK::RefGlv) {
+      const TExpr& ld = prog.exprs[prog.exprs[r.e].a];
+      VarInfo bv;
+      if (ld.kind == TK::Load && prog.exprs[ld.a].kind == TK::Var && !prog.exprs[ld.a].flag &&
+          prog.exprs[ld.a].obj.var.v != NONE && bound(rx.ref, bv) && types.isRvalueRef(bv.ty))
+        movable = true;
+    }
+    if (movable && r.lvalue) {
+      r.lvalue = false;
+      r.xv = true;
+    }
+  }
   bool bound(u32 ref, VarInfo& out) const {
     if (ref == NONE) return false;
     const Ref& r = ast.refs[ref];
@@ -6036,6 +6057,13 @@ struct Sema {
         }
         R r;
         if (!expr(x.a, r)) return false;
+        // S91, [expr.prim.id.unqual]/15 (Env.throwMovable in Elab.lean): an id-expression naming a variable declared with no
+        // try-block's compound-statement between its declaration and the throw-expression is move-eligible
+        {
+          const Expr& ax = ast.exprs[x.a];
+          VarInfo bv;
+          if (ax.kind == EKind::Ident && bound(ax.ref, bv) && !bv.global && bv.tryLevel == tryLevel) moveEligible(ax, r);
+        }
         return throwOf(r, out);
       }
       case EKind::DynamicCast: {
@@ -12307,6 +12335,7 @@ struct Sema {
     for (u32 j = 0; j < u.n && j < d.anonN; j++) {
       VarInfo v{mem(u, j).name, vid, mem(u, j).c, mem(u, j).ty, global, scope};
       v.level = level;
+      v.tryLevel = tryLevel;
       v.bit = mem(u, j).width;
       v.anonUnion = u.id;
       v.anonIdx = j;
@@ -13023,6 +13052,7 @@ struct Sema {
     objTypes.push(ObjTy{Obj::ofVar(id), ty});
     VarInfo v{name, id, c, ty, global, scope};
     v.level = level;
+    v.tryLevel = tryLevel;
     bind(eid, v);
     return true;
   }
@@ -17300,22 +17330,7 @@ struct Sema {
           }
         } else {
           if (!expr(x.e, r)) return false;
-          // [expr.prim.id.unqual]/15 (S54; moveEligible in Elab.lean): an id-expression designating a variable with
-          // automatic storage duration that is an object, or (S90) an rvalue reference to an object type, is
-          // move-eligible, an xvalue
-          bool movable = rx.kind == EKind::Ident && prog.exprs[r.e].kind == TK::Var && !prog.exprs[r.e].flag &&
-                         prog.exprs[r.e].obj.var.v != NONE;
-          if (rx.kind == EKind::Ident && prog.exprs[r.e].kind == TK::RefGlv) {
-            const TExpr& ld = prog.exprs[prog.exprs[r.e].a];
-            VarInfo bv;
-            if (ld.kind == TK::Load && prog.exprs[ld.a].kind == TK::Var && !prog.exprs[ld.a].flag &&
-                prog.exprs[ld.a].obj.var.v != NONE && bound(rx.ref, bv) && types.isRvalueRef(bv.ty))
-              movable = true;
-          }
-          if (movable && r.lvalue) {
-            r.lvalue = false;
-            r.xv = true;
-          }
+          moveEligible(rx, r);
           if (!ref && !dtorCheck(retTy)) return false;   // [stmt.return]/3
           if (ref ? !bindRef(retTy, r, RefUse::Returned, v, unused) : !convertTo(retTy, r, v)) return false;
           if (!ref && bindsTemp(retTy, v)) return err("a return statement binds a reference to a temporary");   // [stmt.return]/6
@@ -17401,7 +17416,9 @@ struct Sema {
     inSwitch = false;
     scope++;
     Vec<u32> ids;
+    tryLevel++;   // S91: the block scope of a try-block ([expr.prim.id.unqual]/15)
     bool good = stmts(x.listFrom, x.listN, ids);
+    tryLevel--;
     popScope(saved);
     initSinceSwitch = savedInit;
     // [except.handle]/5: a `...` handler is the last of its try block

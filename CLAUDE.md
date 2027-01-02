@@ -2901,6 +2901,12 @@ DESIGN.md, build order).
   proof hold. docs/UNCLEAR.md: new, the anonymous union entry (`tests/unclear/class-copy-ctor-10-anonymous-union.{1,...,4}.cpp`);
   rechecked 2027-01-02 (revision 121c, issues up to CWG3270, no change, compilers unchanged): CWG3024, [expr.add]/6 (CWG1701),
   [expr.assign]/2 (P1839), CWG3139, the partly reused and ended-storage entries, S89's two entries, CWG1634 (MODEL.md).
+  Then S54's found-not-fixed, which move constructors made observable (its own commit): the operand of a throw-expression that
+  is an id-expression naming a local or a parameter is move-eligible where no try-block's compound-statement lies between
+  the declaration and the throw-expression ([expr.prim.id.unqual]/15; `Env.throwMovable`, `Env.tryLevel`, `VarInfo.tryLevel`;
+  C++ `tryLevel`, `moveEligible` shared with the return statement), so `S s; throw s;` moves where it copied
+  (`move-ctor-throw-local.cpp`, `ill-throw-local-nonconst-copy.cpp`; `throwMovable_not_ident`, `throwMovable_try`); no earlier
+  outcome changed.
 - Next: first the rest of object representations (waiting on the draft): pointer arithmetic through `char*` and
   `unsigned char*` into an object's representation if the draft settles
   [expr.add]/6 (CWG1701; `later-repr-arithmetic-into-int.cpp`, and with it the bytes of a union beyond its active member and a padding
@@ -2918,10 +2924,8 @@ DESIGN.md, build order).
   (`later-repr-read-record-*.cpp`, `later-repr-read-padding-folded-polymorphic.cpp`); and, if another stop needs it, a reason on each
   not-known padding range (S84 gave one to the wide bit-field's; S87's old member's bytes beyond the new one have the generic message,
   `later-union-pad-old-member-beyond-new.cpp`, the ended-storage question); the address of a deleted
-  function with pointers to functions; then move-eligible operands of throw-expressions ([expr.prim.id.unqual]/15 with its
-  try-block condition, which needs the variable's block depth; S54's found, not fixed: `throw s;` for a local `s` copies by the
-  copy constructor today, where the draft moves), with the anonymous union's implicit special members if a Core issue settles
-  docs/UNCLEAR.md's entry; then
+  function with pointers to functions; then the anonymous union's implicit special members if a Core issue settles
+  docs/UNCLEAR.md's [class.copy.ctor]/10 entry; then
   what of S70's stops S76 leaves: an object the maximal array would end beyond its first element and unions among the objects a creation ends
   (`later-operator-new-non-allocating-beyond-first-element.cpp`, `-union-member`), if a sound rule appears; a past-the-end argument beyond
   the complete object (`later-operator-new-non-allocating-past-end-beyond-object.cpp`); then S69's (a region beyond the complete object,

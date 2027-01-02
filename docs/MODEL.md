@@ -7189,9 +7189,13 @@ and `Env.inClass` in `formal/Cxx/Sema/Elab.lean`):
   whose only copy constructor takes `S&` (`moveEligible`, C++ in the return statement; a move-eligible variable roots no
   temporary, so `const int& f() { int x = 1; return x; }` binds directly, `bindRefOf`'s xvalue case now asking `boundTemp`
   as its lvalue case does; `ill-return-move-eligible-*.cpp`, `return-move-eligible.cpp`; `ub-dangling-local.cpp`, which
-  relied on it, returns through a reference local now; `Formal/MoveEligible.lean`). [I] A throw-expression's operand is
-  not yet treated as move-eligible (the try-block condition of /15 needs the variable's block depth; CLAUDE.md "Next");
-  [except.throw]/5's check from a const lvalue already makes the `S(S&)` case ill-formed there. In constant evaluation both
+  relied on it, returns through a reference local now; `Formal/MoveEligible.lean`). Until S91 a throw-expression's operand
+  was not treated as move-eligible (the try-block condition of /15 needs the variable's block depth); since S91 it is where no
+  try-block's compound-statement lies between the variable's declaration and the throw-expression (`Env.throwMovable` with
+  `Env.tryLevel` and `VarInfo.tryLevel`, the try-blocks enclosing the point and the declaration; C++ `tryLevel`; a handler's
+  block scope is no try-block's), so `S s; throw s;` moves where it copied, a bug S91's probes showed once move constructors
+  entered the subset (`move-ctor-throw-local.cpp`; Clang and GCC move); no earlier program's outcome changed.
+  [except.throw]/5's check from a const lvalue already made the `S(S&)` case ill-formed there. In constant evaluation both
   accept a dangling reference result bound and never read, passed on, its address compared with itself and with
   `nullptr`, and reject a read of it and a constexpr reference bound to it, as the draft does; both accept an indirection
   through a dangling pointer whose lvalue is only bound, which the draft makes undefined ([basic.compound]/6; catalogue

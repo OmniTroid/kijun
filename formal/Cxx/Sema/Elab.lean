@@ -1186,6 +1186,9 @@ structure VarInfo where
   method : Bool := false
   /-- The function nesting level of a variable with automatic storage ([basic.def.odr]/10). -/
   level : Nat := 0
+  /-- S91: the number of try-blocks whose compound-statements enclose its declaration (`Env.tryLevel` there), for
+  [expr.prim.id.unqual]/15's throw-expressions. -/
+  tryLevel : Nat := 0
   /-- A data member that is a bit-field of this width ([class.bit]/1). -/
   bit : Option Nat := none
   /-- A member of an anonymous union ([class.union.anon]/1): the union and the member's index in it;
@@ -1919,6 +1922,9 @@ structure Env where
   access : List ClassId := []
   /-- Function nesting: 0 at namespace scope, one more in each function body. -/
   level : Nat := 0
+  /-- S91: the number of try-blocks whose compound-statements enclose the point ([expr.prim.id.unqual]/15: a variable
+  declared at a smaller number has the block scope of a try-block between it and a throw-expression here). -/
+  tryLevel : Nat := 0
   /-- The function whose body is being analyzed, by its `FunId` (MODEL.md 3): the innermost one, a
   member function of a local class's body included. -/
   fnHere : Option Lookup.FunId := none
@@ -2063,7 +2069,7 @@ event that declares its name (`ids`, in the order of the members) to the anonymo
 with static storage duration if `global`. -/
 def Env.bindAnon (env : Env) (u : ClassInfo) (ids : List Nat) (id : VarId) (global : Bool) : Env :=
   (u.members.zipIdx.zip ids).foldl (fun env ((um, j), i) =>
-    env.bind (some i) { var := some id, const := um.const, ty := um.ty, global := global, level := env.level,
+    env.bind (some i) { var := some id, const := um.const, ty := um.ty, global := global, level := env.level, tryLevel := env.tryLevel,
                         bit := um.width, anonOf := some (u.id, j) }) env
 
 /-- The entity of the declaration with event `i`, if it declares one semantic analysis binds names
@@ -2264,6 +2270,37 @@ def implicitCopyCtorDeleted : String :=
   "the implicitly declared copy constructor of a class that declares a move constructor or move assignment operator is defined as deleted ([class.copy.ctor]/6)"
 def implicitCopyAssignDeleted : String :=
   "the implicitly declared copy assignment operator of a class that declares a move constructor or move assignment operator is defined as deleted ([class.copy.assign]/2)"
+
+/-- [expr.prim.id.unqual]/15 (S54): the (possibly parenthesized) operand of a return statement that is an id-expression
+designating an implicitly movable entity, "a variable with automatic storage duration that is either a non-volatile
+object or an rvalue reference to a non-volatile object type" (a local or a parameter of the function, `TExpr.var` without
+static storage duration, or since S90 such a variable of rvalue reference type, `rvLocal`, whose glvalue is the
+`refGlv` of its cell; the subset has no volatile, no lambdas or coroutines, so every intervening scope is a block scope),
+is move-eligible: an xvalue.
+Before S54 an lvalue, a bug: `int& f() { int x = 1; return x; }` was accepted (a non-const lvalue reference does not bind
+to an xvalue, [dcl.init.ref]/5), and so was `S f() { S s; return s; }` for a class whose copy constructor takes `S&`.
+S91: a throw-expression's operand too, where no try-block's block scope intervenes (`Env.throwMovable`). -/
+def moveEligible (e : Expr) (r : R) (rvLocal : Bool := false) : R :=
+  match e, r.e with
+  | .ident .., .var (.var _) false => if r.cat == .lvalue then { r with cat := .xvalue } else r
+  | .ident .., .refGlv (.load _ (.var (.var _) false)) => if rvLocal && r.cat == .lvalue then { r with cat := .xvalue } else r
+  | _, _ => r
+
+/-- S91, [expr.prim.id.unqual]/15 for a throw-expression: whether the operand is an id-expression naming a variable
+declared with no try-block's compound-statement between its declaration and the throw-expression (`VarInfo.tryLevel`,
+`Env.tryLevel`: the scopes of the subset are block scopes, and a handler's is not a try-block's); `moveEligible` checks the
+rest. Until S91 a throw-expression's operand was never move-eligible, a bug S54 found and left (`throw s;` copied). -/
+def Env.throwMovable (env : Env) (e : Expr) : Bool :=
+  match e with
+  | .ident _ ref => (env.bound ref).any fun v => !v.global && v.tryLevel == env.tryLevel
+  | _ => false
+
+/-- S90: whether the expression is an id-expression naming a variable of rvalue reference type (`moveEligible`). -/
+def Env.namesRvalueRef (env : Env) (e : Expr) : Bool :=
+  match e with
+  | .ident _ ref => (env.bound ref).any fun v => match v.ty with | .ref _ _ true => true | _ => false
+  | _ => false
+
 
 /-- S86: [dcl.fct.def.delete]/2: a call that selects a deleted function that is not a member is ill-formed (in an unevaluated operand
 too, its note); one that selects another is not affected, whatever else the overload set holds. -/
@@ -7003,7 +7040,10 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
     -- [expr.throw]/3: rethrow the currently handled exception
     | .throw none => .ok { e := .rethrow, ty := .basic .void, cat := .prvalue }
     | .throw (some a) => do
+      -- S91, [expr.prim.id.unqual]/15: an operand that is an id-expression designating an implicitly movable entity,
+      -- with no try-block's block scope between its declaration and the throw-expression, is move-eligible, an xvalue
       let r ← elabExpr fuel env a
+      let r := if env.throwMovable a then moveEligible a r (env.namesRvalueRef a) else r
       -- [expr.throw]/2: the array-to-pointer conversion of the operand (the subset has no
       -- function-to-pointer conversion); the type of the exception object, without top-level
       -- cv-qualifiers, which `Ty` does not carry at the top
@@ -8857,28 +8897,6 @@ def countInit (fuel : Nat) (env : Env) (et : Ty) (cs : List Init) (k : Nat) : Ex
       if rest.length == cs.length then pure k else countInit fuel env et rest (k + 1)
 
 
-/-- [expr.prim.id.unqual]/15 (S54): the (possibly parenthesized) operand of a return statement that is an id-expression
-designating an implicitly movable entity, "a variable with automatic storage duration that is either a non-volatile
-object or an rvalue reference to a non-volatile object type" (a local or a parameter of the function, `TExpr.var` without
-static storage duration, or since S90 such a variable of rvalue reference type, `rvLocal`, whose glvalue is the
-`refGlv` of its cell; the subset has no volatile, no lambdas or coroutines, so every intervening scope is a block scope),
-is move-eligible: an xvalue.
-Before S54 an lvalue, a bug: `int& f() { int x = 1; return x; }` was accepted (a non-const lvalue reference does not bind
-to an xvalue, [dcl.init.ref]/5), and so was `S f() { S s; return s; }` for a class whose copy constructor takes `S&`.
-[I] A throw-expression's operand, also move-eligible where no try-block's scope intervenes, is not yet treated so
-(CLAUDE.md "Next"). -/
-def moveEligible (e : Expr) (r : R) (rvLocal : Bool := false) : R :=
-  match e, r.e with
-  | .ident .., .var (.var _) false => if r.cat == .lvalue then { r with cat := .xvalue } else r
-  | .ident .., .refGlv (.load _ (.var (.var _) false)) => if rvLocal && r.cat == .lvalue then { r with cat := .xvalue } else r
-  | _, _ => r
-
-/-- S90: whether the expression is an id-expression naming a variable of rvalue reference type (`moveEligible`). -/
-def Env.namesRvalueRef (env : Env) (e : Expr) : Bool :=
-  match e with
-  | .ident _ ref => (env.bound ref).any fun v => match v.ty with | .ref _ _ true => true | _ => false
-  | _ => false
-
 /-- The case and default labels of a switch body, not entering nested switches
 ([stmt.switch]/4). -/
 def labels : Stmt → List Expr × Nat
@@ -8915,7 +8933,7 @@ def declare (env : Env) (id : Option Nat) (prior : Ref) (name : String) (c : Boo
     let (env, x) := env.declareVar key
     -- [namespace.udecl]/10
     if env.usingConflicts prior.via (.var (some x)) then err env (Lookup.usingConflictMessage name) else
-    let v : VarInfo := { var := some x, const := c, ty := ty, global := global, level := env.level }
+    let v : VarInfo := { var := some x, const := c, ty := ty, global := global, level := env.level, tryLevel := env.tryLevel }
     -- its type, for constant evaluation of addresses into it (`Consts.types`)
     let env := { env with consts := { env.consts with types := (.var x, ty) :: env.consts.types } }
     .ok (env.bind id v, x)
@@ -12190,7 +12208,8 @@ def elabStmt (fuel : Nat) (env : Env) : Stmt → Except Err (Env × TStmt)
       -- switch statement in them; `break`, `continue` and `return` may leave them
       let limit (e : Env) : Env := { e with depth := env.depth + 1, switchTy := none, switchEnum := none,
                                             limited := env.limited || env.switchTy.isSome }
-      let (e1, tb) ← elabBlock fuel (limit env) body []
+      -- S91: its compound-statement is the block scope of a try-block ([expr.prim.id.unqual]/15)
+      let (e1, tb) ← elabBlock fuel { limit env with tryLevel := env.tryLevel + 1 } body []
       let env := env.after e1
       -- [except.handle]/5: a `...` handler is the last of its try block
       if hs.dropLast.any (·.decl.isNone) then

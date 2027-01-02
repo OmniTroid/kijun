@@ -16,6 +16,8 @@ import Cxx.Eval.Const
   resolution selects is a candidate, so never such a deleted defaulted move constructor.
 - `compareScs_rvalue_class_better`, `betterFunction_move_copy`: for an xvalue of class `X`, binding `X&&` is better than
   binding `const X&` ([over.ics.rank]/3.2.3), so `X(X&&)` beats `X(const X&)`.
+- `throwMovable_not_ident`, `throwMovable_try`: a throw-expression's operand is move-eligible only as an id-expression, and
+  not with a try-block's compound-statement between the variable's declaration and it ([expr.prim.id.unqual]/15).
 - `copyFrom_inlined`: a selected constructor performed without a definition (a trivial one, `CtorInfo.inlined`: the
   implicit move constructor where /12 makes it trivial, as the trivial copy constructor) copies the cells of the glvalue. -/
 namespace Cxx
@@ -196,6 +198,18 @@ theorem copyFrom_inlined (env : Env) (id : Lookup.ClassId) (ci : ClassInfo) (r :
   simp only [hci, hr', Bool.false_and, Bool.false_eq_true, ite_false, bind, Except.bind]
   rw [hch]
   simp [hk, hd, ha, hp, hi, hl]
+
+/-- [expr.prim.id.unqual]/15 for a throw-expression (S91): an operand that is not an id-expression is not move-eligible, and
+nor is one naming a variable declared with a try-block's compound-statement between it and the throw-expression. -/
+theorem throwMovable_not_ident (env : Env) (e : Expr) (h : ∀ n r, e ≠ .ident n r) : env.throwMovable e = false := by
+  unfold Env.throwMovable
+  split
+  · rename_i n r; exact absurd rfl (h n r)
+  · rfl
+
+theorem throwMovable_try (env : Env) (n : String) (r : Ref) (v : VarInfo) (hb : env.bound r = some v)
+    (ht : v.tryLevel ≠ env.tryLevel) : env.throwMovable (.ident n r) = false := by
+  simp [Env.throwMovable, hb, ht]
 
 end Elab
 
