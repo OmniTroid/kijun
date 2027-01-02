@@ -1578,6 +1578,11 @@ def catalogue : List Entry := [
     standard := "The implicit copy or move of a union copies its object representation ([class.copy.ctor]/16, [class.copy.assign]/13), so a union copied in a constant evaluation has the source's padding bits, as at run time (S88, MODEL.md 9.1's S88 [D]; S85's [I] on [dcl.constexpr]/4): with `constexpr U mk() { U u; u.i = 1; u.e = E(); return u; }` (`E` empty, the byte of `e` the old member's 1 by S87), a constexpr copy of a constexpr union at block scope (probe 1) and namespace scope (2), a copy within a constexpr function whose result is folded into an automatic (3) and a namespace-scope (4) variable, an assignment into an automatic and a static block variable (5), the memberwise copy of a class with a union member (6), and a by-value parameter returned (7) each have the byte 1. The only way to give a padding bit a nonzero value in a constant evaluation is S87's creation of a member by assignment, so the probes cannot tell this from that entry's departure: they show that none of the copies carries the byte."
     behavior := "Clang 21's constant evaluator gives the byte 0 in every probe (its constant values carry no padding bits: exits 7, 7, 7, 7, 6, 7, 7); GCC 16 keeps the source's byte (exit 8 each), as kijun and both compilers' binaries at run time do."
     switch := none
+    clang := .has probed, gcc := .lacks probed, msvc := .unknown },
+  { id := "reference-to-reference-parenthesized", kind := .extension, rules := ["[dcl.ref]/5", "[dcl.ref]/7", "[dcl.meaning.general]/8"]
+    standard := "There shall be no references to references ([dcl.ref]/5); only a typedef-name or decltype-specifier denoting a reference type gives reference collapsing (/7). In `int& (&r) = i;` the parentheses do not alter the binding ([dcl.meaning.general]/8), so `r` is declared a reference to a reference, which is ill-formed (S90)."
+    behavior := "Clang 21 accepts it without a diagnostic, as if the reference collapsed; GCC 16 rejects it (\"cannot declare reference to 'int&', which is not a typedef or a template type argument\")."
+    switch := none
     clang := .has probed, gcc := .lacks probed, msvc := .unknown }
 ]
 

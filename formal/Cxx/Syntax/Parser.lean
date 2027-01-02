@@ -1060,13 +1060,23 @@ def declSpecs (st : State) (ts : List Token) (ks : List String) (c : Bool) (name
 termination_by ts.length
 decreasing_by all_goals (simp_wf; try simp_all); all_goals omega
 
+/-- [dcl.ref]/7: the type `&` over `c t` creates, `spec` when `t` is the type the decl-specifier-seq gives (a reference type
+there is a typedef-name's, the subset having no decltype-specifier): a typedef-name denoting a reference type `TR` to `T`,
+"an attempt to create the type 'lvalue reference to cv TR' creates the type 'lvalue reference to T'" (reference collapsing;
+the cv-qualifiers ignored, [dcl.ref]/1). A `&` over a reference type a ptr-operator formed is a reference to a reference,
+which `checkTy` rejects ([dcl.ref]/5). -/
+def refOver (spec c : Bool) (t : Ty) : Ty :=
+  match t with
+  | .ref c' u => if spec then .ref c' u else .ref c t
+  | _ => .ref c t
+
 /-- ptr-operator sequence: `*` with optional `const` ([dcl.ptr]) and `&` ([dcl.ref]).
-Returns the type and whether the outermost level is const. -/
-def ptrOps (st : State) (ts : List Token) (c : Bool) (t : Ty) : (Bool × Ty) × List Token :=
+Returns the type and whether the outermost level is const. `spec`: no ptr-operator has been applied yet (`refOver`). -/
+def ptrOps (st : State) (ts : List Token) (c : Bool) (t : Ty) (spec : Bool := true) : (Bool × Ty) × List Token :=
   match _hts : ts with
-  | { tok := .punct "*", .. } :: { tok := .keyword "const", .. } :: rest => ptrOps st rest true (.ptr c t)
-  | { tok := .punct "*", .. } :: rest => ptrOps st rest false (.ptr c t)
-  | { tok := .punct "&", .. } :: rest => ptrOps st rest false (.ref c t)
+  | { tok := .punct "*", .. } :: { tok := .keyword "const", .. } :: rest => ptrOps st rest true (.ptr c t) false
+  | { tok := .punct "*", .. } :: rest => ptrOps st rest false (.ptr c t) false
+  | { tok := .punct "&", .. } :: rest => ptrOps st rest false (refOver spec c t) false
   -- [dcl.mptr]/2: nested-name-specifier `*`, where it designates a class (an inaccessible
   -- member type in it leaves the tokens to fail as a declarator)
   | { tok := .ident _, .. } :: { tok := .punct "::", .. } :: _
@@ -1074,8 +1084,8 @@ def ptrOps (st : State) (ts : List Token) (c : Bool) (t : Ty) : (Bool × Ty) × 
     match nestedName st ts with
     | .ok (some (.ty (.classT id), { tok := .punct "*", .. } :: rest)) =>
       if _h : rest.length < ts.length then
-        if isKw "const" rest then ptrOps st (rest.drop 1) true (.memPtr id c t)
-        else ptrOps st rest false (.memPtr id c t)
+        if isKw "const" rest then ptrOps st (rest.drop 1) true (.memPtr id c t) false
+        else ptrOps st rest false (.memPtr id c t) false
       else ((c, t), ts)
     | _ => ((c, t), ts)
   | _ => ((c, t), ts)
@@ -2099,8 +2109,9 @@ def startsPtrOp : List Token → Bool
 /-- declarator for the subset: pointer operators, a name, array bounds ([dcl.decl]), and
 parentheses around a declarator. The last component says that the outermost bound is omitted
 ([dcl.array]). -/
-def declaratorAN (fuel : Nat) (st : State) (c : Bool) (b : Ty) : P ((String × Bool × Ty × Bool) × List AlignSpec) := fun ts0 =>
-  let ((c, t), ts) := ptrOps st ts0 c b
+def declaratorAN (fuel : Nat) (st : State) (c : Bool) (b : Ty) (spec : Bool := true) : P ((String × Bool × Ty × Bool) × List AlignSpec) := fun ts0 =>
+  let ((c, t), ts) := ptrOps st ts0 c b spec
+  let spec := spec && ts.length == ts0.length
   match fuel, ts with
   | 0, _ => fail ts "declarator too deeply nested"
   -- [dcl.meaning.general]/8: in `T ( D1 )` the declarator-id has the type it has in `T D1`. With a
@@ -2109,7 +2120,7 @@ def declaratorAN (fuel : Nat) (st : State) (c : Bool) (b : Ty) : P ((String × B
   -- the array bounds after them apply to `T` first ([dcl.array]/3), then D1, which fills them
   | fuel + 1, lp@{ tok := .punct "(", .. } :: rest =>
     if startsPtrOp rest then do
-      let (d, after) ← declaratorAN fuel st c t rest
+      let (d, after) ← declaratorAN fuel st c t spec rest
       let (_, after) ← expect ")" after
       if isPunct "[" after || isPunct "(" after then
         fail after "a declarator of a pointer or reference to an array or a function is not in the reference yet"
@@ -2117,7 +2128,7 @@ def declaratorAN (fuel : Nat) (st : State) (c : Bool) (b : Ty) : P ((String × B
     else match group "(" ")" 0 [] (lp :: rest) with
       | .ok (g, after) => do
         let (t', after) ← arraySuffix c t after
-        let (d, left) ← declaratorAN fuel st c t' ((g.drop 1).dropLast)
+        let (d, left) ← declaratorAN fuel st c t' (spec && t' == t) ((g.drop 1).dropLast)
         if !left.isEmpty then fail left "expected ')'" else pure (d, after)
       | .error e => .error e
   | _, _ =>
@@ -2671,14 +2682,14 @@ def specsFirst (ts : List Token) (member : Bool := false) : List Token :=
 with `D` ptr-operators and a declarator-id or such a declarator again, which declares what `D` declares: its const, its
 type and its name, and the tokens after the `)`; none where the parentheses hold anything else (a suffix, an rvalue
 reference) or a type name first ([dcl.ambig.res]/3: a parameter-declaration-clause, `int(C)`). -/
-def parenDeclarator (st : State) : Nat → Bool → Ty → List Token → Option ((Bool × Ty) × String × List Token)
+def parenDeclarator (st : State) (spec : Bool := true) : Nat → Bool → Ty → List Token → Option ((Bool × Ty) × String × List Token)
   | 0, _, _, _ => none
   | fuel + 1, c, t, ts =>
     if !isPunct "(" ts || startsType st (ts.drop 1) then none else
-    let ((c, t), r) := ptrOps st (ts.drop 1) c t
+    let ((c, t), r) := ptrOps st (ts.drop 1) c t spec
     match r with
     | { tok := .ident n, .. } :: { tok := .punct ")", .. } :: rest => some ((c, t), n, rest)
-    | _ => match parenDeclarator st fuel c t r with
+    | _ => match parenDeclarator st (spec && r.length + 1 == ts.length) fuel c t r with
       | some (ct, n, { tok := .punct ")", .. } :: rest) => some (ct, n, rest)
       | _ => none
 
@@ -2701,12 +2712,12 @@ def params (st : State) (fuel : Nat) (acc : List Param) (defaults : Bool) : P (L
     else if (takeSpecs (specsFirst ts)).1 > 0 then fail ts "a function parameter declared 'constexpr', which is not the definition of a variable ([dcl.constexpr]/1)"
     else if (takeSpecs (specsFirst ts)).2.1 > 0 then fail ts "'inline' on the declaration of a function parameter ([dcl.inline]/1)"
     else do
-      let ((c, b), ts) ← declSpecs st ts [] false
-      let ((c, t), ts) := ptrOps st ts c b
+      let ((c, b), ts0) ← declSpecs st ts [] false
+      let ((c, t), ts) := ptrOps st ts0 c b
       if isPunct "&&" ts then fail ts "an rvalue reference is not in the reference yet" else
       -- [dcl.fct]/3, [dcl.meaning.general]: redundant parentheses around the declarator-id and its ptr-operators
       -- (`int(a)`, `M((m))`, `int(*p)`, `int(&r)`) declare what the declarator in them declares
-      let ((c, t), name, ts) := match parenDeclarator st 64 c t ts with
+      let ((c, t), name, ts) := match parenDeclarator st (ts.length == ts0.length) 64 c t ts with
         | some r => r
         | none => match ts with
           | { tok := .ident n, .. } :: rest => ((c, t), n, rest)

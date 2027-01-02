@@ -1880,10 +1880,19 @@ struct Parser {
     return good;
   }
 
-  // ptr-operator sequence: `*` with optional `const` ([dcl.ptr]).
-  // ptr-operator sequence: `*` with optional `const` ([dcl.ptr]) and `&` ([dcl.ref]).
-  void ptrOps(bool& c, TypeId& t) {
-    for (;;) {
+  // [dcl.ref]/7 (refOver in Parser.lean): `&` over `c t`, `spec` when `t` is the decl-specifier-seq's type (a reference
+  // type there is a typedef-name's): reference collapsing gives the lvalue reference to the referenced type, the
+  // cv-qualifiers ignored ([dcl.ref]/1); a `&` over a reference a ptr-operator formed is a reference to a reference,
+  // which checkTy rejects ([dcl.ref]/5).
+  TypeId refOver(bool spec, bool c, TypeId t) {
+    const Type& x = types[t];
+    if (x.kind == TyKind::Ref && spec) return t;
+    return types.ref(c, t);
+  }
+  // ptr-operator sequence: `*` with optional `const` ([dcl.ptr]) and `&` ([dcl.ref]). `spec`: no ptr-operator has been
+  // applied yet (refOver).
+  void ptrOps(bool& c, TypeId& t, bool spec = true) {
+    for (;; spec = false) {
       Nested cls;
       u32 rest;
       // [dcl.mptr]/2: nested-name-specifier `*`, where it designates a class (an inaccessible
@@ -1902,7 +1911,7 @@ struct Parser {
         if (isKw("const")) { c = true; pos++; }
       } else if (isPunct("&")) {
         pos++;
-        t = types.ref(c, t);
+        t = refOver(spec, c, t);
         c = false;
       } else {
         return;
@@ -2238,13 +2247,15 @@ struct Parser {
   // [dcl.fct]/3, [dcl.meaning.general]/3: a parameter's declarator in redundant parentheses at `pos` (parenDeclarator in
   // Parser.lean): `c`, `t` and `name` as the declarator in them declares, `pos` after the `)`; false, nothing changed,
   // where the parentheses hold anything else or a type name first ([dcl.ambig.res]/3).
-  bool parenDeclarator(u32 fuel, bool& c, TypeId& t, Str& name) {
+  bool parenDeclarator(u32 fuel, bool& c, TypeId& t, Str& name, bool spec = true) {
     if (fuel == 0 || !isPunct("(") || startsType(pos + 1)) return false;
     u32 save = pos;
     bool c2 = c;
     TypeId t2 = t;
     pos++;
-    ptrOps(c2, t2);
+    u32 before = pos;
+    ptrOps(c2, t2, spec);
+    spec = spec && pos == before;
     if (isIdent(pos) && isPunct(")", pos + 1)) {
       name = ts[pos].text;
       pos += 2;
@@ -2253,7 +2264,7 @@ struct Parser {
       return true;
     }
     Str n("", 0);
-    if (parenDeclarator(fuel - 1, c2, t2, n) && isPunct(")")) {
+    if (parenDeclarator(fuel - 1, c2, t2, n, spec) && isPunct(")")) {
       pos++;
       name = n;
       c = c2;
@@ -3207,10 +3218,11 @@ struct Parser {
     }
     return true;
   }
-  bool declaratorCore(bool c, TypeId b, Str& name, bool& dc, TypeId& t, bool& unknown, u32 fuel = 64) {
+  bool declaratorCore(bool c, TypeId b, Str& name, bool& dc, TypeId& t, bool& unknown, u32 fuel = 64, bool spec = true) {
     t = b;
     u32 at0 = pos;
-    ptrOps(c, t);
+    ptrOps(c, t, spec);
+    spec = spec && pos == at0;
     // [dcl.meaning.general]/8: in `T ( D1 )` the declarator-id has the type it has in `T D1`. With
     // a ptr-operator in front of D1, an array or function suffix after the parentheses makes a
     // pointer or reference to an array or a function. Without one, the parentheses do not alter
@@ -3220,7 +3232,7 @@ struct Parser {
       if (fuel == 0) return fail("declarator too deeply nested");
       if (startsPtrOp(pos + 1)) {
         pos++;
-        if (!declaratorCore(c, t, name, dc, t, unknown, fuel - 1) || !expect(")")) return false;
+        if (!declaratorCore(c, t, name, dc, t, unknown, fuel - 1, spec) || !expect(")")) return false;
         if (isPunct("[") || isPunct("("))
           return fail("a declarator of a pointer or reference to an array or a function is not in the reference yet");
         return true;
@@ -3232,7 +3244,7 @@ struct Parser {
       if (!arraySuffix(c, outer)) return false;
       u32 after = pos;
       pos = open + 1;
-      if (!declaratorCore(c, outer, name, dc, t, unknown, fuel - 1)) return false;
+      if (!declaratorCore(c, outer, name, dc, t, unknown, fuel - 1, spec && outer == t)) return false;
       if (pos != close) return fail("expected ')'");
       pos = after;
       return true;
@@ -5955,11 +5967,12 @@ struct Parser {
         }
         if (specCount("inline") > 0) { good = fail("'inline' on the declaration of a function parameter ([dcl.inline]/1)"); break; }
         if (!declSpecs(c, t)) { good = false; break; }
+        u32 beforeOps = pos;
         ptrOps(c, t);
         if (isPunct("&&")) { good = fail("an rvalue reference is not in the reference yet"); break; }
         Str name("", 0);
         // [dcl.fct]/3, [dcl.meaning.general]: redundant parentheses around the declarator-id and its ptr-operators
-        if (!parenDeclarator(64, c, t, name) && pos < ts.n && ts[pos].kind == TokKind::Ident) name = ts[pos++].text;
+        if (!parenDeclarator(64, c, t, name, pos == beforeOps) && pos < ts.n && ts[pos].kind == TokKind::Ident) name = ts[pos++].text;
         // S77: after its declarator-id ([dcl.meaning.general]/1)
         if (isKw("alignas")) { good = alignNotHere("a function parameter ([dcl.fct]/2)"); break; }
         // what else a parameter-declaration can have ([dcl.fct]/3, [dcl.fct.default]/1)
