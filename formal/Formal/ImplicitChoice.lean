@@ -28,7 +28,7 @@ theorem implicitLifetimeTy_array (L : Layouts) (c : Bool) (e : Ty) (n : Nat) :
     implicitLifetimeTy L (.array c e n) = true := by
   simp [implicitLifetimeTy, unqual]
 
-theorem implicitLifetimeTy_ref (L : Layouts) (c : Bool) (t : Ty) : implicitLifetimeTy L (.ref c t) = false := by
+theorem implicitLifetimeTy_ref (L : Layouts) (c : Bool) (t : Ty) (rv : Bool) : implicitLifetimeTy L (.ref c t rv) = false := by
   simp [implicitLifetimeTy, unqual]
 
 theorem unbegunPaths_scalar (L : Layouts) (f : Nat) (b : Basic) (hb : b ≠ .void) :

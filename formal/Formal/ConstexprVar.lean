@@ -52,11 +52,11 @@ theorem leadingSpecs_none (starts : List Lex.Token → Bool) (ts : List Lex.Toke
 theorem withSpecs_plain (stat : Bool) (d : VarDecl) :
     withSpecs stat false false d = { d with static := stat, inline := false } := rfl
 
-theorem constexprObj_scalar (d : VarDecl) (h1 : ∀ c t, d.ty ≠ .ref c t) (h2 : ∀ c e n, d.ty ≠ .array c e n) :
+theorem constexprObj_scalar (d : VarDecl) (h1 : ∀ c t rv, d.ty ≠ .ref c t rv) (h2 : ∀ c e n, d.ty ≠ .array c e n) :
     (constexprObj d).const = true ∧ (constexprObj d).ty = d.ty ∧ (constexprObj d).constexpr = true := by
   unfold constexprObj
   split
-  · next c t h => exact absurd h (h1 c t)
+  · next c t rv h => exact absurd h (h1 c t rv)
   · next c e n h => exact absurd h (h2 c e n)
   · exact ⟨rfl, rfl, rfl⟩
 
@@ -66,7 +66,7 @@ theorem constexprObj_array (d : VarDecl) (c : Bool) (e : Ty) (n : Nat) (h : d.ty
   rw [h]
   exact ⟨rfl, rfl⟩
 
-theorem constexprObj_ref (d : VarDecl) (c : Bool) (t : Ty) (h : d.ty = .ref c t) :
+theorem constexprObj_ref (d : VarDecl) (c : Bool) (t : Ty) (rv : Bool) (h : d.ty = .ref c t rv) :
     (constexprObj d).ty = d.ty ∧ (constexprObj d).const = d.const ∧ (constexprObj d).constexpr = true := by
   unfold constexprObj
   rw [h]
@@ -144,7 +144,7 @@ theorem whyNot_call (t : Target) (L : Layouts) (consts : Consts) (nu : Lookup.Va
 theorem whyNot_read (t : Target) (L : Layouts) (consts : Consts) (nu : Lookup.VarId → Bool)
     (uf : Lookup.FunId → Bool → NotConstant) (fuel : Nat) (ty : Ty) (lv : TExpr) (id : Lookup.VarId) (path : List Nat)
     (hp : constPathVar t L consts lv = some (id, path)) (hu : nu id = true)
-    (hr : ∀ c r, consts.types.lookup (.var id) ≠ some (.ref c r)) :
+    (hr : ∀ c r rv, consts.types.lookup (.var id) ≠ some (.ref c r rv)) :
     whyNot t L consts nu uf (fuel + 1) (.load ty lv) = .read := by
   cases h : consts.types.lookup (Obj.var id) with
   | none => simp [whyNot, hp, hu, h]

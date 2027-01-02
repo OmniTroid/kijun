@@ -30,8 +30,9 @@ inductive Ty where
   | ptr : Bool → Ty → Ty
   /-- Array of `n` possibly const-qualified elements. -/
   | array : Bool → Ty → Nat → Ty
-  /-- Lvalue reference to a possibly const-qualified type, [dcl.ref]. -/
-  | ref : Bool → Ty → Ty
+  /-- Reference to a possibly const-qualified type, [dcl.ref]: an lvalue reference, or with `true` last an rvalue
+  reference ([dcl.ref]/2: "Lvalue references and rvalue references are distinct types"; S90, MODEL.md 4's [D]). -/
+  | ref : Bool → Ty → Bool → Ty
   /-- An enumeration, an entity with an ID ([dcl.enum]/5, MODEL.md 3). -/
   | enumT : Lookup.EnumId → Ty
   /-- A class, an entity with an ID ([class.pre]/1, MODEL.md 3). -/
@@ -48,7 +49,7 @@ def Ty.beq : Ty → Ty → Bool
   | .basic a, .basic b => decide (a = b)
   | .ptr c t, .ptr c' t' => c == c' && Ty.beq t t'
   | .array c t n, .array c' t' n' => c == c' && Ty.beq t t' && n == n'
-  | .ref c t, .ref c' t' => c == c' && Ty.beq t t'
+  | .ref c t rv, .ref c' t' rv' => c == c' && Ty.beq t t' && rv == rv'
   | .enumT e, .enumT e' => e == e'
   | .classT k, .classT k' => k == k'
   | .memPtr k c t, .memPtr k' c' t' => k == k' && c == c' && Ty.beq t t'
@@ -67,7 +68,7 @@ theorem Ty.beq_iff : ∀ a b : Ty, Ty.beq a b = true ↔ a = b
   | .basic a, .basic b => by simp [Ty.beq]
   | .ptr c t, .ptr c' t' => by simp [Ty.beq, Ty.beq_iff t t']
   | .array c t n, .array c' t' n' => by simp [Ty.beq, Ty.beq_iff t t', and_assoc]
-  | .ref c t, .ref c' t' => by simp [Ty.beq, Ty.beq_iff t t']
+  | .ref c t rv, .ref c' t' rv' => by simp [Ty.beq, Ty.beq_iff t t', and_assoc]
   | .enumT e, .enumT e' => by simp [Ty.beq]
   | .classT k, .classT k' => by simp [Ty.beq]
   | .memPtr k c t, .memPtr k' c' t' => by simp [Ty.beq, Ty.beq_iff t t', and_assoc]

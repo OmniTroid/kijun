@@ -917,6 +917,10 @@ struct ClassInfo {
   // declared copy constructor's and copy assignment operator's parameters refer to const
   bool outDefaultDeleted = false, outDtorDeleted = false, outCopyDeletedC = false, outCopyDeletedN = false;
   bool copyConst = true, assignConst = true, outAssignDeletedC = false, outAssignDeletedN = false;
+  // S90 (ClassInfo.rvRefMember): a non-static data member of rvalue reference type, of the class or of a subobject's class,
+  // so that the defaulted copy constructor is deleted ([class.copy.ctor]/10) while the implicit move constructor, not
+  // modelled, may not be: a copy from an xvalue stops (copyFrom)
+  bool rvRefMember = false;
   // It has a user-declared constructor ([dcl.init.aggr]/1), and a user-provided default
   // constructor, so value-initialization does not zero it ([dcl.init.general]/9).
   bool userCtors = false, userDefault = false;
@@ -1027,10 +1031,13 @@ struct R {
 // dropped for the other types (prvalueConst in Elab.lean).
 static bool prvalueConst(const Types& types, bool c, TypeId t) { return c && types[t].kind == TyKind::Class; }
 // [expr.call]/15, [expr.type]/2: the result of a call `call` of a function whose return type is `ret`, `rc`
-// its top-level const: an lvalue if `ret` is an lvalue reference type, otherwise a prvalue, `const ret` for a
-// class type (callResult in Elab.lean).
+// its top-level const: an lvalue if `ret` is an lvalue reference type, an xvalue if it is an rvalue reference type
+// (S90), otherwise a prvalue, `const ret` for a class type (callResult in Elab.lean).
 static R callResult(const Types& types, TypeId ret, bool rc, u32 call, u32 deref) {
-  if (types[ret].kind == TyKind::Ref) return R{deref, types[ret].inner, true, types[ret].c, false};
+  if (types[ret].kind == TyKind::Ref) {
+    bool rv = types.isRvalueRef(ret);
+    return R{deref, types[ret].inner, !rv, types[ret].c, false, rv};
+  }
   return R{call, ret, false, prvalueConst(types, rc, ret), false};
 }
 
@@ -1974,7 +1981,7 @@ struct Sema {
       TypeId pt = methodParams[m.paramsFrom];
       bool ok = false;
       overload::Ics ai;
-      bool good = types[pt].kind == TyKind::Ref ? icsRef(types[pt].c, types[pt].inner, oc.a, ok, ai) : icsValue(pt, oc.a, nullptr, ok, ai);
+      bool good = types[pt].kind == TyKind::Ref ? icsRef(types[pt].c, types[pt].inner, oc.a, ok, ai, types.isRvalueRef(pt)) : icsValue(pt, oc.a, nullptr, ok, ai);
       if (!good) return done(false);
       overload::Ics oi;
       bool oviable;
@@ -3205,7 +3212,7 @@ struct Sema {
   // The implicit conversion sequence of `r` to a parameter of type `pt`, a reference or not.
   bool icsArgWith(bool user, TypeId pt, R r, bool& viable, overload::Ics& ics) {
     const Type P = types[pt];
-    if (P.kind == TyKind::Ref) return icsRefWith(user, P.c, P.inner, r, false, viable, ics);
+    if (P.kind == TyKind::Ref) return icsRefWith(user, P.c, P.inner, r, P.bound == 1, viable, ics);
     return icsValueWith(user, pt, r, nullptr, viable, ics);
   }
 
@@ -3377,6 +3384,10 @@ struct Sema {
     if (ch.kind == Choice::None) return err("no constructor of the class can copy this object");
     if (ch.kind == Choice::Ambiguous) return err("the choice of constructor is ambiguous");  // [over.match.best.general]/3
     const CtorInfo c = ctorAt(ci, ch.k);
+    // S90: from an xvalue of a class whose copy constructor an rvalue reference member deletes, the draft's overload
+    // resolution may select the implicit move constructor, which is not modelled (ClassInfo::rvRefMember)
+    if (c.deleted && c.copy && !r.lvalue && ci.rvRefMember)
+      return err("the implicit move constructor of a class whose copy constructor is deleted for a non-static data member of rvalue reference type ([class.copy.ctor]/8, /10) is not in the reference yet");
     if (c.deleted) return err(withReason("the selected constructor is deleted", c.delHas, c.delFrom, c.delN));  // [dcl.fct.def.delete]/2
     if (!ctorAccessOk(ci, c)) return err(ctorAccessMessage(c));
     if (c.paramsN != 1) return err("internal: a copy by a constructor");
@@ -3686,12 +3697,22 @@ struct Sema {
   bool dynCastRef(TypeId to, R r, R& out) {
     static const char* const badT =
         "the type of a dynamic_cast is not a pointer or reference to a complete class type or a pointer to cv void ([expr.dynamic.cast]/1)";
-    static const char* const badV =
+    // S90: for an rvalue reference `v` a glvalue, the result an xvalue (/2)
+    bool rv = types.isRvalueRef(to);
+    const char* const badV = rv ?
+        "the operand of a dynamic_cast to an rvalue reference type is not a glvalue of a complete class type ([expr.dynamic.cast]/2)" :
         "the operand of a dynamic_cast to an lvalue reference type is not an lvalue of a complete class type ([expr.dynamic.cast]/2)";
     TypeId tt = types[to].inner;
     bool tc = types[to].c;
     if (!isClass(tt) || !complete(tt)) return err(badT);
-    if (!isClass(r.ty) || !r.lvalue || r.xv || !complete(r.ty)) return err(badV);
+    // [basic.lval]/7: a prvalue operand is materialized, an xvalue (S90: a glvalue for an rvalue reference), its destructor
+    // potentially invoked ([class.temporary]/1)
+    if (rv && isClass(r.ty) && !r.lvalue && !r.xv && complete(r.ty)) {
+      if (!dtorCheck(r.ty)) return false;
+      r.e = tempOf(r.c, r.ty, r.e);
+      r.xv = true;
+    }
+    if (!isClass(r.ty) || (rv ? !r.lvalue && !r.xv : !r.lvalue || r.xv) || !complete(r.ty)) return err(badV);
     if (r.c && !tc) return err("a dynamic_cast cannot cast away constness ([expr.dynamic.cast]/1)");
     ClassId d = types[r.ty].cls;
     // /3, /4: the implicit conversion of `B& b = d;`
@@ -3702,17 +3723,20 @@ struct Sema {
       prog.exprs[dc].cls = d;
       prog.exprs[dc].flag = true;
       chk.e = un(TK::RefGlv, dc);
+      // the operand converted as an lvalue by the lvalue reference binding
+      chk.lvalue = true;
+      chk.xv = false;
       u32 p, temp;
-      if (!bindRef(to, chk, RefUse::Argument, p, temp, true)) return false;
+      if (!bindRef(types.ref(tc, tt), chk, RefUse::Argument, p, temp, true)) return false;
       // the operand's glvalue converted (its bases), not `*&` of it ([class.temporary]/6, extendRoots)
-      out = R{prog.exprs[p].kind == TK::Addr ? prog.exprs[p].a : un(TK::RefGlv, p), tt, true, tc, false};
+      out = R{prog.exprs[p].kind == TK::Addr ? prog.exprs[p].a : un(TK::RefGlv, p), tt, !rv, tc, false, rv};
       return true;
     }
     if (!polymorphic(d)) return err("the operand of a dynamic_cast is not a glvalue of a polymorphic class type ([expr.dynamic.cast]/5)");
     u32 e = un(TK::DynCastRef, un(TK::Addr, r.e));
     prog.exprs[e].cls = d;
     prog.exprs[e].vcls = types[tt].cls;
-    out = R{un(TK::RefGlv, e), tt, true, tc, false};
+    out = R{un(TK::RefGlv, e), tt, !rv, tc, false, rv};
     return true;
   }
   // Standard conversion of an expression to a type, as in copy-initialization
@@ -4020,13 +4044,13 @@ struct Sema {
     R r;
     bool ics(TypeId pt, bool rv, bool& viable, overload::Ics& out) {
       const Type P = s.types[pt];
-      if (P.kind == TyKind::Ref) return s.icsRef(P.c, P.inner, r, viable, out, rv);
+      if (P.kind == TyKind::Ref) return s.icsRef(P.c, P.inner, r, viable, out, rv || P.bound == 1);
       return s.icsValue(pt, r, nullptr, viable, out);
     }
     bool conv(TypeId pt, bool rv, u32& out) {
       const Type P = s.types[pt];
       u32 unused;
-      if (P.kind == TyKind::Ref) return s.bindRef(s.types.ref(P.c || rv, P.inner), r, RefUse::Argument, out, unused);
+      if (P.kind == TyKind::Ref) return s.bindRef(s.types.ref(P.c || rv, P.inner, P.bound == 1), r, RefUse::Argument, out, unused);
       return s.convertTo(pt, r, out) && s.paramValue(pt, out);
     }
   };
@@ -4039,7 +4063,7 @@ struct Sema {
     bool ics(TypeId pt, bool rv, bool& viable, overload::Ics& out) { return s.icsList(pt, list, viable, out, rv); }
     bool conv(TypeId pt, bool rv, u32& out) {
       const Type P = s.types[pt];
-      return s.listArg(P.kind == TyKind::Ref ? s.types.ref(P.c || rv, P.inner) : pt, list, out);
+      return s.listArg(P.kind == TyKind::Ref ? s.types.ref(P.c || rv, P.inner, P.bound == 1) : pt, list, out);
     }
   };
 
@@ -4412,13 +4436,32 @@ struct Sema {
   // to the referent; when the reference binds to a temporary that must live as long as a
   // variable ([class.temporary]/6), `temp` is the value of that temporary instead.
   // `std`: the conversion for a temporary takes standard conversions only.
-  bool bindRef(TypeId ref, R r, RefUse use, u32& out, u32& temp, bool std = false) {
-    bool c = types[ref].c;
-    TypeId to = types[ref].inner;
-    temp = NONE;
+  // S90, [dcl.init.ref]/5.4 (rvalueRefBlocked in Elab.lean): "Otherwise, T1 shall not be reference-related to T2": the
+  // message for an rvalue reference to `t` that /5.3 does not bind directly to `r`, or null where it binds a temporary
+  // ([I] an rvalue that is a bit-field, as for a reference to const).
+  const char* rvalueRefBlocked(TypeId t, bool compatible, const R& r) {
+    if (!refRelated(t, r.ty)) return nullptr;
+    if (r.lvalue) return "an rvalue reference cannot bind to an lvalue of a reference-related type ([dcl.init.ref]/5.4)";
+    if (r.bit == NONE && !compatible)
+      return "an rvalue reference to a type reference-related to the initializer's but not reference-compatible with it cannot bind to it ([dcl.init.ref]/5.4)";
+    return nullptr;
+  }
+  // The operand of a reference binding (refOperand in Elab.lean): a class prvalue a reference to const binds considered
+  // `cv1 T4`, then converted to the base class subobject the reference binds; an lvalue an rvalue reference is to bind
+  // left as it is (S90).
+  bool refOperand(bool c, TypeId to, bool rv, R& r) {
     refPrvalue(c, r);
+    if (rv && r.lvalue) return true;
     // a class reference-compatible with its derived classes binds to the base class subobject
     if (r.bit == NONE && (c || !r.c || (!r.lvalue && !r.xv)) && !asBase(to, r)) return false;
+    return true;
+  }
+  bool bindRef(TypeId ref, R r, RefUse use, u32& out, u32& temp, bool std = false) {
+    bool c = types[ref].c;
+    bool rv = types.isRvalueRef(ref);
+    TypeId to = types[ref].inner;
+    temp = NONE;
+    if (!refOperand(c, to, rv, r)) return false;
     // reference-compatible ([dcl.init.ref]/4): a pointer to the type converts to a pointer to the
     // referenced type by a qualification conversion ([conv.qual]), the same type with at least the
     // qualification included; [dcl.init.ref]/5.1, /5.3.1: a bit-field is not bound directly, so a
@@ -4432,13 +4475,14 @@ struct Sema {
       return err("a mem-initializer binds a reference member to a temporary");
     };
     bool ownRule = use == RefUse::Returned || use == RefUse::MemInit;
-    if (r.lvalue && compatible) {
+    // [dcl.init.ref]/5.1: an lvalue reference binds an lvalue directly
+    if (!rv && r.lvalue && compatible) {
       // a cast's lvalue that designates a temporary (S43) binds it as an xvalue of it would
       if (ownRule && boundTemp(r.e)) return temporary();
       out = un(TK::Addr, r.e);
       return true;
     }
-    if (!c) return err("a reference to a non-const type cannot bind to this expression");
+    if (!rv && !c) return err("a reference to a non-const type cannot bind to this expression");
     // [dcl.init.ref]/5.3: an xvalue binds directly; it designates a subobject of a temporary, or (S54) a move-eligible
     // variable, which is not one
     if (r.xv && compatible) {
@@ -4446,6 +4490,8 @@ struct Sema {
       out = un(TK::Addr, r.e);
       return true;
     }
+    if (rv)
+      if (const char* m = rvalueRefBlocked(to, compatible, r)) return err(m);
     // the expression is converted to a prvalue of the referenced type, which is materialized
     u32 v;
     if (!(std ? convertStd(to, r, v) : convertTo(to, r, v))) return false;
@@ -4454,11 +4500,12 @@ struct Sema {
         if (!dtorCheck(to)) return false;   // [class.dtor]/14
         temp = v;
         return true;
-      // [dcl.init.ref]/5: the prvalue's type considered `cv1 T4`, a reference to const's: a const object; a reference
-      // member's (S44) the full-expression's until the owner of the aggregate extends it (extendInits)
+      // [dcl.init.ref]/5: the prvalue's type considered `cv1 T4`, the reference's: a const object for a reference to
+      // const (every lvalue reference here), not for an rvalue reference to non-const (S90); a reference member's (S44)
+      // the full-expression's until the owner of the aggregate extends it (extendInits)
       case RefUse::Argument: case RefUse::Cast: case RefUse::Member: {
         if (!dtorCheck(to)) return false;
-        u32 tmp = tempOf(true, to, v);
+        u32 tmp = tempOf(c, to, v);
         out = un(TK::Addr, tmp);
         return true;
       }
@@ -4961,7 +5008,7 @@ struct Sema {
         bool ok = false;
         overload::Ics ics;
         bool good = ast.exprs[a].kind == EKind::Braced ? icsList(pt, ast.exprs[a].a, ok, ics)
-                    : types[pt].kind == TyKind::Ref    ? icsRef(types[pt].c, types[pt].inner, rs[i], ok, ics)
+                    : types[pt].kind == TyKind::Ref    ? icsRef(types[pt].c, types[pt].inner, rs[i], ok, ics, types.isRvalueRef(pt))
                                                        : icsValue(pt, rs[i], nullptr, ok, ics);
         if (!good) return done(false);
         viable = viable && ok;
@@ -5463,6 +5510,7 @@ struct Sema {
             out = r;
             return true;
           }
+          if (r.xv) return err("cannot take the address of an xvalue ([expr.unary.op]/3: the operand of '&' shall be an lvalue)");
           if (!r.lvalue) return err("cannot take the address of an rvalue");
           if (r.bit != NONE) return err("the address of a bit-field");   // [expr.unary.op]/3, [class.bit]/3
           out = R{un(TK::Addr, r.e), types.ptr(r.c, r.ty), false, false, false};
@@ -6040,6 +6088,8 @@ struct Sema {
           if (!checkTy(x.ty)) return false;
           TypeId t = types[x.ty].inner;
           bool rc = types[x.ty].c;
+          // S90: an xvalue for an rvalue reference ([expr.type]/1), its temporary no const object unless to const
+          bool rv = types.isRvalueRef(x.ty);
           const Init& in = ast.inits[x.a];
           if (singleExpr(in)) {
             R r;
@@ -6049,17 +6099,18 @@ struct Sema {
               if (!bindRef(x.ty, r, RefUse::Cast, p, unused)) return false;
               if (prog.exprs[p].kind != TK::Addr) return err("internal: a reference initialized by a braced-init-list");
               u32 e2 = prog.exprs[p].a;
-              bool own = prog.exprs[e2].kind == TK::ConstObj && prog.exprs[prog.exprs[e2].a].kind == TK::Temp;
+              bool own = (prog.exprs[e2].kind == TK::ConstObj && prog.exprs[prog.exprs[e2].a].kind == TK::Temp) ||
+                         prog.exprs[e2].kind == TK::Temp;
               if (own && narrowing(t, r)) return constStop(rvalue(r).e) && err("narrowing conversion in a braced initializer");
-              out = R{e2, t, true, rc, false};
+              out = R{e2, t, !rv, rc, false, rv};
               return true;
             }
           }
-          if (!rc) return err("a reference to a non-const type cannot bind to a temporary");
+          if (!rc && !rv) return err("a reference to a non-const type cannot bind to a temporary");
           if (!dtorCheck(t)) return false;
           u32 v;
           if (!listValue(t, x.a, false, v)) return false;
-          out = R{tempOf(true, t, v), t, true, true, false};
+          out = R{tempOf(rc, t, v), t, !rv, rc, false, rv};
           return true;
         }
         // [expr.type.conv]/2: direct-list-initialization of the result object
@@ -8198,7 +8249,7 @@ struct Sema {
     auto isCopyParams = [&](const MethodDef& m) {
       if (m.paramsN != 1) return false;
       TypeId pt = ast.params[m.paramsFrom].ty;
-      return types[pt].kind == TyKind::Ref && types[pt].inner == cty;
+      return types[pt].kind == TyKind::Ref && types[pt].inner == cty && !types.isRvalueRef(pt);
     };
     u32 nUser = 0;
     for (u32 k = 0; k < d.methodsN; k++) {
@@ -8218,6 +8269,10 @@ struct Sema {
         for (u32 i = 0; same && i < m.paramsN; i++) same = ast.params[o.paramsFrom + i].ty == ast.params[m.paramsFrom + i].ty;
         if (same) return err("a constructor is declared twice");
       }
+      // S90, [class.copy.ctor]/2: a user-declared move constructor changes the implicit declarations (/8,
+      // [class.copy.assign]/4), and the implicit move constructor is not modelled (MODEL.md 14's [I])
+      if (m.paramsN == 1 && types.isRvalueRef(ast.params[m.paramsFrom].ty) && types[ast.params[m.paramsFrom].ty].inner == cty)
+        return err("a move constructor ([class.copy.ctor]/2) is not in the reference yet");
       // [class.copy.ctor]/5: a constructor whose only parameter is of its class type
       if (m.paramsN == 1 && ast.params[m.paramsFrom].ty == cty) return err("a constructor cannot take its own class by value");
       // [dcl.fct.def.default]/1: only a default or copy constructor is defaulted here
@@ -8357,7 +8412,9 @@ struct Sema {
     // is not abstract (pcs in Elab.lean)
     u32 pcsVN = abstract ? 0 : vinitN;
     // assignment operators ([over.assign], [class.copy.assign]): those the class declares
-    auto isCopyParam = [&](TypeId pt) { return pt == cty || (types[pt].kind == TyKind::Ref && types[pt].inner == cty); };
+    auto isCopyParam = [&](TypeId pt) {
+      return pt == cty || (types[pt].kind == TyKind::Ref && types[pt].inner == cty && !types.isRvalueRef(pt));
+    };
     u32 nAssign = 0;
     bool userCopyAssign = false;
     for (u32 k = 0; k < d.methodsN; k++) {
@@ -8371,6 +8428,10 @@ struct Sema {
       TyKind rk = types[m.ret].kind;
       if (rk == TyKind::Array || rk == TyKind::Func) return err("a function cannot return an array or a function");   // [dcl.fct]/11
       if (types.isBasic(pt, Basic::Void)) return err("a parameter cannot have type void");
+      // S90, [class.copy.assign]/3: a user-declared move assignment operator changes the implicit declarations (/4,
+      // [class.copy.ctor]/8)
+      if (types.isRvalueRef(pt) && types[pt].inner == cty)
+        return err("a move assignment operator ([class.copy.assign]/3) is not in the reference yet");
       // [basic.scope.scope]/3, /4, [class.mem.general]/8, as for the other member functions
       for (u32 j = 0; j < k; j++) {
         const MethodDef& o = ast.methods[d.methodsFrom + j];
@@ -8593,6 +8654,14 @@ struct Sema {
     };
     bool membersCopyOk;
     if (!copyOkFor(true, membersCopyOk)) return false;
+    // S90, /10: "for the copy constructor, a non-static data member of rvalue reference type"
+    bool rvMember = false;
+    for (u32 k = 0; k < ms.n; k++) if (!ms[k].base && types.isRvalueRef(ms[k].ty)) rvMember = true;
+    ci.rvRefMember = rvMember;
+    for (u32 k = 0; k < ms.n + pcsVN; k++) {
+      if (k < ms.n && ms[k].virt) continue;
+      if (const ClassInfo* mc = clsOf(scalarOf(k < ms.n ? ms[k].ty : vbaseDecl(k - ms.n).ty)); mc && mc->rvRefMember) ci.rvRefMember = true;
+    }
     // /7: the implicitly declared copy constructor takes `const X&` if each potentially constructed
     // subobject of a class type M (or array thereof) has a copy constructor whose first parameter is
     // of type `const M&`, else `X&`
@@ -8610,12 +8679,12 @@ struct Sema {
     // ([dcl.fct.def.default]/2); otherwise as /10 says for its parameter (copyDeleted)
     auto copyDeleted = [&](bool pc, bool& del) {
       if (pc) {
-        del = !copyConst || !membersCopyOk;
+        del = rvMember || !copyConst || !membersCopyOk;
         return true;
       }
       bool ok;
       if (!copyOkFor(false, ok)) return false;
-      del = !ok;
+      del = rvMember || !ok;
       return true;
     };
     // [class.dtor]/7: a defaulted destructor (implicitly declared or `= default`) is deleted by such a
@@ -8638,7 +8707,7 @@ struct Sema {
     // S86: for explicitly-defaulted definitions outside the class ([dcl.fct.def.default]/5)
     ci.outDefaultDeleted = implicitDefaultDeleted;
     ci.outDtorDeleted = subDtorUnusable || unionDtorDeleted;
-    ci.outCopyDeletedC = !membersCopyOk;
+    ci.outCopyDeletedC = rvMember || !membersCopyOk;
     ci.copyConst = copyConst;
     // [class.virtual]/17: a deleted destructor does not override one that is not, nor the reverse
     for (u32 i = 0; i < bvN; i++)
@@ -8655,7 +8724,7 @@ struct Sema {
       if (m.ctor && !m.defaulted && !m.deleted && m.paramsN == 1 && ast.params[m.paramsFrom].ty == types.ref(false, cty)) {
         bool ok;
         if (!copyOkFor(false, ok)) return false;
-        ci.outCopyDeletedN = !ok;
+        ci.outCopyDeletedN = rvMember || !ok;
         break;
       }
     }
@@ -10138,16 +10207,24 @@ struct Sema {
   // type an lvalue, otherwise a prvalue after the lvalue-to-rvalue, array-to-pointer and function-to-pointer
   // conversions; no other conversion than those of /3 (similar object pointer or pointer to data member types
   // with the same levels: the value unchanged) and /4 (an lvalue to an lvalue reference if pointers convert so:
-  // the same object). Rvalue references are outside the subset.
+  // the same object; S90: a glvalue, or a class prvalue materialized, to an rvalue reference: an xvalue of the same
+  // object).
   bool constCast(TypeId to, R r, R& out) {
     const Type T = types[to];
     if (T.kind == TyKind::Ref) {
-      if (!r.lvalue) return err("a const_cast to an lvalue reference type of an operand that is not an lvalue ([expr.const.cast]/4)");
+      bool rv = T.bound == 1;
+      if (rv && !r.lvalue && !r.xv && isClass(r.ty)) {
+        r.e = tempOf(r.c, r.ty, r.e);
+        r.xv = true;
+      }
+      if (rv && !r.lvalue && !r.xv)
+        return err("a const_cast to an rvalue reference type of a prvalue that is not of a class or array type ([expr.const.cast]/4)");
+      if (!rv && !r.lvalue) return err("a const_cast to an lvalue reference type of an operand that is not an lvalue ([expr.const.cast]/4)");
       if (!overload::constCastable(types, types.ptr(r.c, r.ty), types.ptr(T.c, T.inner)))
         return err("a const_cast to a reference type from an lvalue whose type a const_cast of pointers does not convert to it ([expr.const.cast]/1, /3, /4)");
       // [I] /4 and [class.bit]/3 do not say what the result is for a bit-field (MODEL.md 14)
       if (r.bit != NONE) return err("a const_cast of a bit-field is not in the reference yet");
-      out = R{r.e, T.inner, true, T.c, false};
+      out = R{r.e, T.inner, !rv, T.c, false, rv};
       return true;
     }
     if (T.kind == TyKind::Ptr || T.kind == TyKind::MemPtr) {
@@ -10163,7 +10240,9 @@ struct Sema {
   // (constCastApplies).
   bool constCastApplies(TypeId to, R r) {
     const Type T = types[to];
-    if (T.kind == TyKind::Ref) return r.lvalue && overload::constCastable(types, types.ptr(r.c, r.ty), types.ptr(T.c, T.inner));
+    if (T.kind == TyKind::Ref)
+      return (r.lvalue || (T.bound == 1 && (r.xv || isClass(r.ty)))) &&
+             overload::constCastable(types, types.ptr(r.c, r.ty), types.ptr(T.c, T.inner));
     if (T.kind == TyKind::Ptr || T.kind == TyKind::MemPtr) return overload::constCastable(types, rvalueTy(r), to);
     return false;
   }
@@ -10184,7 +10263,7 @@ struct Sema {
     if (constCastApplies(to, r)) return constCast(to, r, out);
     const Type T = types[to];
     if (T.kind == TyKind::Ref) {
-      TypeId mid = types.ref(T.c || r.c, overload::addConstOf(types, types, T.inner, r.ty));
+      TypeId mid = types.ref(T.c || r.c, overload::addConstOf(types, types, T.inner, r.ty), T.bound == 1);
       if (!staticCast(cstyle, tyc, mid, r, out)) return false;
       // the static_cast binds a temporary of its own or an rvalue: [I] CWG 2878 (staticCast)
       bool own = prog.exprs[out.e].kind == TK::ConstObj && prog.exprs[prog.exprs[out.e].a].kind == TK::Temp;
@@ -10283,6 +10362,9 @@ struct Sema {
     if (types[to].kind == TyKind::Ref) {
       bool c = types[to].c;
       TypeId t = types[to].inner;
+      // [expr.static.cast]/1: an lvalue for an lvalue reference type, an xvalue for an rvalue reference to an object type
+      // (S90)
+      bool rv = types.isRvalueRef(to);
       // [expr.static.cast]/5: otherwise as `T t(E);` for an invented variable `t`, the result `t`: an lvalue
       // designating the object the reference binds, a temporary materialized there (RefUse::Cast: the
       // full-expression's, a const object, [dcl.init.ref]/5) unless it binds directly. [expr.cast]/4: a cast in
@@ -10296,7 +10378,7 @@ struct Sema {
       auto viaTemp = [&](R x) -> bool {
         u32 p = NONE, v = NONE;
         Diag d;
-        if (cstyle && !c) {
+        if (cstyle && !c && !rv) {
           if (attempt([&] { return bindRef(types.ref(true, t), x, RefUse::Cast, p, v); }, d))
             return err("a cast in C-style or functional notation to a reference to a non-const type, as a static_cast to a reference to const followed by a const_cast, of an rvalue or binding a temporary ([expr.cast]/4; CWG 2878) is not in the reference yet");
           if (!isNotYet(d.msg) && (x.lvalue || x.xv)) return reinterp();
@@ -10307,13 +10389,21 @@ struct Sema {
           return false;
         }
         if (prog.exprs[p].kind != TK::Addr) return err("internal: a cast to a reference type");
-        out = R{prog.exprs[p].a, t, true, c, false};
+        out = R{prog.exprs[p].a, t, !rv, c, false, rv};
         return true;
       };
       if (baseSteps(t, r.ty)) {
-        // [expr.static.cast]/2: an lvalue of a base class to a reference to a derived class; an rvalue is not one
-        // (/5's `T t(E)`, a user-defined conversion)
-        if (!r.lvalue) return viaTemp(r);
+        // [expr.static.cast]/2: an lvalue of a base class to a reference to a derived class, and (S90) an xvalue of one to
+        // an rvalue reference to it; a prvalue is not one (/5's `T t(E)`, a user-defined conversion), nor an xvalue to an
+        // lvalue reference
+        // [basic.lval]/7: a class prvalue operand is materialized, an xvalue (S90: observable for an rvalue reference), its
+        // destructor potentially invoked ([class.temporary]/1)
+        if (rv && !r.lvalue && !r.xv) {
+          if (!dtorCheck(r.ty)) return false;
+          r.e = tempOf(r.c, r.ty, r.e);
+          r.xv = true;
+        }
+        if ((!r.lvalue && !r.xv) || (r.xv && !rv)) return viaTemp(r);
         if (r.c && !c) return err("a cast cannot remove const here");
         // /2: not from a virtual base class or a base class of one
         if (View(*this).transitivelyVirtual(types[t].cls, types[r.ty].cls))
@@ -10322,17 +10412,23 @@ struct Sema {
         if (!basePath(types[t].cls, types[r.ty].cls, n)) return false;
         if (!anyAcc && !baseOk(types[r.ty].cls, types[t].cls)) return err("the base class is inaccessible here");
         u32 e = upcast(types.ptr(false, t), n, un(TK::Addr, r.e), TK::DowncastRef);
-        out = R{un(TK::RefGlv, e), t, true, c, false};
+        out = R{un(TK::RefGlv, e), t, !rv, c, false, rv};
         return true;
       }
-      // [expr.static.cast]/4: as `T t(E)`, for a reference bound directly to an lvalue of the
-      // type or of a class derived from it
+      // [expr.static.cast]/5: as `T t(E)`, for a reference bound directly to an lvalue of the type or of a class derived
+      // from it; /3 (S90): an lvalue to an rvalue reference to a type reference-compatible with its type, a bit-field's
+      // value materialized (viaTemp); an xvalue binds an rvalue reference directly by /5
       R b = r;
       refPrvalue(c, b);
       if (!asBase(t, b, anyAcc)) return false;
-      if (b.lvalue && b.ty == t && (c || !b.c) && b.bit == NONE) {
-        out = R{b.e, t, true, c, false};
+      if ((b.lvalue || (rv && b.xv)) && b.ty == t && (c || !b.c) && b.bit == NONE) {
+        out = R{b.e, t, !rv, c, false, rv};
         return true;
+      }
+      if (rv && b.lvalue && b.bit != NONE) {
+        R pv = rvalue(b);
+        pv.bit = NONE;
+        return viaTemp(pv);
       }
       return viaTemp(b);
     }
@@ -12330,8 +12426,9 @@ struct Sema {
       // where the initializer is used
       if (good) good = bindRef(m.ty, r, RefUse::Variable, p, unused);
       if (good) {
-        // through a cast's lvalue that designates a temporary too (S43, boundTemp)
-        temp = unused != NONE || r.xv || boundTemp(r.e);
+        // through a cast's lvalue that designates a temporary too (S43, boundTemp); since S90 an xvalue need not designate
+        // one
+        temp = unused != NONE || boundTemp(r.e);
         if (!temp) out.push(at(Path(), p));
       }
     } else {
@@ -13919,17 +14016,18 @@ struct Sema {
         // is initialized from it, without narrowing
         if (!bindRef(pt, r, RefUse::Argument, out, unused)) return false;
         const TExpr& o = prog.exprs[out];
-        if (o.kind == TK::Addr && prog.exprs[o.a].kind == TK::ConstObj && narrowing(t, r))
+        if (o.kind == TK::Addr && (prog.exprs[o.a].kind == TK::ConstObj || prog.exprs[o.a].kind == TK::Temp) && narrowing(t, r))
           return constStop(rvalue(r).e) && err("narrowing conversion in a braced initializer");
         return true;
       }
     }
-    // [dcl.init.list]/3.10: a prvalue of the referenced type, copy-list-initialized
-    if (!types[pt].c) return err("a reference to a non-const type cannot bind to a temporary");
+    // [dcl.init.list]/3.10: a prvalue of the referenced type, copy-list-initialized (S90: for an rvalue reference to
+    // non-const too, no const object)
+    if (!types[pt].c && !types.isRvalueRef(pt)) return err("a reference to a non-const type cannot bind to a temporary");
     if (!dtorCheck(t)) return false;
     u32 v;
     if (!listValue(t, list, false, v)) return false;
-    u32 tmp = tempOf(true, t, v);
+    u32 tmp = tempOf(types[pt].c, t, v);
     out = un(TK::Addr, tmp);
     return true;
   }
@@ -14008,7 +14106,7 @@ struct Sema {
         u32 a = ast.args[argsFrom + i];
         overload::Ics ics;
         bool good = ast.exprs[a].kind == EKind::Braced ? icsList(pt, ast.exprs[a].a, ok, ics)
-                    : types[pt].kind == TyKind::Ref    ? icsRef(types[pt].c, types[pt].inner, rs[i], ok, ics)
+                    : types[pt].kind == TyKind::Ref    ? icsRef(types[pt].c, types[pt].inner, rs[i], ok, ics, types.isRvalueRef(pt))
                                                        : icsValue(pt, rs[i], nullptr, ok, ics);
         if (!good) return done(false);
         if (ok) icss.push(ics);
@@ -14105,7 +14203,7 @@ struct Sema {
       for (u32 i = 0; ok && i < n; i++) {
         TypeId pt = sig.params[i];
         overload::Ics ics;
-        bool good = types[pt].kind == TyKind::Ref ? icsRef(types[pt].c, types[pt].inner, as[i], ok, ics)
+        bool good = types[pt].kind == TyKind::Ref ? icsRef(types[pt].c, types[pt].inner, as[i], ok, ics, types.isRvalueRef(pt))
                                                   : icsValue(pt, as[i], nullptr, ok, ics);
         if (!good) return done(false);
         if (ok) icss.push(ics);
@@ -14754,7 +14852,7 @@ struct Sema {
       for (u32 i = 0; ok && i < m; i++) {
         TypeId pt = cands[c].ps[i];
         overload::Ics ics;
-        bool good = types[pt].kind == TyKind::Ref ? icsRef(types[pt].c, types[pt].inner, as[i], ok, ics)
+        bool good = types[pt].kind == TyKind::Ref ? icsRef(types[pt].c, types[pt].inner, as[i], ok, ics, types.isRvalueRef(pt))
                                                   : icsValue(pt, as[i], nullptr, ok, ics);
         if (!good) return done(false);
         if (ok) icss.push(ics);
@@ -14955,6 +15053,8 @@ struct Sema {
       // copy-list-initialized from the list (/3.10), which an lvalue reference to non-const cannot
       bool c = P.c;
       TypeId t = P.inner;
+      // S90: an rvalue reference parameter by its type, or by `rv` (the implicit move assignment operator's, S30)
+      rv = rv || P.bound == 1;
       auto temp = [&] {
         if (!c && !rv) return true;
         if (!icsList(t, list, viable, ics, false, user)) return false;
@@ -15117,7 +15217,8 @@ struct Sema {
         u32 p, unused;
         if (!bindRef(ty, r, RefUse::Member, p, unused)) return false;
         const TExpr& o = prog.exprs[p];
-        if (o.kind == TK::Addr && prog.exprs[o.a].kind == TK::ConstObj && prog.exprs[prog.exprs[o.a].a].kind == TK::Temp &&
+        if (o.kind == TK::Addr && ((prog.exprs[o.a].kind == TK::ConstObj && prog.exprs[prog.exprs[o.a].a].kind == TK::Temp) ||
+                                   prog.exprs[o.a].kind == TK::Temp) &&
             narrowing(t, r))
           return constStop(rvalue(r).e) && err("narrowing conversion in a braced initializer");
         out.push(at(path, p));
@@ -15125,16 +15226,17 @@ struct Sema {
       };
       auto listRef = [&]() {
         const Init& l = ast.inits[clause];
-        if (!rc) return err("a reference to a non-const type cannot bind to a temporary");
+        // S90: a temporary an rvalue reference to non-const binds is no const object
+        if (!rc && !types.isRvalueRef(ty)) return err("a reference to a non-const type cannot bind to a temporary");
         if (isClass(t)) {
           if (!dtorCheck(t)) return false;
           u32 v;
           if (!listValue(t, clause, false, v)) return false;
-          out.push(at(path, un(TK::Addr, tempOf(true, t, v))));
+          out.push(at(path, un(TK::Addr, tempOf(rc, t, v))));
           return true;
         }
         if (l.n == 0) {
-          out.push(at(path, un(TK::Addr, tempOf(true, t, zeroValue(t)))));
+          out.push(at(path, un(TK::Addr, tempOf(rc, t, zeroValue(t)))));
           return true;
         }
         if (singleExpr(l)) {
@@ -15567,15 +15669,17 @@ struct Sema {
   // declared first, a full-expression of its own, a bug).
   bool refVar(const VarDecl& d, bool global, TypeId ty, u32& initFrom, u32& initN) {
     bool c = types[ty].c;
+    bool rv = types.isRvalueRef(ty);
     TypeId to = types[ty].inner;
     u32 p = NONE;
     if (d.init == NONE) return err("a reference needs an initializer");
     const Init& in = ast.inits[d.init];
     Vec<ExtTemp> ts;
-    // a temporary of the referenced type, `cv1 T4` ([dcl.init.ref]/5.3, /5.4)
+    // a temporary of the referenced type, `cv1 T4` ([dcl.init.ref]/5.3, /5.4): a const object for a reference to const,
+    // not for an rvalue reference to non-const (S90)
     // (S44: and the temporaries its reference members bind, recursively, extendObject)
     auto fresh = [&](u32 v) {
-      ExtTemp et{newTemp(), to, v, true};
+      ExtTemp et{newTemp(), to, v, c};
       u32 idx = ts.n;
       ts.push(et);
       extendObject(to, et.v, global, true, v, ts, 1000);
@@ -15588,9 +15692,8 @@ struct Sema {
       return un(TK::Addr, x);
     };
     auto bind = [&](R r, bool list) -> bool {
-      // [dcl.init.ref]/5: to the base class subobject, of a temporary materialized from a prvalue
-      refPrvalue(c, r);
-      if (r.bit == NONE && (c || !r.c || (!r.lvalue && !r.xv)) && !asBase(to, r)) return false;
+      // [dcl.init.ref]/5: to the base class subobject, of a temporary materialized from a prvalue (refOperand)
+      if (!refOperand(c, to, rv, r)) return false;
       u32 v = NONE;
       if (!bindRef(ty, r, RefUse::Variable, p, v)) return false;
       if (v != NONE) {
@@ -15601,12 +15704,13 @@ struct Sema {
       u32 o = NONE;
       Ext k = extendRoots(r.e, global, true, o, ts, 1000);
       if (k == Ext::Found) { p = un(TK::Addr, o); return true; }
-      if (r.xv) return err("extending the lifetime of this temporary is not in the reference yet");
+      // S90: an xvalue that designates no temporary of [class.temporary]/6's list extends nothing (before S90 a stop)
       return true;
     };
-    // [dcl.init.list]/3.10: a prvalue, copy-list-initialized, to which the reference binds
+    // [dcl.init.list]/3.10: a prvalue, copy-list-initialized, to which the reference binds (S90: an rvalue reference to
+    // non-const too)
     auto listPr = [&]() -> bool {
-      if (!c) return err("a reference to a non-const type cannot bind to a temporary");
+      if (!c && !rv) return err("a reference to a non-const type cannot bind to a temporary");
       if (isClass(to)) {
         if (!dtorCheck(to)) return false;
         u32 v;
@@ -17021,9 +17125,18 @@ struct Sema {
         } else {
           if (!expr(x.e, r)) return false;
           // [expr.prim.id.unqual]/15 (S54; moveEligible in Elab.lean): an id-expression designating a variable with
-          // automatic storage duration that is an object is move-eligible, an xvalue
-          if (rx.kind == EKind::Ident && prog.exprs[r.e].kind == TK::Var && !prog.exprs[r.e].flag &&
-              prog.exprs[r.e].obj.var.v != NONE && r.lvalue) {
+          // automatic storage duration that is an object, or (S90) an rvalue reference to an object type, is
+          // move-eligible, an xvalue
+          bool movable = rx.kind == EKind::Ident && prog.exprs[r.e].kind == TK::Var && !prog.exprs[r.e].flag &&
+                         prog.exprs[r.e].obj.var.v != NONE;
+          if (rx.kind == EKind::Ident && prog.exprs[r.e].kind == TK::RefGlv) {
+            const TExpr& ld = prog.exprs[prog.exprs[r.e].a];
+            VarInfo bv;
+            if (ld.kind == TK::Load && prog.exprs[ld.a].kind == TK::Var && !prog.exprs[ld.a].flag &&
+                prog.exprs[ld.a].obj.var.v != NONE && bound(rx.ref, bv) && types.isRvalueRef(bv.ty))
+              movable = true;
+          }
+          if (movable && r.lvalue) {
             r.lvalue = false;
             r.xv = true;
           }

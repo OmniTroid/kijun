@@ -21,7 +21,7 @@ open Cxx.Lookup (ClassId)
 
 namespace Elab
 
-theorem typeidTy_ref (c : Bool) (t : Ty) (h : ∀ c' u, t ≠ .ref c' u) : typeidTy (.ref c t) = typeidTy t := by
+theorem typeidTy_ref (c : Bool) (t : Ty) (rv : Bool) (h : ∀ c' u rv', t ≠ .ref c' u rv') : typeidTy (.ref c t rv) = typeidTy t := by
   cases t <;> simp_all [typeidTy]
 
 theorem typeidTy_const_array (e : Ty) (n : Nat) : typeidTy (.array true e n) = typeidTy (.array false e n) := by
@@ -33,9 +33,9 @@ theorem unq_idem : ∀ (f : Nat) (t : Ty), typeidTy.unq f (typeidTy.unq f t) = t
   | _ + 1, .basic _ | _ + 1, .ptr .. | _ + 1, .ref .. | _ + 1, .enumT _ | _ + 1, .classT _
   | _ + 1, .memPtr .. | _ + 1, .func .. => by simp [typeidTy.unq]
 
-theorem typeidTy_idem (t : Ty) (h : ∀ c u, t ≠ .ref c u) : typeidTy (typeidTy t) = typeidTy t := by
-  have hu : ∀ c u, typeidTy.unq 1000 t ≠ .ref c u := by
-    intro c u; cases t <;> simp_all [typeidTy.unq]
+theorem typeidTy_idem (t : Ty) (h : ∀ c u rv, t ≠ .ref c u rv) : typeidTy (typeidTy t) = typeidTy t := by
+  have hu : ∀ c u rv, typeidTy.unq 1000 t ≠ .ref c u rv := by
+    intro c u rv; cases t <;> simp_all [typeidTy.unq]
   cases t <;> simp_all [typeidTy] <;> first | rfl | exact unq_idem 1000 _
 
 end Elab
@@ -79,14 +79,14 @@ namespace Catch
 
 theorem badTypeid_matches_self (tables : ClassId → Option ExcClass) (bt : ClassId) (c : Bool) :
     matchConv tables (.classT bt) (.classT bt) = some .same ∧
-    matchConv tables (.ref c (.classT bt)) (.classT bt) = some .same :=
+    matchConv tables (.ref c (.classT bt) false) (.classT bt) = some .same :=
   badCast_matches_self tables bt c
 
 theorem badTypeid_matches_base (tables : ClassId → Option ExcClass) (bt ex : ClassId) (c : Bool)
     (e : ExcClass) (p : List Nat) (hne : ex ≠ bt) (ht : tables bt = some e)
     (hb : e.bases.find? (·.1 == ex) = some (ex, p)) :
     matchConv tables (.classT ex) (.classT bt) = some (.base p) ∧
-    matchConv tables (.ref c (.classT ex)) (.classT bt) = some (.base p) :=
+    matchConv tables (.ref c (.classT ex) false) (.classT bt) = some (.base p) :=
   badCast_matches_base tables bt ex c e p hne ht hb
 
 end Catch

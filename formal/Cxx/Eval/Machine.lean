@@ -820,7 +820,7 @@ def liveAlloc (i : Nat) : M Alloc := do
 def unqual : Ty → Ty
   | .ptr _ t => .ptr false (unqual t)
   | .array _ t n => .array false (unqual t) n
-  | .ref _ t => .ref false (unqual t)
+  | .ref _ t rv => .ref false (unqual t) rv
   | t => t
 
 /-- The subobjects of a standard-layout class object that are pointer-interconvertible with it
@@ -3110,7 +3110,7 @@ def readAt (l : Loc) (ty : Ty) : M Val := do
   -- (`NotConstant.unknownRef`, as before S56 every read of the reference was)
   if let some (o, false) ← outsideOf l.alloc then
     match a.ty, l.path with
-    | .ref _ t, [] => return .ptr (.whole (← unspecObj o t) [] false)
+    | .ref _ t _, [] => return .ptr (.whole (← unspecObj o t) [] false)
     | _, _ => pure ()
   -- [expr.const.core]/2: except a glvalue of type std::nullptr_t (S52); S65: and a copy of an object of class type without
   -- scalars, which reads none (`Consts.copyOf`)

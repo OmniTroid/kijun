@@ -90,7 +90,7 @@ def printTy : Ty → String
   | .basic b => printBasic b
   | .ptr c t => "ptr(" ++ (if c then "const " else "") ++ printTy t ++ ")"
   | .array c t n => "array(" ++ (if c then "const " else "") ++ printTy t ++ "," ++ toString n ++ ")"
-  | .ref c t => "ref(" ++ (if c then "const " else "") ++ printTy t ++ ")"
+  | .ref c t rv => (if rv then "rref(" else "ref(") ++ (if c then "const " else "") ++ printTy t ++ ")"
   | .enumT e => "enum" ++ printEnumId e
   | .classT c => "class" ++ printClassId c
   | .memPtr c k t => "memptr(class" ++ printClassId c ++ "," ++ (if k then "const " else "") ++ printTy t ++ ")"

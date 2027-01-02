@@ -56,12 +56,12 @@ theorem replaceableForm_plain : replaceableForm [.basic .ulong] = none := rfl
 theorem replaceableForm_placement : replaceableForm placementParams = none := rfl
 
 theorem replaceableForm_nothrow (n : Lookup.ClassId) :
-    replaceableForm [.basic .ulong, .ref true (.classT n)] = some (false, true) := rfl
+    replaceableForm [.basic .ulong, .ref true (.classT n) false] = some (false, true) := rfl
 
 theorem replaceableForm_align (a : Lookup.EnumId) : replaceableForm [.basic .ulong, .enumT a] = some (true, false) := rfl
 
 theorem replaceableForm_both (a : Lookup.EnumId) (n : Lookup.ClassId) :
-    replaceableForm [.basic .ulong, .enumT a, .ref true (.classT n)] = some (true, true) := rfl
+    replaceableForm [.basic .ulong, .enumT a, .ref true (.classT n) false] = some (true, true) := rfl
 
 theorem placementDealloc_params (env : Env) (p : Nat) (n : String) (params : List Ty) (f : Lookup.FunId)
     (h : env.placementDealloc p n params = some f) :

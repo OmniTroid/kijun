@@ -1886,10 +1886,17 @@ struct Parser {
   // which checkTy rejects ([dcl.ref]/5).
   TypeId refOver(bool spec, bool c, TypeId t) {
     const Type& x = types[t];
-    if (x.kind == TyKind::Ref && spec) return t;
+    if (x.kind == TyKind::Ref && spec) return types.ref(x.c, x.inner);
     return types.ref(c, t);
   }
-  // ptr-operator sequence: `*` with optional `const` ([dcl.ptr]) and `&` ([dcl.ref]). `spec`: no ptr-operator has been
+  // [dcl.ref]/7 for `&&` (rrefOver in Parser.lean, S90): over a typedef-name's reference type TR (`spec`), TR itself;
+  // otherwise the rvalue reference to `c t` ([dcl.ref]/2), a reference to a reference over a ptr-operator's reference
+  // type, which checkTy rejects ([dcl.ref]/5).
+  TypeId rrefOver(bool spec, bool c, TypeId t) {
+    if (types[t].kind == TyKind::Ref && spec) return t;
+    return types.ref(c, t, true);
+  }
+  // ptr-operator sequence: `*` with optional `const` ([dcl.ptr]), `&` and (S90) `&&` ([dcl.ref]). `spec`: no ptr-operator has been
   // applied yet (refOver).
   void ptrOps(bool& c, TypeId& t, bool spec = true) {
     for (;; spec = false) {
@@ -1913,6 +1920,10 @@ struct Parser {
         pos++;
         t = refOver(spec, c, t);
         c = false;
+      } else if (isPunct("&&")) {
+        pos++;
+        t = rrefOver(spec, c, t);
+        c = false;
       } else {
         return;
       }
@@ -1924,7 +1935,6 @@ struct Parser {
     if (!declSpecs(c, t)) return false;
     ptrOps(c, t);
     // [dcl.name]/1: abstract declarators the subset does not model yet
-    if (isPunct("&&")) return fail("an rvalue reference is not in the reference yet");
     if (isPunct("[")) return fail("an array type in a type-id is not in the reference yet");
     return true;
   }
@@ -2775,7 +2785,6 @@ struct Parser {
       if (!startsType(pos)) return fail("expected the new-type-id of a new-expression ([expr.new]/1)");
       if (!declSpecs(c, t)) return false;
       ptrOps(c, t);
-      if (isPunct("&&")) return fail("an rvalue reference is not in the reference yet");
       // S64: a noptr-new-declarator: `[ expression opt ]`, then `[ constant-expression ]`s, literals only (arraySuffix)
       if (isPunct("[")) {
         pos++;
@@ -3289,7 +3298,6 @@ struct Parser {
     }
     if (isKw("operator"))
       return fail("an operator function other than the assignment operator, or a conversion function, is not in the reference yet");
-    if (isPunct("&&")) return fail("an rvalue reference is not in the reference yet");
     if (isPunct("...")) return fail("a pack is not in the reference yet");
     if (pos >= ts.n || ts[pos].kind != TokKind::Ident) return fail("expected a declarator name");
     name = ts[pos].text;
@@ -5898,7 +5906,7 @@ struct Parser {
           if (!declSpecs(c, t)) return false;
           ptrOps(c, t);
           // [except.handle]/1
-          if (isPunct("&&")) return fail("the exception-declaration of a handler denotes an rvalue reference type ([except.handle]/1)");
+          if (types.isRvalueRef(t)) return fail("the exception-declaration of a handler denotes an rvalue reference type ([except.handle]/1)");
           Str name("", 0);
           if (pos < ts.n && ts[pos].kind == TokKind::Ident) name = ts[pos++].text;
           if (isKw("alignas")) return alignNotHere("the variable of an exception-declaration ([except.pre]/1)");
@@ -5969,7 +5977,6 @@ struct Parser {
         if (!declSpecs(c, t)) { good = false; break; }
         u32 beforeOps = pos;
         ptrOps(c, t);
-        if (isPunct("&&")) { good = fail("an rvalue reference is not in the reference yet"); break; }
         Str name("", 0);
         // [dcl.fct]/3, [dcl.meaning.general]: redundant parentheses around the declarator-id and its ptr-operators
         if (!parenDeclarator(64, c, t, name, pos == beforeOps) && pos < ts.n && ts[pos].kind == TokKind::Ident) name = ts[pos++].text;

@@ -1021,6 +1021,14 @@ whenever x is instantiation-dependent.
 value-dependent, or having a subexpression that is. We extend it to anything
 naming a template parameter or templated entity.
 
+**[D]** (S90) A reference type is `Ty.ref c t rv` (C++ a `TyKind::Ref` whose `bound` is 1 for an rvalue reference,
+`Types::isRvalueRef`): lvalue and rvalue references are distinct types ([dcl.ref]/2), so `=_T` (`Ty.beq`, interning) and
+`Fun.same` tell them apart, printed `int&&` (`Ty.describe`), `rref(int)` in the event log and mangled `O` (`Mangle.type`).
+Considered: a constructor `Ty.rref` of its own, rejected because every existing pattern on `.ref` would then have missed rvalue
+references silently, where a field forced each to be revisited (the default of a pattern being the reading shared by both kinds:
+"except where explicitly noted, they are semantically equivalent", [dcl.ref]/2). `Formal/RvalueRef.lean` proves the collapsing
+and that for `rv` false the binding functions are S89's.
+
 ## 5. Queries and when a result may be reused
 
 A query is a function `q(a, C, S)`. Let `R(q, a, C, S)` be the set of
@@ -3066,7 +3074,9 @@ pointer into the destination's member active before designates the new object wh
 (/13: "If the source and destination of the assignment are not the same object"): the copy onto itself writes the cells and the states
 the object has, so nothing changes. The constant mode runs the same steps, so the folded form carries a copied union's bytes
 (`foldedPads`); Clang's constant evaluator gives the byte 0 (catalogue `constexpr-union-copy-padding`). The implicit move
-(`static_cast<U&&>(u)`) is the same function but stops on the rvalue reference.
+(`static_cast<U&&>(u)`) copies the object representation too ([class.copy.ctor]/16 is about both), which the copy by the copy
+constructor or copy assignment gives (since S90 it runs, section 14's [I] on the implicit move constructor; before, it stopped
+on the rvalue reference).
 
 **[I]** (S82, docs/UNCLEAR.md's [class.bit]/1, [basic.types.general]/2 entry on the extra bits after a store) The extra bits of a
 bit-field wider than its type are padding bits of the bit-field object ([class.bit]/1, [basic.types.general]/2): no leaf holds them
@@ -3384,7 +3394,7 @@ automatic storage duration with temporaries without saying which; CWG1634). `Not
 `Env.constStop` stop, naming the case; `constInit` never accepts it (`CRoot.static` is false for such a root, so
 `staticPtr` fails, `Formal/ClassTemp.lean`'s `constInit_addr_temp`), and no value pointing into one is kept. Clang and GCC
 reject the constexpr variable and initialize the other dynamically (`later-constexpr-class-temporary-dangling-order.cpp`).
-Rechecked 2027-01-01 (S88): CWG1634 still open (CWG list revision 121c, issues up to CWG3270), the [I] unchanged. Rechecked again 2027-01-01 (S89): the same.
+Rechecked 2027-01-01 (S88): CWG1634 still open (CWG list revision 121c, issues up to CWG3270), the [I] unchanged. Rechecked again 2027-01-01 (S89) and 2027-01-02 (S90): the same.
 
 Potentially-constant references ([expr.const.init]/6: "it has reference ... type"): a reference declared with an
 initializer is classified as a constexpr variable's initialization is (`Env.potentialRef` with `constexprVerdict`):
@@ -5050,7 +5060,9 @@ Error = ill-formed(message) | not in the reference yet(message)
     their calls' constant evaluation stopping, `later-constexpr-fn-*.cpp`, `later-constexpr-constructor.cpp`);
     `consteval` stops ("an immediate function is not in the reference yet", `later-consteval.cpp`; before S51 "'consteval'
     is not in the reference yet");
-  - rvalue references;
+  - move constructors and move assignment operators ([class.copy.ctor]/2, [class.copy.assign]/3; since S90, when rvalue
+    references entered the subset, section 14; before S90 every rvalue reference stopped, "an rvalue reference is not in the
+    reference yet"), and the implicit move constructor of a class with a non-static data member of rvalue reference type;
   - noexcept-specifiers ("a noexcept-specifier is not in the reference yet", since S23; before, "'noexcept'
     after a function declarator") and the noexcept operator ("the noexcept operator", `later-noexcept-operator.cpp`),
     function-try-blocks ("a function-try-block", `later-function-try-block*.cpp`; before S23 `int f() try {`
@@ -5098,8 +5110,8 @@ search for `operator=` finds them, with /11's hiding by the class's assignment o
 declared ones included, /12's implicit object parameter, the conversion of the object to the operator's class,
 access through the using-declarator, /8 and /14 after the hiding, and `using B::operator=;` at namespace or
 block scope ill-formed by /7 (sections 2.1, 3, 7 and 11). Out of the subset there: default arguments of
-constructors, the ellipsis, rvalue references, templates and dependent using-declarators, and `operator=` named
-explicitly.
+constructors, the ellipsis, move constructors and move assignment operators (rvalue references until S90), templates
+and dependent using-declarators, and `operator=` named explicitly.
 
 - **[D]** (S24, a fix) [dcl.link]/2: the declaration of a linkage-specification of the form
   `extern "C" declaration` may be a function definition; `extern "C" int f() { ... }` was ill-formed
@@ -5911,6 +5923,46 @@ parsed by `methodBodies` in `formal/Cxx/Syntax/Parser.lean`):
   deleted on its first declaration in the class (`CtorInfo.declared`, `AssignInfo.declared`, `ClassInfo.dtorDeclared`) is a second
   definition: "redefinition of 'S': its first declaration in the class defines it as defaulted or deleted" (`redefinedInClass`;
   before, "no constructor with these parameters is declared in the class").
+- **[D]** (S90) Rvalue references ([dcl.ref]/2): `&&` is a ptr-operator of declarators and type-ids in both parsers (`ptrOps`, C++
+  `Parser::ptrOps`), so variables at namespace and block scope, block statics, parameters, return types, non-static data members,
+  typedef and alias-declarations, conditions' declarations and the type-ids of casts, `sizeof`, `alignof`, `typeid` and
+  new-expressions (ill-formed there by [expr.new]/1) take it; [dcl.ref]/5's forms are `checkTy`'s, [except.handle]/1's a handler
+  denoting an rvalue reference type, through a typedef-name too. [dcl.ref]/7 (`refOver`, `rrefOver`): over a reference type a
+  typedef-name denotes, `&` gives the lvalue reference to its referenced type and `&&` the type itself; a spelled `& &&` stays a
+  reference to a reference (catalogue `reference-to-reference-parenthesized`: Clang accepts `int& (&r)`).
+- **[D]** (S90) [dcl.init.ref]/5 for an rvalue reference (`bindRefOf`, `refOperand`, `rvalueRefBlocked` with the declared type's
+  `rv`; C++ `Sema::bindRef`, `refOperand`, `rvalueRefBlocked`): /5.1 and /5.2 are for lvalue references only; an xvalue or class
+  prvalue (materialized) of a reference-compatible type binds directly (/5.3); otherwise /5.4: an lvalue of a reference-related type,
+  or an rvalue of a reference-related type it is not reference-compatible with, is ill-formed ("an rvalue reference cannot bind to an
+  lvalue of a reference-related type ([dcl.init.ref]/5.4)"), anything else binds a temporary of `cv1 T1`, a const object only for
+  a reference to const (`tempOf c`, the variable's `fresh`, `Env.addExtended`), extended by every form S43 and S44 extend for
+  references to const ([class.temporary]/6: variables, block statics, namespace scope, reference members, casts), with
+  [stmt.return]/6, [class.base.init]/8 and /13 unchanged in substance. Braced initializers: [dcl.init.list]/3.9, /3.10, an rvalue
+  reference to non-const binding the list's temporary. An xvalue that designates no temporary of [class.temporary]/6's list (a cast
+  of a variable, a call) extends nothing (before S90 a stop, every xvalue then designating a temporary or a move-eligible variable);
+  a default member initializer binding an xvalue is [class.base.init]/13's only through `boundTemp`.
+- **[I]** (S90; docs/UNCLEAR.md's [dcl.init.ref]/5.3, /5.4 entry, CWG3139) An rvalue that is a bit-field binds a reference to const
+  and an rvalue reference to a temporary holding its value, as the reference to const bound to an lvalue bit-field did; an lvalue
+  bit-field does not bind an rvalue reference.
+- **[D]** (S90) Value categories ([basic.lval]/1, [expr.type]/1): an id-expression naming an rvalue reference is an lvalue
+  ([expr.prim.id.unqual]/3, `TExpr.refGlv` as for lvalue references); a call of a function returning an rvalue reference to an
+  object type is an xvalue ([expr.call]/15, `callResult`); `static_cast` ([expr.static.cast]/1: /2's downcast of an lvalue or an
+  xvalue, /3's lvalue, a bit-field's value materialized, /5's `T t(E)`), `const_cast` ([expr.const.cast]/1, /4: a glvalue, or a class
+  prvalue materialized, `constCastOperand`), `dynamic_cast` ([expr.dynamic.cast]/2: a glvalue) and the casts in C-style and
+  functional notation to an rvalue reference are xvalues; a class prvalue operand of `static_cast` or `dynamic_cast` to an rvalue
+  reference is materialized ([basic.lval]/7: the casts are operators, its "Unless otherwise specified" naming two of them), so
+  `dynamic_cast<A&&>(B{})` is well-formed and `static_cast<D&&>(B{})` undefined at run time (`ub-rvalue-ref-downcast-prvalue.cpp`).
+  Xvalues flow through member access, `.*`, `?:` and `,` as class xvalues did; an assignment, `++`, `--` or `&` on an xvalue of
+  non-class type is ill-formed (`modifiable`; `&` now says "an xvalue" where it said "a prvalue" of one, also of
+  `ill-class-xvalue-address.cpp`).
+- **[D]** (S90) [expr.prim.id.unqual]/15: a local rvalue reference to a non-volatile object type is implicitly movable, so the
+  id-expression naming it as a return statement's operand is an xvalue (`moveEligible`'s `rvLocal`, `Env.namesRvalueRef`).
+  Overload resolution forms each reference parameter's sequence from its type (`icsRef ... rv`, `Overload.Binding.rvalueRef`), so
+  [over.ics.rank]/3.2.3 decides `f(const int&)` against `f(int&&)` for an rvalue, and an lvalue has no viable `int&&`; `f(int&)`
+  and `f(int&&)` are distinct functions ([dcl.fct]/5, `Fun.same` by `Ty` equality), their `type_info` names mangled with `O`
+  (Itanium <type>). The pure evaluators, the constant mode and the machine read rvalue references as S41 to S54 read lvalue
+  references (the typed tree is the one lvalue references give), so nothing new was needed there; [expr.const.init]/8's temporary
+  not of a const-qualified type makes `constexpr int&& r = 3; static_assert(r == 3);` ill-formed while `r` is constant-initialized.
 - **[I]** Not accepted yet: a default argument of a member
   function, pointers to member functions, and naming a constant of an enclosing function in a
   member function of a local class, which is not an odr-use where an
@@ -6683,12 +6735,24 @@ Assignment operators (`AssignInfo`, `selectAssign` and the assignment operators 
   and no built-in candidate is viable for a left operand of class type (/4: the subset has no
   conversion functions), which is the note of [over.assign]/1. An assignment operator may take any
   parameter type.
-- **[I]** The subset has no rvalue references, so no move constructor or move
-  assignment operator can be declared. The implicitly declared move assignment
-  operator is modelled with its parameter `X&&` binding only an rvalue of X or a
-  temporary converted from another type. The implicit move constructor is not
-  modelled: an xvalue is copied by the copy constructor, which differs only where
-  the move constructor would be deleted.
+- **[I]** (rechecked in S90, when programs began to write xvalues of class type) No move constructor or move
+  assignment operator can be declared: a user-declared one ([class.copy.ctor]/2, [class.copy.assign]/3), defaulted or
+  deleted or not, stops ("a move constructor ([class.copy.ctor]/2) is not in the reference yet", "a move assignment
+  operator ([class.copy.assign]/3) ...", `later-move-ctor.cpp`, `later-rvalue-ref-move-*.cpp`), since it changes the
+  implicit declarations ([class.copy.ctor]/8, [class.copy.assign]/4). The implicitly declared move assignment operator
+  is modelled with its parameter `X&&` binding only an rvalue of X or a temporary converted from another type. The
+  implicit move constructor is not modelled: an xvalue is copied by the copy constructor. Without user-declared move
+  members anywhere, the implicit move constructor, where declared, performs the memberwise initializations the implicit
+  copy constructor performs, each subobject's overload resolution on an xvalue selecting the copy constructor its class
+  has (a user-provided one, a deleted one, or `M(M&)`, not viable, which deletes the move constructor too, whose
+  deletion makes overload resolution fall back to the copy constructor, [over.match.funcs.general]/9); and where it is
+  not declared (a user-declared copy constructor, copy assignment operator or destructor) the draft itself selects the
+  copy constructor. S90 found the one case where the outcomes differ: a non-static data member of rvalue reference type
+  deletes the defaulted copy constructor ([class.copy.ctor]/10's last bullet, now applied: `S b = a;` ill-formed,
+  `ill-rvalue-ref-member-copy.cpp`) but not the move constructor; a copy from an xvalue of such a class, or of a class
+  with such a subobject (`ClassInfo.rvRefMember`, C++ the same), stops in `copyFrom` ("the implicit move constructor of a
+  class whose copy constructor is deleted for a non-static data member of rvalue reference type ...",
+  `later-rvalue-ref-member-implicit-move*.cpp`) where the [I] would have called it ill-formed.
 - **[D]** [basic.indet]/2: an erroneous value of `unsigned char` produced by the
   right operand of a simple assignment to an `unsigned char` lvalue replaces its
   value, without erroneous behavior, where the right operand is a read of an

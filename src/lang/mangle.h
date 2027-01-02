@@ -364,7 +364,7 @@ struct Mangler {
         if (!qual(x.c, x.inner, fuel - 1)) return false;
         break;
       case TyKind::Ref:
-        put("R");
+        put(x.bound == 1 ? "O" : "R");   // S90: an rvalue reference `O`
         if (!qual(x.c, x.inner, fuel - 1)) return false;
         break;
       case TyKind::Array:

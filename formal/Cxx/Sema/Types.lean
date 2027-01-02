@@ -129,7 +129,7 @@ def Ty.describe : Ty → String
   | .basic b => b.name
   | .ptr c t => t.describe ++ (if c then " const" else "") ++ "*"
   | .array _ t n => t.describe ++ s!"[{n}]"
-  | .ref c t => t.describe ++ (if c then " const" else "") ++ "&"
+  | .ref c t rv => t.describe ++ (if c then " const" else "") ++ (if rv then "&&" else "&")
   | .enumT _ => "enum"
   | .classT _ => "class"
   | .memPtr _ c t => t.describe ++ (if c then " const" else "") ++ " C::*"

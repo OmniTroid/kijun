@@ -1558,6 +1558,11 @@ structure ClassInfo where
   do; whether a destructor does (`dtorBlocked`). An inherited constructor initializes the parts but those
   as such a constructor would ([class.inhctor.init]/1, `inheritInits`). -/
   defaultBlocked : List Nat := []
+  /-- S90: the class has a non-static data member of rvalue reference type, or a subobject of a class that has, so that
+  its defaulted copy constructor is deleted ([class.copy.ctor]/10's last bullet, or its first for the subobject) while
+  the implicit move constructor, which is not modelled (MODEL.md 14's [I]), may not be: a copy from an xvalue stops
+  (`copyFrom`). -/
+  rvRefMember : Bool := false
   defaultBlockedV : List ClassId := []
   dtorBlocked : Bool := false
   /-- [class.dtor]/13, /14: a user-provided destructor's definition calls the destructor of a subobject that is deleted or
@@ -2253,12 +2258,13 @@ def prvalueConst (c : Bool) (t : Ty) : Bool :=
   | _ => false
 
 /-- [expr.call]/15, [expr.type]/2: the result of a call `call` of a function whose return type is `ret`,
-`rc` its top-level const: an lvalue if `ret` is an lvalue reference type, otherwise a prvalue, of type
+`rc` its top-level const: an lvalue if `ret` is an lvalue reference type, an xvalue if it is an rvalue reference type
+(to an object type, the subset having no function types there; S90), otherwise a prvalue, of type
 `const ret` for a class type (a prvalue of class type keeps its cv-qualification) and of type `ret`
 otherwise (the cv-qualification of a prvalue of non-class, non-array type is dropped). -/
 def callResult (ret : Ty) (rc : Bool) (call : TExpr) : R :=
   match ret with
-  | .ref c t => { e := .refGlv call, ty := t, cat := .lvalue, const := c }
+  | .ref c t rv => { e := .refGlv call, ty := t, cat := if rv then .xvalue else .lvalue, const := c }
   | .classT _ => { e := call, ty := ret, cat := .prvalue, const := rc }
   | t => { e := call, ty := t, cat := .prvalue }
 
@@ -2907,13 +2913,13 @@ def Env.prvalueOk (env : Env) (t : Ty) : Except Err Unit :=
 
 /-- [expr.sizeof]/2: the size of a reference type is that of the referenced type. -/
 def Env.sizeOfTy (env : Env) : Ty → Nat
-  | .ref _ t => (env.layouts.sizeAlign env.target t).1
+  | .ref _ t _ => (env.layouts.sizeAlign env.target t).1
   | t => (env.layouts.sizeAlign env.target t).1
 
 /-- [expr.alignof]/3: a reference type has the alignment of the referenced type, an array
 type that of its element type. -/
 def Env.alignOfTy (env : Env) : Ty → Nat
-  | .ref _ t => (env.layouts.sizeAlign env.target t).2
+  | .ref _ t _ => (env.layouts.sizeAlign env.target t).2
   | t => (env.layouts.sizeAlign env.target t).2
 
 /-- The initialization of an object of class `ci` by the inherited constructor `c` with the arguments `vs`
@@ -3671,7 +3677,7 @@ def icsRefWith (user : UserConvs) (env : Env) (c : Bool) (t : Ty) (r : R) (rv : 
 /-- The implicit conversion sequence of `r` to a parameter of type `pt`, a reference or not. -/
 def icsArgWith (user : UserConvs) (env : Env) (pt : Ty) (r : R) : Except Err (Option Overload.Ics) :=
   match pt with
-  | .ref c t => icsRefWith user env c t r
+  | .ref c t rv => icsRefWith user env c t r rv
   | _ => icsValueWith user env pt r
 
 /-- How a class object is being initialized, for the constructors that are candidates. -/
@@ -3765,7 +3771,7 @@ derived from it: a reference bound directly to it or to its base class subobject
 taking a base class by value would have, is not in the reference yet. -/
 def copyArg (env : Env) (pt : Ty) (r : R) : Except Err TExpr :=
   match pt with
-  | .ref c t =>
+  | .ref c t _ =>
     if r.bit.isNone && (c || !r.const) && (r.ty == t || (env.baseSteps r.ty t).isSome) then do
       pure (.addr (← env.asBase t r).e)
     else err env "a copy by a constructor whose parameter does not bind to the object is not in the reference yet"
@@ -3789,7 +3795,11 @@ def copyFrom (env : Env) (id : ClassId) (r : R) (direct : Bool) : Except Err TEx
       | .ambiguous => err env "the choice of constructor is ambiguous"                 -- [over.match.best.general]/3
       | .best k =>
         let some c := ci.ctors[k]? | err env "internal: the selected constructor"
-        if c.deleted then err env (withReason "the selected constructor is deleted" c.deleteText)               -- [dcl.fct.def.delete]/2
+        -- S90: from an xvalue of a class whose copy constructor an rvalue reference member deletes, the draft's overload
+        -- resolution may select the implicit move constructor, which is not modelled (`ClassInfo.rvRefMember`)
+        if c.deleted && c.copy && r.cat != .lvalue && ci.rvRefMember then
+          err env "the implicit move constructor of a class whose copy constructor is deleted for a non-static data member of rvalue reference type ([class.copy.ctor]/8, /10) is not in the reference yet"
+        else if c.deleted then err env (withReason "the selected constructor is deleted" c.deleteText)               -- [dcl.fct.def.delete]/2
         else if !env.ctorAccessOk ci c then err env (ctorAccessMessage c)
         else match c.params with
           | [pt] =>
@@ -3937,9 +3947,9 @@ def checkTy (env : Env) : Ty → Except Err Unit
       | _ => checkTy env t
   | .ptr _ (.ref ..) => err env "a pointer to a reference"
   | .ptr _ t => checkTy env t
-  | .ref _ (.ref ..) => err env "a reference to a reference"
-  | .ref _ (.basic .void) => err env "a reference to void"
-  | .ref _ t => checkTy env t
+  | .ref _ (.ref ..) _ => err env "a reference to a reference"
+  | .ref _ (.basic .void) _ => err env "a reference to void"
+  | .ref _ t _ => checkTy env t
   -- [dcl.mptr]/4: not to a member of reference type or to void
   | .memPtr _ _ (.ref ..) => err env "a pointer to a member of reference type"
   | .memPtr _ _ (.basic .void) => err env "a pointer to member of type void"
@@ -4052,14 +4062,28 @@ inductive RefUse where
   deriving BEq
 
 /-- The operand of a reference binding ([dcl.init.ref]/5): a class prvalue a reference to const binds considered
-`cv1 T4` (`refPrvalue`), then converted to the base class subobject the reference binds. -/
-def refOperand (env : Env) (c : Bool) (t : Ty) (r0 : R) : Except Err R :=
+`cv1 T4` (`refPrvalue`), then converted to the base class subobject the reference binds. An lvalue an rvalue reference
+(`rv`, S90) is to bind is left as it is: it binds no lvalue of a reference-related type (/5.4, `bindRefOf`). -/
+def refOperand (env : Env) (c : Bool) (t : Ty) (rv : Bool) (r0 : R) : Except Err R :=
   let r0 := refPrvalue c r0
+  if rv && r0.cat == .lvalue then pure r0
   -- a class reference-compatible with its derived classes binds to the base class subobject
-  if r0.bit.isNone && (c || !r0.const || r0.cat == .prvalue) then env.asBase t r0 else pure r0
+  else if r0.bit.isNone && (c || !r0.const || r0.cat == .prvalue) then env.asBase t r0 else pure r0
 
-/-- `bindRefWith` after its operand's conversion to a base class (`refOperand`). -/
-def bindRefOf (conv : Ty → R → Except Err TExpr) (env : Env) (c : Bool) (t : Ty) (r : R) (use : RefUse) :
+/-- S90, [dcl.init.ref]/5.4: "Otherwise, T1 shall not be reference-related to T2": the message for an rvalue reference to
+`t` (`compatible` with the expression's type or not) that /5.3 does not bind directly to `r`, or none where it binds a
+temporary (`r` not of a reference-related type; [I] an rvalue that is a bit-field, as for a reference to const,
+[class.bit]/3's note, docs/UNCLEAR.md). -/
+def rvalueRefBlocked (env : Env) (t : Ty) (compatible : Bool) (r : R) : Option String :=
+  if !env.refRelated t r.ty then none
+  else if r.cat == .lvalue then
+    some "an rvalue reference cannot bind to an lvalue of a reference-related type ([dcl.init.ref]/5.4)"
+  else if r.bit.isNone && !compatible then
+    some "an rvalue reference to a type reference-related to the initializer's but not reference-compatible with it cannot bind to it ([dcl.init.ref]/5.4)"
+  else none
+
+/-- `bindRefWith` after its operand's conversion to a base class (`refOperand`); `rv` for an rvalue reference (S90). -/
+def bindRefOf (conv : Ty → R → Except Err TExpr) (env : Env) (c : Bool) (t : Ty) (rv : Bool) (r : R) (use : RefUse) :
     Except Err (TExpr × Option TExpr) := do
   -- reference-compatible ([dcl.init.ref]/4): a pointer to the type converts to a pointer to the
   -- referenced type by a qualification conversion ([conv.qual]), the same type with at least the
@@ -4073,29 +4097,36 @@ def bindRefOf (conv : Ty → R → Except Err TExpr) (env : Env) (c : Bool) (t :
     if use == .returned then err env "a return statement binds a reference to a temporary"
     else err env "a mem-initializer binds a reference member to a temporary"
   let ownRule := use == .returned || use == .memInit
-  if r.cat == .lvalue && compatible then
+  -- [dcl.init.ref]/5.1: an lvalue reference binds an lvalue directly
+  if !rv && r.cat == .lvalue && compatible then
     -- a cast's lvalue that designates a temporary (S43) binds it as an xvalue of it would
     if ownRule && boundTemp r.e then temporary else pure (.addr r.e, none)
-  else if !c then err env "a reference to a non-const type cannot bind to this expression"
+  -- /5.2
+  else if !rv && !c then err env "a reference to a non-const type cannot bind to this expression"
   -- [dcl.init.ref]/5.3: an xvalue binds directly; it designates a subobject of a temporary, or (S54) a move-eligible
   -- variable (`moveEligible`), which is not one
   else if r.cat == .xvalue && compatible then
     if ownRule && boundTemp r.e then temporary else pure (.addr r.e, none)
-  else do
+  else match (if rv then rvalueRefBlocked env t compatible r else none) with
+  | some msg => err env msg
+  | none => do
     -- the expression is converted to a prvalue of the referenced type, which is materialized
     let v ← conv t r
     match use with
     | .variable => do env.dtorCheck t; pure (.intLit .int 0, some v)
-    -- [dcl.init.ref]/5: the prvalue's type considered `cv1 T4`, a reference to const's: a const object
-    | .argument | .cast | .member => do env.dtorCheck t; pure (.addr (.constObj (.temp t v)), none)
+    -- [dcl.init.ref]/5: the prvalue's type considered `cv1 T4`, the reference's: a const object for a reference to
+    -- const (every lvalue reference here), not for an rvalue reference to non-const (S90)
+    | .argument | .cast | .member => do
+      env.dtorCheck t; pure (.addr (if c then .constObj (.temp t v) else .temp t v), none)
     | .returned | .memInit => temporary
 
-/-- Initialization of a reference to `c t` by an expression ([dcl.init.ref]/5), converting a prvalue for a temporary
-with `conv` (`bindRefOf` on `refOperand`). Returns the pointer to the referent and, when the reference binds to a
-temporary that must live as long as a variable ([class.temporary]/6), the value of that temporary instead. -/
-def bindRefWith (conv : Ty → R → Except Err TExpr) (env : Env) (c : Bool) (t : Ty) (r0 : R) (use : RefUse) :
+/-- Initialization of a reference to `c t`, an rvalue reference with `rv` (S90), by an expression ([dcl.init.ref]/5),
+converting a prvalue for a temporary with `conv` (`bindRefOf` on `refOperand`). Returns the pointer to the referent and,
+when the reference binds to a temporary that must live as long as a variable ([class.temporary]/6), the value of that
+temporary instead. -/
+def bindRefWith (conv : Ty → R → Except Err TExpr) (env : Env) (c : Bool) (t : Ty) (rv : Bool) (r0 : R) (use : RefUse) :
     Except Err (TExpr × Option TExpr) := do
-  bindRefOf conv env c t (← refOperand env c t r0) use
+  bindRefOf conv env c t rv (← refOperand env c t rv r0) use
 
 
 
@@ -4231,7 +4262,7 @@ def Env.paramValue (env : Env) (pt : Ty) (v : TExpr) : Except Err TExpr :=
 /-- The argument `r` for a parameter of type `pt`, by standard conversions only. -/
 def argStd (env : Env) (pt : Ty) (r : R) : Except Err TExpr :=
   match pt with
-  | .ref c t => do pure (← bindRefWith (convertStd env) env c t r .argument).1
+  | .ref c t rv => do pure (← bindRefWith (convertStd env) env c t rv r .argument).1
   -- S72: the parameter is an object of the type initialized by the argument ([expr.call]/7, [basic.indet]/2)
   | _ => do env.paramValue pt (carryIf env.target pt (← convertStd env pt r))
 
@@ -4259,44 +4290,51 @@ def convertTo (env : Env) (to : Ty) (r : R) (carried : Bool := true) : Except Er
     let v ← convertStd env to r
     pure (if carried then carryIf env.target to v else v)
 
-def bindRef (env : Env) (c : Bool) (t : Ty) (r : R) (use : RefUse) : Except Err (TExpr × Option TExpr) :=
-  bindRefWith (convertTo env) env c t r use
+def bindRef (env : Env) (c : Bool) (t : Ty) (rv : Bool) (r : R) (use : RefUse) : Except Err (TExpr × Option TExpr) :=
+  bindRefWith (convertTo env) env c t rv r use
 
-/-- `dynamic_cast<T>(v)` for `T` an lvalue reference to `tc tt`, `r` the operand ([expr.dynamic.cast]):
-/1, `T` is a reference to a complete class type and the cast does not cast away constness (checked after
-/2, as for pointers); /2, `v` is an lvalue of a complete class type (an rvalue reference `T` is not in the
-subset); /3 and /4, the implicit conversion of the reference binding `B& b = d;` (`bindRefWith` with
-`convertStd`: the same node, the access checked at the point of the cast, an ambiguous or inaccessible
-base ill-formed); otherwise /5, the operand's class is polymorphic, and the cast is `TExpr.dynCastRef` on
-its address, an lvalue of the target class. -/
-def dynCastRef (env : Env) (tc : Bool) (tt : Ty) (r : R) : Except Err R :=
+/-- `dynamic_cast<T>(v)` for `T` a reference to `tc tt`, an rvalue reference with `rv` (S90), `r` the operand
+([expr.dynamic.cast]): /1, `T` is a reference to a complete class type and the cast does not cast away constness
+(checked after /2, as for pointers); /2, `v` is an lvalue of a complete class type for an lvalue reference, a glvalue
+of one for an rvalue reference, the result an lvalue or an xvalue; /3 and /4, the operand converted as by the implicit
+conversion of the reference binding `B& b = d;` (`bindRefWith` with `convertStd` on the operand as an lvalue: the same
+node, the access checked at the point of the cast, an ambiguous or inaccessible base ill-formed); otherwise /5, the
+operand's class is polymorphic, and the cast is `TExpr.dynCastRef` on its address, a glvalue of the target class. -/
+def dynCastRef (env : Env) (tc : Bool) (tt : Ty) (rv : Bool) (r : R) : Except Err R :=
+  let cat : Cat := if rv then .xvalue else .lvalue
+  let notGl := if rv then "the operand of a dynamic_cast to an rvalue reference type is not a glvalue of a complete class type ([expr.dynamic.cast]/2)"
+    else "the operand of a dynamic_cast to an lvalue reference type is not an lvalue of a complete class type ([expr.dynamic.cast]/2)"
   match tt with
   | .classT c =>
     if !env.complete tt then
       err env "the type of a dynamic_cast is not a pointer or reference to a complete class type or a pointer to cv void ([expr.dynamic.cast]/1)"
     else match r.ty with
-      | .classT d =>
-        if r.cat != .lvalue || !env.complete r.ty then
-          err env "the operand of a dynamic_cast to an lvalue reference type is not an lvalue of a complete class type ([expr.dynamic.cast]/2)"
+      | .classT d => do
+        -- [basic.lval]/7: a prvalue operand is materialized, an xvalue (S90: a glvalue for an rvalue reference `T`), its
+        -- destructor potentially invoked ([class.temporary]/1)
+        let r ← if rv && r.cat == .prvalue && env.complete r.ty then do
+            env.dtorCheck r.ty; pure { r with e := tempOf r.const r.ty r.e, cat := .xvalue }
+          else pure r
+        if (if rv then r.cat == .prvalue else r.cat != .lvalue) || !env.complete r.ty then err env notGl
         else if r.const && !tc then err env "a dynamic_cast cannot cast away constness ([expr.dynamic.cast]/1)"
         -- /3, /4: the implicit conversion of `B& b = d;`
         -- S75: on the operand the machine checks (`TExpr.dynCheck` on its address: [expr.dynamic.cast]/7, [basic.life]/8's
         -- dynamic_cast bullet)
         else if c == d || (env.baseSteps (.classT d) tt).isSome then do
-          let (p, _) ← bindRefWith (convertStd env) env tc tt { r with e := .refGlv (.dynCheck d true (.addr r.e)) } .argument
+          let (p, _) ← bindRefWith (convertStd env) env tc tt false { r with e := .refGlv (.dynCheck d true (.addr r.e)), cat := .lvalue } .argument
           -- the operand's glvalue converted (its `base`s), not `*&` of it ([class.temporary]/6, `extendRoots`)
           let e := match p with | .addr x => x | p => .refGlv p
-          pure { e := e, ty := tt, cat := .lvalue, const := tc }
+          pure { e := e, ty := tt, cat := cat, const := tc }
         else if !env.polymorphic d then
           err env "the operand of a dynamic_cast is not a glvalue of a polymorphic class type ([expr.dynamic.cast]/5)"
-        else pure { e := .refGlv (.dynCastRef d c (.addr r.e)), ty := tt, cat := .lvalue, const := tc }
-      | _ => err env "the operand of a dynamic_cast to an lvalue reference type is not an lvalue of a complete class type ([expr.dynamic.cast]/2)"
+        else pure { e := .refGlv (.dynCastRef d c (.addr r.e)), ty := tt, cat := cat, const := tc }
+      | _ => err env notGl
   | _ => err env "the type of a dynamic_cast is not a pointer or reference to a complete class type or a pointer to cv void ([expr.dynamic.cast]/1)"
 
 /-- The argument `r` for a parameter of type `pt` ([expr.call]/7, [dcl.init.general]/15). -/
 def argConv (env : Env) (pt : Ty) (r : R) : Except Err TExpr :=
   match pt with
-  | .ref c t => do pure (← bindRef env c t r .argument).1
+  | .ref c t rv => do pure (← bindRef env c t rv r .argument).1
   | _ => do env.paramValue pt (← convertTo env pt r)
 
 /-- Direct-initialization from one expression ([dcl.init.general]/16): for a class, the
@@ -4386,10 +4424,11 @@ structure Arg where
 /-- The argument that is the expression `r`. -/
 def Arg.ofR (env : Env) (r : R) : Arg :=
   { ics := fun pt rv => match pt with
-      | .ref c t => icsRef env c t r rv
+      | .ref c t rv' => icsRef env c t r (rv || rv')
       | _ => icsValue env pt r
+    -- `rv` (the implicit move assignment operator's parameter, S30) binds as a reference to const did before S90
     conv := fun pt rv => match pt with
-      | .ref c t => do pure (← bindRef env (c || rv) t r .argument).1
+      | .ref c t rv' => do pure (← bindRef env (c || rv) t rv' r .argument).1
       | _ => do env.paramValue pt (← convertTo env pt r) }
 
 /-- [expr.ref]/9, [namespace.udecl]/15: the message for a function a using-declarator named whose class is
@@ -4425,7 +4464,7 @@ def selectAssign (env : Env) (ci : ClassInfo) (obj : R) (arg : Arg) : Except Err
   let set := ci.assignSet
   let cands := assignCands ci
   -- the implicitly declared move assignment operator of class `X` takes `X&&` ([class.copy.assign]/4)
-  let pt (c : AssignCand) : Ty := if c.a.move then .ref false (.classT c.cls) else c.a.param
+  let pt (c : AssignCand) : Ty := if c.a.move then .ref false (.classT c.cls) false else c.a.param
   let tried ← cands.mapM fun (c, k) => do
     match icsObject env ci.id c.a.const c.a.refQual obj with
     | none => pure none
@@ -4619,18 +4658,33 @@ def reinterpretable (env : Env) (to : Ty) (r : R) : Bool :=
   | .ptr .., .enumT _ => true
   | _, _ => false
 
+/-- S90, [expr.const.cast]/4's second and third bullets: the operand of a const_cast to an rvalue reference (`rv`): a glvalue,
+or a class prvalue materialized ([conv.rval]; the subset has no array prvalue). -/
+def isClassTy : Ty → Bool
+  | .classT _ => true
+  | _ => false
+
+def constCastOperand (rv : Bool) (r : R) : R :=
+  if rv && r.cat == .prvalue && isClassTy r.ty then
+    { r with e := tempOf r.const r.ty r.e, cat := .xvalue } else r
+
 /-- [expr.const.cast]: `const_cast<to>(v)` of the operand `r`. /1: to an lvalue reference type, an lvalue;
 otherwise a prvalue, the lvalue-to-rvalue, array-to-pointer and function-to-pointer conversions performed on
 `v`; "no other conversion shall be performed explicitly using const_cast" than those of /3 and /4. /3: between
 similar object pointer or pointer to data member types with the same levels (`Overload.constCastable`), the
 result pointing to the same object or member, a null value to a null value: the operand's value, unchanged.
 /4: an lvalue of type `T1` to an lvalue of type `T2` by `const_cast<T2&>` if a pointer to `T1` converts to a
-pointer to `T2` so, the result referring to the same object: the operand's glvalue, with the target's const.
-Rvalue references are outside the subset (the parser stops on them). -/
+pointer to `T2` so, the result referring to the same object: the operand's glvalue, with the target's const;
+(S90) a glvalue, or a class prvalue materialized (`constCastOperand`), to an xvalue by `const_cast<T2&&>`. -/
+
 def constCast (env : Env) (to : Ty) (r : R) : Except Err R :=
   match to with
-  | .ref tc t =>
-    if r.cat != .lvalue then
+  | .ref tc t rv =>
+    -- the result an xvalue for an rvalue reference ([expr.const.cast]/1)
+    let r := constCastOperand rv r
+    if rv && r.cat == .prvalue then
+      err env "a const_cast to an rvalue reference type of a prvalue that is not of a class or array type ([expr.const.cast]/4)"
+    else if !rv && r.cat != .lvalue then
       err env "a const_cast to an lvalue reference type of an operand that is not an lvalue ([expr.const.cast]/4)"
     else if !Overload.constCastable (.ptr r.const r.ty) (.ptr tc t) then
       err env "a const_cast to a reference type from an lvalue whose type a const_cast of pointers does not convert to it ([expr.const.cast]/1, /3, /4)"
@@ -4638,7 +4692,7 @@ def constCast (env : Env) (to : Ty) (r : R) : Except Err R :=
     -- bit-field nor what [class.bit]/3 makes of a reference to non-const naming it; Clang and GCC reject it
     -- (MODEL.md 14, candidate Core issue)
     else if r.bit.isSome then err env "a const_cast of a bit-field is not in the reference yet"
-    else pure { e := r.e, ty := t, cat := .lvalue, const := tc }
+    else pure { e := r.e, ty := t, cat := if rv then .xvalue else .lvalue, const := tc }
   | .ptr .. | .memPtr .. =>
     let pr := rvalue r
     if Overload.constCastable pr.ty to then pure { e := pr.e, ty := to, cat := .prvalue }
@@ -4649,7 +4703,9 @@ def constCast (env : Env) (to : Ty) (r : R) : Except Err R :=
 `constCast`'s conditions being met. -/
 def constCastApplies (to : Ty) (r : R) : Bool :=
   match to with
-  | .ref tc t => r.cat == .lvalue && Overload.constCastable (.ptr r.const r.ty) (.ptr tc t)
+  | .ref tc t rv =>
+    (r.cat == .lvalue || (rv && (r.cat == .xvalue || (match r.ty with | .classT _ => true | _ => false)))) &&
+      Overload.constCastable (.ptr r.const r.ty) (.ptr tc t)
   | .ptr .. | .memPtr .. => Overload.constCastable (rvalue r).ty to
   | _ => false
 
@@ -4657,7 +4713,7 @@ def constCastApplies (to : Ty) (r : R) : Bool :=
 as a conversion of a pointer to the operand's type to a pointer to the referenced type does. -/
 def castAway (to : Ty) (r : R) : Bool :=
   match to with
-  | .ref tc t => Overload.castsAwayConst (.ptr r.const r.ty) (.ptr tc t)
+  | .ref tc t _ => Overload.castsAwayConst (.ptr r.const r.ty) (.ptr tc t)
   | _ => Overload.castsAwayConst (rvalue r).ty to
 
 /-- [expr.static.cast], and [expr.cast]/4, [expr.type.conv]/2 for a static_cast in C-style or functional
@@ -4729,7 +4785,10 @@ def staticCast (env : Env) (kind : CastKind) (c : Bool) (to : Ty) (r : R) : Exce
       if !(tq || !fq) then err env "a cast cannot remove const here"
       else do pure { e := ← env.memPtrToDerived tc fc pr.e anyAcc, ty := to, cat := .prvalue }
     else byDirect
-  | .ref c t, _ =>
+  | .ref c t rv, _ =>
+    -- [expr.static.cast]/1: the result is an lvalue for an lvalue reference type, an xvalue for an rvalue reference to an
+    -- object type (S90)
+    let cat : Cat := if rv then .xvalue else .lvalue
     -- [expr.static.cast]/5: otherwise as `T t(E);` for an invented variable `t`, the result `t`: an lvalue
     -- designating the object the reference binds, a temporary materialized there (`RefUse.cast`: the
     -- full-expression's, a const object, [dcl.init.ref]/5) unless it binds directly; user-defined conversions as
@@ -4740,32 +4799,41 @@ def staticCast (env : Env) (kind : CastKind) (c : Bool) (to : Ty) (r : R) : Exce
     -- ([expr.reinterpret.cast]/11), which stops
     let reinterp := "a cast in C-style or functional notation that is a reinterpret_cast ([expr.cast]/4, [expr.reinterpret.cast]) is not in the reference yet"
     let viaTemp (x : R) : Except Err R := do
-      if kind != .static && !c then
-        match bindRef env true t x .cast with
+      if kind != .static && !c && !rv then
+        match bindRef env true t false x .cast with
         | .ok _ => err env "a cast in C-style or functional notation to a reference to a non-const type, as a static_cast to a reference to const followed by a const_cast, of an rvalue or binding a temporary ([expr.cast]/4; CWG 2878) is not in the reference yet"
         | .error e => if !isNotYet e && x.cat != .prvalue then err env reinterp else pure ()
-      match bindRef env c t x .cast with
-      | .ok (.addr e, _) => pure { e := e, ty := t, cat := .lvalue, const := c }
+      match bindRef env c t rv x .cast with
+      | .ok (.addr e, _) => pure { e := e, ty := t, cat := cat, const := c }
       | .ok _ => err env "internal: a cast to a reference type"
       | .error e => if kind != .static && !isNotYet e && x.cat != .prvalue then err env reinterp else .error e
     match env.baseSteps t r.ty, t, r.ty with
-    -- [expr.static.cast]/2: an lvalue of a base class to a reference to a derived class; an rvalue is not one
-    -- (/5's `T t(E)`, a user-defined conversion)
-    | some _, .classT d, .classT b =>
-      if r.cat != .lvalue then viaTemp r
+    -- [expr.static.cast]/2: an lvalue of a base class to a reference to a derived class, and (S90) an xvalue of one to an
+    -- rvalue reference to it; a prvalue is not one (/5's `T t(E)`, a user-defined conversion), nor an xvalue to an
+    -- lvalue reference
+    | some _, .classT d, .classT b => do
+      -- [basic.lval]/7: a class prvalue operand is materialized, an xvalue (S90: observable for an rvalue reference), its
+      -- destructor potentially invoked ([class.temporary]/1)
+      let r ← if rv && r.cat == .prvalue then do
+          env.dtorCheck r.ty; pure { r with e := tempOf r.const r.ty r.e, cat := .xvalue }
+        else pure r
+      if r.cat == .prvalue || (r.cat == .xvalue && !rv) then viaTemp r
       else if r.const && !c then err env "a cast cannot remove const here"
       -- /2: not from a virtual base class or a base class of one
       else if env.view.transitivelyVirtual d b then err env "a cast to a derived class from a virtual base class or a base class of one"
       else do
         let n ← env.basePath d b
         if !anyAcc && !env.baseOk b d then err env "the base class is inaccessible here"
-        else pure { e := .refGlv (.downcastRef d n (.addr r.e)), ty := t, cat := .lvalue, const := c }
+        else pure { e := .refGlv (.downcastRef d n (.addr r.e)), ty := t, cat := cat, const := c }
     | _, _, _ => do
-      -- [expr.static.cast]/4: as `T t(E)`, for a reference bound directly to an lvalue of the
-      -- type or of a class derived from it
+      -- [expr.static.cast]/5: as `T t(E)`, for a reference bound directly to an lvalue of the type or of a class derived
+      -- from it; /3 (S90): an lvalue to an rvalue reference to a type reference-compatible with its type, the result
+      -- referring to the object or its base class subobject, a bit-field's value materialized (`viaTemp`); an xvalue
+      -- binds an rvalue reference directly by /5
       let r' ← env.asBase t (refPrvalue c r) anyAcc
-      if r'.cat == .lvalue && r'.ty == t && (c || !r'.const) && r'.bit.isNone then
-        pure { e := r'.e, ty := t, cat := .lvalue, const := c }
+      if (r'.cat == .lvalue || (rv && r'.cat == .xvalue)) && r'.ty == t && (c || !r'.const) && r'.bit.isNone then
+        pure { e := r'.e, ty := t, cat := cat, const := c }
+      else if rv && r'.cat == .lvalue && r'.bit.isSome then viaTemp { rvalue r' with bit := none }
       else viaTemp r'
   | .enumT id, _ =>
     -- [expr.static.cast]/8
@@ -4803,8 +4871,8 @@ def castExpr (env : Env) (kind : CastKind) (c : Bool) (to : Ty) (r : R) : Except
   if kind == .static || !castAway to r then staticCast env kind c to r
   else if constCastApplies to r then constCast env to r
   else match to with
-    | .ref tc t => do
-      let s ← staticCast env kind c (.ref (tc || r.const) (Overload.addConstOf t r.ty)) r
+    | .ref tc t rv => do
+      let s ← staticCast env kind c (.ref (tc || r.const) (Overload.addConstOf t r.ty) rv) r
       -- the static_cast binds a temporary of its own or an rvalue: [I] CWG 2878 (`staticCast`)
       let own := match s.e with | .constObj (.temp ..) => true | _ => false
       if !tc && (r.cat != .lvalue || own) then
@@ -6218,7 +6286,7 @@ def isDesig : Init → Bool
 reference, its referent ([expr.type]/1). -/
 def staticVar (s : StaticInfo) : R :=
   match s.ty with
-  | .ref c t => { e := .refGlv (.load (.ptr c t) (.var (.var s.id) true)), ty := t, cat := .lvalue, const := c }
+  | .ref c t _ => { e := .refGlv (.load (.ptr c t) (.var (.var s.id) true)), ty := t, cat := .lvalue, const := c }
   | t => { e := .var (.var s.id) true, ty := t, cat := .lvalue, const := s.const }
 
 /-- A static member named by `C::m` or `E.m`, as class member lookup found it (`mf`: declared in
@@ -6341,7 +6409,7 @@ def Env.allocResolve (env : Env) (cands : List FunSig) (as : List R) : Except Er
     if sig.params.length != m then pure (sig, none)
     else do
       let icss ← (sig.params.zip as).mapM fun (pt, r) => match pt with
-        | .ref c t => icsRef env c t r
+        | .ref c t rv => icsRef env c t r rv
         | _ => icsValue env pt r
       pure (sig, icss.mapM id)
   let viable := tried.filterMap fun (sig, o) => o.map (sig, ·)
@@ -6423,7 +6491,7 @@ def Env.selectAllocFn (env : Env) (n : String) (cands : List (List Ty × Option 
     if ps.length != m then pure ((ps, f), none)
     else do
       let icss ← (ps.zip as).mapM fun (pt, r) => match pt with
-        | .ref c t => icsRef env c t r
+        | .ref c t rv => icsRef env c t r rv
         | _ => icsValue env pt r
       pure ((ps, f), icss.mapM id)
   let viable := tried.filterMap fun (x, o) => o.map (x, ·)
@@ -6442,8 +6510,8 @@ new(std::size_t, const std::nothrow_t&)` and `operator new(std::size_t, std::ali
 operator-function-ids are accepted by origin only, DESIGN.md component 12), so the shapes are these functions. -/
 def replaceableForm : List Ty → Option (Bool × Bool)
   | [.basic .ulong, .enumT _] => some (true, false)
-  | [.basic .ulong, .ref true (.classT _)] => some (false, true)
-  | [.basic .ulong, .enumT _, .ref true (.classT _)] => some (true, true)
+  | [.basic .ulong, .ref true (.classT _) _] => some (false, true)
+  | [.basic .ulong, .enumT _, .ref true (.classT _) _] => some (true, true)
   | _ => none
 
 /-- S62: the parameter-type-list of the non-allocating form `operator new(std::size_t, void*)` ([new.delete.placement]),
@@ -6524,7 +6592,7 @@ def allocParamName : Ty → String
   | .basic .ulong => "std::size_t"
   | .ptr false (.basic .void) => "void*"
   | .enumT _ => "std::align_val_t"
-  | .ref true (.classT _) => "const std::nothrow_t&"
+  | .ref true (.classT _) _ => "const std::nothrow_t&"
   | _ => "?"
 
 /-- S62: [expr.new]/1: the allocated type is a complete object type, not an abstract class type (nor an array of one); the
@@ -6579,7 +6647,7 @@ def memberAccess (env : Env) (obj : R) (cls desig : ClassId) (n : String) : Exce
     if !env.memberOkIn hs d (some o) then err env s!"'{n}' is a private or protected member"
     else match ty with
       -- [expr.ref]/8: a reference member designates the object it is bound to
-      | .ref c t => pure { e := .refGlv (.load (.ptr c t) (.member cid j oe)), ty := t, cat := .lvalue, const := c }
+      | .ref c t _ => pure { e := .refGlv (.load (.ptr c t) (.member cid j oe)), ty := t, cat := .lvalue, const := c }
       | t =>
         -- the qualification is the union of the object's and the member's
         let c := const || mc
@@ -6651,7 +6719,7 @@ def condConv (env : Env) (e1 e2 : R) : Except Err (Option (Bool × Except Err R)
 
 /-- The type is class `x` or a reference to it ([over.best.ics.general]/4). -/
 def ofClass (x : ClassId) : Ty → Bool
-  | .classT y | .ref _ (.classT y) => x == y
+  | .classT y | .ref _ (.classT y) _ => x == y
   | _ => false
 
 /-- `x == y` and `x != y` where an operand has a class type with a member `operator==`
@@ -6699,7 +6767,7 @@ def eqOperator (env : Env) (op : String) (x y : R) : Except Err R := do
     match c.m.params with
     | [pt] => do
       let ai ← match pt with
-        | .ref q t => icsRef env q t a
+        | .ref q t rv => icsRef env q t a rv
         | _ => icsValue env pt a
       let oi := if c.m.static then some (anyObj c) else icsObject env c.obj c.m.const c.m.refQual o
       pure (k, do let oi ← oi; let ai ← ai; pure ((if rw.reversed then [ai, oi] else [oi, ai]), rw))
@@ -6774,7 +6842,7 @@ def typeidTy (t : Ty) : Ty :=
     | fuel + 1, .array _ e n => .array false (unq fuel e) n
     | _, t => t
   match t with
-  | .ref _ u => unq 1000 u
+  | .ref _ u _ => unq 1000 u
   | u => unq 1000 u
 
 def isScalarTy : Ty → Bool
@@ -6861,7 +6929,7 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
           -- /4: otherwise only a data member in an unevaluated operand, where only its type counts
           else if v.method || !env.unevaluated then err env s!"the non-static member '{n}' is named without an object"
           else match v.ty with
-            | .ref c t => pure { e := .intLit .int 0, ty := t, cat := .lvalue, const := c }
+            | .ref c t _ => pure { e := .intLit .int 0, ty := t, cat := .lvalue, const := c }
             | t => pure { e := .intLit .int 0, ty := t, cat := .lvalue, const := v.const, bit := v.bit }
         | none =>
         -- [basic.def.odr]/10: a variable of an enclosing function is not odr-usable in a member
@@ -6887,7 +6955,7 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
         | none =>
         match v.ty with
         -- [expr.type]/1: the expression has the referenced type and designates the referent
-        | .ref c t => .ok { e := .refGlv (.load (.ptr c t) (.var (.var id) v.global)), ty := t, cat := .lvalue, const := c }
+        | .ref c t _ => .ok { e := .refGlv (.load (.ptr c t) (.var (.var id) v.global)), ty := t, cat := .lvalue, const := c }
         | _ => .ok { e := .var (.var id) v.global, ty := v.ty, cat := .lvalue, const := v.const }
       | none =>
         if env.foundFunction r then err env s!"naming the function '{n}' other than to call it is not in the reference yet"
@@ -7028,7 +7096,7 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
         match mf.ent.bind fun v => if v.field.isSome then some (v.ty, v.const, v.bit) else none with
         | some (ty, c, w) =>
           match ty with
-          | .ref c t => pure { e := .intLit .int 0, ty := t, cat := .lvalue, const := c }
+          | .ref c t _ => pure { e := .intLit .int 0, ty := t, cat := .lvalue, const := c }
           | t => pure { e := .intLit .int 0, ty := t, cat := .lvalue, const := c, bit := w }
         | none => err env s!"no member named '{m}'"
     | .unary op a => do
@@ -7060,7 +7128,8 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
           else pure { e := .deref r.e, ty := pt, cat := .lvalue, const := c }
         | _ => err env "indirection requires a pointer"
       | "&" =>
-        if r.cat != .lvalue then err env "cannot take the address of a prvalue"
+        if r.cat == .xvalue then err env "cannot take the address of an xvalue ([expr.unary.op]/3: the operand of '&' shall be an lvalue)"
+        else if r.cat != .lvalue then err env "cannot take the address of a prvalue"
         else if r.bit.isSome then err env "the address of a bit-field"     -- [expr.unary.op]/3, [class.bit]/3
         else pure { e := .addr r.e, ty := .ptr r.const r.ty, cat := .prvalue }
       | "++" | "--" => do
@@ -7159,7 +7228,7 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
             -- [expr.assign]/8: the list initializes the parameter of the operator function, its
             -- sequence a list-initialization sequence ([over.ics.list])
             pure { ics := fun pt rv => icsList fuel env pt cs rv
-                   conv := fun pt rv => elabArg fuel env (match pt with | .ref c t => .ref (c || rv) t | t => t) (.braced cs) }
+                   conv := fun pt rv => elabArg fuel env (match pt with | .ref c t k => .ref (c || rv) t k | t => t) (.braced cs) }
           | _ => do pure (Arg.ofR env (← elabExpr fuel env b))
         match ← selectAssign env ci l arg with
         | .ok (_, r) => pure r
@@ -7768,7 +7837,7 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
           let m := c.m
           if m.params.length != args.length then pure (k, none) else do
           let icss ← (m.params.zip as).mapM fun (pt, a) => match a, pt with
-            | .inl r, .ref c t => icsRef env c t r
+            | .inl r, .ref c t rv => icsRef env c t r rv
             | .inl r, _ => icsValue env pt r
             | .inr cs, _ => icsList fuel env pt cs
           pure (k, do let o ← objIcs c; let s ← icss.mapM id; pure (o :: s))
@@ -7915,7 +7984,7 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
           if sig.params.length < m || (sig.defaults.drop m).any (·.isNone) then pure (sig, none)
           else do
             let icss ← (sig.params.zip as).mapM fun (pt, a) => match a, pt with
-              | .inl r, .ref c t => icsRef env c t r
+              | .inl r, .ref c t rv => icsRef env c t r rv
               | .inl r, _ => icsValue env pt r
               | .inr cs, _ => icsList fuel env pt cs
             pure (sig, icss.mapM id)
@@ -7955,9 +8024,9 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
             pure (callResult sig.ret sig.retConst (.call sig.fn vs .unset))
       | _ => err env "a call of something other than a named function is not in the reference yet"
     -- [expr.dynamic.cast]: to an lvalue reference type, throwing on failure (/10)
-    | .cast .dynamic _ (.ref c t) a => do
-      checkTy env (.ref c t)
-      dynCastRef env c t (← elabExpr fuel env a)
+    | .cast .dynamic _ (.ref c t rv) a => do
+      checkTy env (.ref c t rv)
+      dynCastRef env c t rv (← elabExpr fuel env a)
     | .cast .dynamic _ to a => do
       checkTy env to
       dynCast env to (← elabExpr fuel env a)
@@ -7977,7 +8046,7 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
     | .sizeofType ty => do
       checkTy env ty
       -- [expr.sizeof]/1: not an incomplete type
-      let ty' := match ty with | .ref _ r => r | r => r
+      let ty' := match ty with | .ref _ r _ => r | r => r
       -- nor a function type
       if (match ty' with | .func .. => true | _ => false) then err env "sizeof applied to a function type ([expr.sizeof]/1)"
       else if !env.complete ty' then err env "sizeof applied to an incomplete type"
@@ -7985,7 +8054,7 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
     | .alignofType ty => do
       checkTy env ty
       -- [expr.alignof]/1: a complete object type, an array thereof or a reference to one
-      let ty' := match ty with | .ref _ r => r | r => r
+      let ty' := match ty with | .ref _ r _ => r | r => r
       if !env.complete ty' then err env "alignof applied to an incomplete type"
       else pure (prInt .ulong (.intLit .ulong (env.alignOfTy ty)))
     | .member a n arrow | .memberQ a _ n arrow => do
@@ -8004,27 +8073,29 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
         else memberAccess env obj id q n
       | .classT id, _ => memberAccess env obj id id n
       | _, _ => err env s!"the operand of '{if arrow then "->" else "."}' does not have class type"
-    | .braceCast _ (.ref rc t) cs => do
+    | .braceCast _ (.ref rc t rv) cs => do
       -- [expr.type.conv]/2: a reference type, "direct-initializing an invented variable `t` of type `T` from the
-      -- initializer and then using `t` as the result", an lvalue for an lvalue reference: [dcl.init.list]/3.9 from
-      -- the one element if the referenced type is reference-related to its type, without narrowing; otherwise
-      -- /3.10, a prvalue of the referenced type copy-list-initialized from the list and bound (`RefUse.cast`)
-      checkTy env (.ref rc t)
+      -- initializer and then using `t` as the result", an lvalue for an lvalue reference, an xvalue for an rvalue
+      -- reference (S90, [expr.type]/1): [dcl.init.list]/3.9 from the one element if the referenced type is
+      -- reference-related to its type, without narrowing; otherwise /3.10, a prvalue of the referenced type
+      -- copy-list-initialized from the list and bound (`RefUse.cast`)
+      checkTy env (.ref rc t rv)
+      let cat : Cat := if rv then .xvalue else .lvalue
       let listRef (cs : List Init) : Except Err R :=
-        if !rc then err env "a reference to a non-const type cannot bind to a temporary"
+        if !rc && !rv then err env "a reference to a non-const type cannot bind to a temporary"
         else do
           env.dtorCheck t
           let v ← listValue fuel env t cs false
-          pure { e := .constObj (.temp t v), ty := t, cat := .lvalue, const := true }
+          pure { e := if rc then .constObj (.temp t v) else .temp t v, ty := t, cat := cat, const := rc }
       match cs with
       | [.expr e] => do
         let r ← elabExpr fuel env e
         if env.refRelated t r.ty then
-          match ← bindRef env rc t r .cast with
+          match ← bindRef env rc t rv r .cast with
           | (.addr x, _) =>
-            let own := match x with | .constObj (.temp ..) => true | _ => false
+            let own := match x with | .constObj (.temp ..) | .temp .. => true | _ => false
             if own && narrowing env t r then do env.constStop (rvalue r).e; err env "narrowing conversion in a braced initializer"
-            else pure { e := x, ty := t, cat := .lvalue, const := rc }
+            else pure { e := x, ty := t, cat := cat, const := rc }
           | _ => err env "internal: a reference initialized by a braced-init-list"
         else listRef cs
       | _ => listRef cs
@@ -8085,7 +8156,7 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
       | .var (.var id) _, some inc =>
         if id == inc then err env "sizeof applied to an array whose bound is not known yet" else pure ()
       | _, _ => pure ()
-      let ty' := match r.ty with | .ref _ x => x | x => x
+      let ty' := match r.ty with | .ref _ x _ => x | x => x
       if !env.complete ty' then err env "sizeof applied to an incomplete type"
       -- [expr.sizeof]/1: nor to a glvalue that designates a bit-field
       else if r.cat != .prvalue && r.bit.isSome then err env "sizeof applied to a bit-field"
@@ -8120,7 +8191,7 @@ def classArgs (fuel : Nat) (env : Env) (ci : ClassInfo) (args : List Init) (ctx 
     for (a, pt) in args.zip c.params do
       match a with
       | .expr e =>
-        let target := match pt with | .ref _ t => t | t => t
+        let target := match pt with | .ref _ t _ => t | t => t
         let re ← elabExpr fuel env e
         if isList && narrowing env target re then
           env.constStop (rvalue re).e   -- a constant source would not narrow
@@ -8138,7 +8209,7 @@ def elabArg (fuel : Nat) (env : Env) (pt : Ty) (a : Expr) : Except Err TExpr :=
     | .classT _ => env.dtorCheck pt
     | _ => pure ()
     let related : Except Err (Option R) := match a, pt with
-      | .braced [.expr e], .ref _ t => do
+      | .braced [.expr e], .ref _ t _ => do
         let r ← elabExpr fuel env e
         pure (if env.refRelated t r.ty then some r else none)
       | _, _ => pure none
@@ -8146,21 +8217,23 @@ def elabArg (fuel : Nat) (env : Env) (pt : Ty) (a : Expr) : Except Err TExpr :=
     | some r => do
       -- [dcl.init.list]/3.9: a reference to a type reference-related to that of the one element is
       -- initialized from it, without narrowing
-      let (c, t) := match pt with | .ref c t => (c, t) | t => (false, t)
-      let (p, _) ← bindRef env c t r .argument
+      let (c, t, rv) := match pt with | .ref c t rv => (c, t, rv) | t => (false, t, false)
+      let (p, _) ← bindRef env c t rv r .argument
       match p with
-      | .addr (.constObj (.temp ..)) => if narrowing env t r then do env.constStop (rvalue r).e; err env "narrowing conversion in a braced initializer" else pure p
+      | .addr (.constObj (.temp ..)) | .addr (.temp ..) => if narrowing env t r then do env.constStop (rvalue r).e; err env "narrowing conversion in a braced initializer" else pure p
       | _ => pure p
     | none =>
     match a, pt with
-    | .braced cs, .ref c t =>
-      -- [dcl.init.list]/3.10: a prvalue of the referenced type, copy-list-initialized
-      if !c then err env "a reference to a non-const type cannot bind to a temporary"
+    | .braced cs, .ref c t rv =>
+      -- [dcl.init.list]/3.10: a prvalue of the referenced type, copy-list-initialized (S90: for an rvalue reference to
+      -- non-const too, no const object)
+      if !c && !rv then err env "a reference to a non-const type cannot bind to a temporary"
       else do
         env.dtorCheck t
-        pure (.addr (.constObj (.temp t (← listValue fuel env t cs false))))
+        let v ← listValue fuel env t cs false
+        pure (.addr (if c then .constObj (.temp t v) else .temp t v))
     | .braced cs, _ => do env.paramValue pt (← listValue fuel env pt cs false)
-    | _, .ref c t => do pure (← bindRef env c t (← elabExpr fuel env a) .argument).1
+    | _, .ref c t rv => do pure (← bindRef env c t rv (← elabExpr fuel env a) .argument).1
     | _, _ => do env.paramValue pt (← convertTo env pt (← elabExpr fuel env a))
 
 /-- [over.ics.list]: the implicit conversion sequence of the braced-init-list `cs` to a parameter of
@@ -8180,7 +8253,9 @@ def icsList (fuel : Nat) (env : Env) (pt : Ty) (cs : List Init) (rv : Bool := fa
       else if ← tries (do pure (.build pt (← initBraced fuel trial pt [] cs))) then pure (some (.user (.aggregate x) { src := pt }))
       else pure none
     match pt with
-    | .ref c t =>
+    | .ref c t rv' =>
+      -- S90: an rvalue reference parameter by its type, or by `rv` (the implicit move assignment operator's, S30)
+      let rv := rv || rv'
       -- /9, [dcl.init.list]/3.9: one element to whose type the referenced type is reference-related
       -- binds the reference ([over.ics.ref]); otherwise the reference binds a temporary
       -- copy-list-initialized from the list (/3.10), which an lvalue reference to non-const cannot
@@ -8291,7 +8366,7 @@ def initElided (fuel : Nat) (env : Env) (ty : Ty) (path : List Nat) (cs : List I
         | _ => err env "internal: string for a non-character array"
       | .list sub, none => do pure (← initBraced fuel env ty path sub, rest)
       | _, none => initElems fuel env et n path 0 cs
-    | .ref c t, cl :: rest => do
+    | .ref c t rv, cl :: rest => do
       -- a reference member is copy-initialized from an expression ([dcl.init.ref]/5, `RefUse.member`: a temporary
       -- it binds is the full-expression's until the owner of the aggregate extends it, `extendInits`; S44), without
       -- a narrowing conversion to the temporary's type (a braced list, [dcl.init.list]/3.4's example `S2 s22 { 1.0,
@@ -8299,19 +8374,21 @@ def initElided (fuel : Nat) (env : Env) (ty : Ty) (path : List Nat) (cs : List I
       -- reference-related to) or /3.10 (a prvalue of the referenced type copy-list-initialized, to which it is
       -- bound; before S44 always from the one element, and `{}` called ill-formed, a bug)
       let one (r : R) : Except Err Inits := do
-        let (p, _) ← bindRef env c t r .member
+        let (p, _) ← bindRef env c t rv r .member
         match p with
-        | .addr (.constObj (.temp ..)) =>
+        | .addr (.constObj (.temp ..)) | .addr (.temp ..) =>
           if narrowing env t r then do env.constStop (rvalue r).e; err env "narrowing conversion in a braced initializer"
           else pure [(path, p)]
         | _ => pure [(path, p)]
+      -- S90: a temporary an rvalue reference to non-const binds is no const object
+      let tempOfRef (v : TExpr) : TExpr := if c then .constObj (.temp t v) else .temp t v
       let listRef (cs : List Init) : Except Err Inits :=
-        if !c then err env "a reference to a non-const type cannot bind to a temporary"
+        if !c && !rv then err env "a reference to a non-const type cannot bind to a temporary"
         else match t, cs with
           | .classT _, _ => do
             env.dtorCheck t
-            pure [(path, .addr (.constObj (.temp t (← listValue fuel env t cs false))))]
-          | _, [] => pure [(path, .addr (.constObj (.temp t (zeroValue env t))))]
+            pure [(path, .addr (tempOfRef (← listValue fuel env t cs false)))]
+          | _, [] => pure [(path, .addr (tempOfRef (zeroValue env t)))]
           | _, [.expr e] => do one (← elabExpr fuel env e)
           | _, _ => err env "a reference is initialized from one expression"
       match cl with
@@ -8749,17 +8826,26 @@ def countInit (fuel : Nat) (env : Env) (et : Ty) (cs : List Init) (k : Nat) : Ex
 
 
 /-- [expr.prim.id.unqual]/15 (S54): the (possibly parenthesized) operand of a return statement that is an id-expression
-designating an implicitly movable entity, "a variable with automatic storage duration that is ... a non-volatile object"
-(a local or a parameter of the function, `TExpr.var` without static storage duration; the subset has no volatile, no
-rvalue references, no lambdas or coroutines, so every intervening scope is a block scope), is move-eligible: an xvalue.
+designating an implicitly movable entity, "a variable with automatic storage duration that is either a non-volatile
+object or an rvalue reference to a non-volatile object type" (a local or a parameter of the function, `TExpr.var` without
+static storage duration, or since S90 such a variable of rvalue reference type, `rvLocal`, whose glvalue is the
+`refGlv` of its cell; the subset has no volatile, no lambdas or coroutines, so every intervening scope is a block scope),
+is move-eligible: an xvalue.
 Before S54 an lvalue, a bug: `int& f() { int x = 1; return x; }` was accepted (a non-const lvalue reference does not bind
 to an xvalue, [dcl.init.ref]/5), and so was `S f() { S s; return s; }` for a class whose copy constructor takes `S&`.
 [I] A throw-expression's operand, also move-eligible where no try-block's scope intervenes, is not yet treated so
 (CLAUDE.md "Next"). -/
-def moveEligible (e : Expr) (r : R) : R :=
+def moveEligible (e : Expr) (r : R) (rvLocal : Bool := false) : R :=
   match e, r.e with
   | .ident .., .var (.var _) false => if r.cat == .lvalue then { r with cat := .xvalue } else r
+  | .ident .., .refGlv (.load _ (.var (.var _) false)) => if rvLocal && r.cat == .lvalue then { r with cat := .xvalue } else r
   | _, _ => r
+
+/-- S90: whether the expression is an id-expression naming a variable of rvalue reference type (`moveEligible`). -/
+def Env.namesRvalueRef (env : Env) (e : Expr) : Bool :=
+  match e with
+  | .ident _ ref => (env.bound ref).any fun v => match v.ty with | .ref _ _ true => true | _ => false
+  | _ => false
 
 /-- The case and default labels of a switch body, not entering nested switches
 ([stmt.switch]/4). -/
@@ -9547,7 +9633,7 @@ def elabVar (env : Env) (d : VarDecl) (global : Bool) (key : VarKey) :
   -- S77: the alignment its alignment-specifiers require ([dcl.align]), for the machine
   let env' ← env'.alignVar d ty id
   match ty with
-  | .ref c t =>
+  | .ref c t rv =>
     -- [class.temporary]/6: the glvalue the reference binds, each temporary whose lifetime it extends replaced by
     -- `TExpr.extend` with an ID of its own (`extendRoots`), created where the initializer evaluates it, so in the
     -- initializer's order and within its full-expression (before S43 declared first, a full-expression of its own:
@@ -9555,15 +9641,16 @@ def elabVar (env : Env) (d : VarDecl) (global : Bool) (key : VarKey) :
     -- a bug), and those temporaries, whether const objects
     -- (S44: and the temporaries its reference members bind, recursively, `extendObject`)
     let sub : ExtendSub := fun env tt v => extendObject 1000 global env tt v
+    -- the temporary of the referenced type, `cv1 T4` ([dcl.init.ref]/5): a const object for a reference to const, not
+    -- for an rvalue reference to non-const (S90)
     let fresh (env : Env) (tt : Ty) (v : TExpr) : Env × TExpr × List (TempId × Ty × TExpr × Bool) :=
       let (env, tmp) := env.newTemp
       let (env, v, ts) := sub env tt v
-      (env, .extend tmp global tt v, (tmp, tt, v, true) :: ts)
+      (env, .extend tmp global tt v, (tmp, tt, v, c) :: ts)
     let bind (r0 : R) (list : Bool) : Except Err (Env × TExpr × List (TempId × Ty × TExpr × Bool)) := do
-      -- [dcl.init.ref]/5: to the base class subobject, of a temporary materialized from a prvalue
-      let r0 := refPrvalue c r0
-      let r ← if r0.bit.isNone && (c || !r0.const || r0.cat == .prvalue) then env'.asBase t r0 else pure r0
-      match ← bindRef env' c t r .variable with
+      -- [dcl.init.ref]/5: to the base class subobject, of a temporary materialized from a prvalue (`refOperand`)
+      let r ← refOperand env' c t rv r0
+      match ← bindRef env' c t rv r .variable with
       | (_, some v) =>
         if list && narrowing env' t r then do env.constStop (rvalue r).e; err env "narrowing conversion in a braced initializer"
         -- [dcl.init.ref]/5.3, /5.4: a temporary of the referenced type, `cv1 T4`
@@ -9571,13 +9658,15 @@ def elabVar (env : Env) (d : VarDecl) (global : Bool) (key : VarKey) :
       | (p, none) =>
         match extendRoots global env' sub r.e with
         | .found env'' e ts => pure (env'', .addr e, ts)
-        | .none =>
-          if r.cat != .xvalue then pure (env', p, [])
-          else err env "extending the lifetime of this temporary is not in the reference yet"
+        -- S90: an xvalue that designates no temporary of [class.temporary]/6's list (a cast to an rvalue reference of a
+        -- variable, a call returning one) extends nothing; before S90 every xvalue designated such a temporary or a
+        -- move-eligible variable (S54, a return statement's), and this was a stop
+        | .none => pure (env', p, [])
     -- [dcl.init.ref]/3: a reference needs an initializer; [dcl.init.list]/3 for braces
     let listPr (cs : List Init) : Except Err (Env × TExpr × List (TempId × Ty × TExpr × Bool)) :=
-      -- [dcl.init.list]/3.10: a prvalue, copy-list-initialized, to which the reference binds
-      if !c then err env "a reference to a non-const type cannot bind to a temporary"
+      -- [dcl.init.list]/3.10: a prvalue, copy-list-initialized, to which the reference binds (S90: an rvalue reference
+      -- to non-const too)
+      if !c && !rv then err env "a reference to a non-const type cannot bind to a temporary"
       else match t with
         | .classT _ => do
           env'.dtorCheck t
@@ -10139,7 +10228,7 @@ def inheritedOf (env : Env) (d : ClassDef) (info : ClassInfo) (own : List CtorIn
       let paths := ways.filterMap (env.inheritPath info)
       let subs := (paths.filterMap (·.getLast?)).eraseDups
       let exclSingle := match c.params.head? with
-        | some (.ref _ (.classT p)) => refRel origin p && refRel p d.id
+        | some (.ref _ (.classT p) _) => refRel origin p && refRel p d.id
         | _ => false
       let tie : Overload.CtorOrigin :=
         { cls := origin.val, bases := ((env.view.closure origin).filter (· != origin)).map (·.val),
@@ -10256,14 +10345,14 @@ def copyCtorDef (senv : MemberInfo → ClassId → Env) (info : ClassInfo) (abst
   -- the parameter, `X&` or `const X&`, names the object copied from ([class.copy.ctor]/15): a
   -- variable no event declares, keyed by its function and position
   let (env, pid) := env.declareVar (.param c.fn 0)
-  let pc := match c.params with | [Ty.ref k _] => k | _ => true
+  let pc := match c.params with | [Ty.ref k _ _] => k | _ => true
   let src : TExpr := .refGlv (.load (.ptr pc cty) (.var (.var pid) false))
   let rec copyElem (cenv : Env) (fuel : Nat) (t : Ty) (x : TExpr) (path : List Nat) : Except Err Inits :=
     match fuel with
     | 0 => err env "objects nested too deeply"
     | fuel + 1 =>
       match t with
-      | .ref c rt => pure [(path, .load (.ptr c rt) x)]
+      | .ref c rt _ => pure [(path, .load (.ptr c rt) x)]
       | .classT m => do pure [(path, ← copyFrom cenv m { e := x, ty := t, cat := .lvalue, const := pc } true)]
       | .array _ et n => (List.range n).flatMapM fun i => do
           -- [except.ctor]/3: each element, once copied, is known to be initialized
@@ -10294,7 +10383,7 @@ def copyCtorDef (senv : MemberInfo → ClassId → Env) (info : ClassInfo) (abst
     else vparts
   let vinits := if vinit.isEmpty then vinits else startSteps [] vparts ++ vinits
   let inits := withStates info [] parts
-  let tf : TFun := { fn := c.fn, ret := .basic .void, params := [(pid, .ref pc cty)],
+  let tf : TFun := { fn := c.fn, ret := .basic .void, params := [(pid, .ref pc cty false)],
                      body := [], line := line, inits := inits, vinits := vinits, finish := finishSteps }
   pure { env with methods := tf :: env.methods, defined := tf.fn :: env.defined }
 
@@ -10308,7 +10397,7 @@ def assignDef (acc : List ClassId) (info : ClassInfo) (line : Nat) (env : Env) (
   let vinit := info.vinit
   -- its parameter, keyed by its function and position ([class.copy.assign]/12)
   let (env, pid) := env.declareVar (.param a.fn 0)
-  let pc := match a.param with | .ref c _ => c | _ => false
+  let pc := match a.param with | .ref c _ _ => c | _ => false
   let src : TExpr := .refGlv (.load (.ptr pc cty) (.var (.var pid) false))
   let self : TExpr := .deref .thisPtr
   let rec elemAssign (aenv : Env) (fuel : Nat) (t : Ty) (dst sx : TExpr) (dc sc : Bool) : Except Err (List TExpr) :=
@@ -10348,7 +10437,7 @@ def assignDef (acc : List ClassId) (info : ClassInfo) (line : Nat) (env : Env) (
     let some p := env.view.virtualPath? info.id v | err env "internal: the path to a virtual base class"
     let aenv := { env with access := info.id :: acc, this? := some (info.id, false), subobject := some (v, info.id) }
     pure (asSub (some v) (← elemAssign aenv 100 (.classT v) (env.toBase info.id p self) (env.toBase info.id p src) false pc))
-  let tf : TFun := { fn := a.fn, ret := .ref false cty, params := [(pid, .ref pc cty)],
+  let tf : TFun := { fn := a.fn, ret := .ref false cty false, params := [(pid, .ref pc cty false)],
                      body := es.map (TStmt.expr line ·) ++ [.ret line (some .thisPtr)], line := line,
                      vbody := ves.map (TStmt.expr line ·) }
   pure { env with methods := tf :: env.methods, defined := tf.fn :: env.defined }
@@ -10517,7 +10606,7 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
     -- the return types differ in their top-level const ([dcl.fct]/1)
     if m.ret == v.ret then return ← err env s!"the return type of '{m.name}' differs from that of the function it overrides"
     let cov : Option (Bool × ClassId × Bool × ClassId) := match m.ret, v.ret with
-      | .ptr dc (.classT x), .ptr bc (.classT y) | .ref dc (.classT x), .ref bc (.classT y) => some (dc, x, bc, y)
+      | .ptr dc (.classT x), .ptr bc (.classT y) | .ref dc (.classT x) _, .ref bc (.classT y) _ => some (dc, x, bc, y)
       | _, _ => none
     let some (dc, x, bc, y) := cov | return ← err env s!"the return type of '{m.name}' differs from that of the function it overrides"
     if dc && !bc then return ← err env s!"the return type of '{m.name}' is more cv-qualified than that of the function it overrides"
@@ -10607,7 +10696,7 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
   -- constructors ([class.ctor]): those the class declares, each identified by its position
   let cty : Ty := .classT d.id
   let isCopyParams (ps : List Ty) : Bool := match ps with
-    | [.ref _ t] => t == cty
+    | [.ref _ t false] => t == cty
     | _ => false
   let userDefs := d.methods.filter (·.ctor)
   let rec checkC (seen : List (List Ty)) : List MethodDef → Except Err Unit
@@ -10619,6 +10708,10 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
       if ps.any (· == .basic .void) then return ← err env "a parameter cannot have type void"
       -- [class.mem.general]/8: a member is not declared twice
       if seen.contains ps then return ← err env "a constructor is declared twice"
+      -- S90, [class.copy.ctor]/2: a user-declared move constructor changes the implicit declarations (/8, [class.copy.assign]/4),
+      -- and the implicit move constructor is not modelled (MODEL.md 14's [I]: an xvalue is copied by the copy constructor)
+      if (match ps with | [.ref _ t true] => t == cty | _ => false) then
+        return ← err env "a move constructor ([class.copy.ctor]/2) is not in the reference yet"
       -- [class.copy.ctor]/5: a constructor whose only parameter is of its class type
       if ps == [cty] then return ← err env "a constructor cannot take its own class by value"
       -- [dcl.fct.def.default]/1: only a default or copy constructor is defaulted here
@@ -10737,11 +10830,16 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
     -- /10: in the case of a variant member, the selected constructor not trivial (S60)
     pure (oks.all id && !copyDtorUnusable && !env.variantCopyNontrivial d.isUnion pcs)
   let membersCopyOk ← copyOkFor true
+  -- S90, /10: "for the copy constructor, a non-static data member of rvalue reference type"
+  let rvMember := ms.any fun m => !m.base && match m.ty with | .ref _ _ true => true | _ => false
+  let rvRefMember := rvMember || pcs.any fun m => match scalarOf m.ty with
+    | .classT id => ((env.cls? id).map (·.rvRefMember)).getD false
+    | _ => false
   -- /7: the implicitly declared copy constructor takes `const X&` if each potentially constructed
   -- subobject of a class type M (or array thereof) has a copy constructor whose first parameter is
   -- of type `const M&`, else `X&`
   let copyConst := pcs.all fun m => match scalarOf m.ty with
-    | .classT id => ((env.cls? id).map fun c => c.ctors.any fun k => k.copy && k.params == [.ref true (.classT id)]).getD true
+    | .classT id => ((env.cls? id).map fun c => c.ctors.any fun k => k.copy && k.params == [.ref true (.classT id) false]).getD true
     | _ => true
   -- [class.dtor]/7: a defaulted destructor (implicitly declared or `= default`) is deleted by such a
   -- subobject; /13, /14: a user-provided one calls the subobjects' destructors, which must be usable.
@@ -10757,14 +10855,15 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
   let userCopy := userDefs.find? fun m => isCopyParams (m.params.map (·.ty))
   -- S86: for an explicitly-defaulted definition outside the class of a copy constructor the class declares taking `X&`:
   -- deleted ([class.copy.ctor]/10), computed only where the class declares one
-  let outCopyN ← if userDefs.any (fun m => !m.defaulted && !m.deleted && m.params.map (·.ty) == [.ref false cty]) then
+  let outCopyN ← if userDefs.any (fun m => !m.defaulted && !m.deleted && m.params.map (·.ty) == [.ref false cty false]) then
       (!·) <$> copyOkFor false else pure false
   -- [class.copy.ctor]/12: and no virtual functions or virtual base classes
   let trivialCopy := !poly && vinit.isEmpty && membersTrivial && (userCopy.map (·.defaulted)).getD true
   -- assignment operators ([over.assign], [class.copy.assign]): those the class declares
   let asgDefs := d.methods.filter (·.name == "operator=")
   let isCopyParam (t : Ty) : Bool := match t with
-    | .ref _ t => t == cty
+    | .ref _ t false => t == cty
+    | .ref .. => false
     | t => t == cty
   let rec checkA (seen : List (Ty × Bool × Option Bool)) : List MethodDef → Except Err Unit
     | [] => pure ()
@@ -10778,6 +10877,10 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
         | .array .. | .func .. => return ← err env "a function cannot return an array or a function"   -- [dcl.fct]/11
         | _ => pure ()
         if p.ty == .basic .void then return ← err env "a parameter cannot have type void"
+        -- S90, [class.copy.assign]/3: a user-declared move assignment operator changes the implicit declarations (/4,
+        -- [class.copy.ctor]/8)
+        if (match p.ty with | .ref _ t true => t == cty | _ => false) then
+          return ← err env "a move assignment operator ([class.copy.assign]/3) is not in the reference yet"
         -- [basic.scope.scope]/3, /4, [class.mem.general]/8, as for the other member functions
         if seen.any fun (t, c, rq) => t == p.ty && c == m.const && (rq == m.refQual || rq.isNone || m.refQual.isNone) then
           return ← err env "an assignment operator is declared twice"
@@ -10786,7 +10889,7 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
           return ← err env "a defaulted assignment operator has the ref-qualifier '&&', which the implicitly declared one does not have ([dcl.fct.def.default]/2: it may have '&')"
         -- [dcl.fct.def.default]/2: a defaulted copy assignment operator has the type of the
         -- implicit one, `X& (const X&)`, but for a parameter `X&`
-        if m.defaulted && !(m.ret == .ref false cty && !m.const && (p.ty == .ref true cty || p.ty == .ref false cty)) then
+        if m.defaulted && !(m.ret == .ref false cty false && !m.const && (p.ty == .ref true cty false || p.ty == .ref false cty false)) then
           return ← err env "a defaulted assignment operator does not have the type of the implicitly declared one"
         checkA ((p.ty, m.const, m.refQual) :: seen) ms
       -- [over.assign]/1: a non-static member function with exactly one non-object parameter
@@ -10798,7 +10901,7 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
   -- `const M&` or `M`, else `X&`
   let constForm := d.members.all fun m => match scalarOf m.ty with
     | .classT id => ((env.cls? id).map fun c => c.assigns.any fun a =>
-        a.copy && (a.param == .ref true (.classT id) || a.param == .classT id)).getD true
+        a.copy && (a.param == .ref true (.classT id) false || a.param == .classT id)).getD true
     | _ => true
   -- /7, /9: a defaulted copy (`pc`: its parameter refers to const) or move assignment operator
   -- is deleted for a reference member, a const member of non-class type, or a member of class
@@ -10837,7 +10940,7 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
   -- S86: for an explicitly-defaulted definition outside the class of a copy assignment operator the class declares, taking
   -- `const X&` (`true`) or `X&` (`false`): deleted ([class.copy.assign]/7); computed only where the class declares one
   let declaresAssign (pc : Bool) : Bool := asgDefs.any fun m => !m.defaulted && !m.deleted && match m.params with
-    | [p] => p.ty == .ref pc cty
+    | [p] => p.ty == .ref pc cty false
     | _ => false
   -- (taking `const X&` where the implicit one takes `X&` is ill-formed by [dcl.fct.def.default]/2 first)
   let outAssignC := constForm && copyDel
@@ -10846,7 +10949,7 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
     let pt := (m.params.head?.map (·.ty)).getD cty
     if m.defaulted then do
       -- [dcl.fct.def.default]/2: `const X&` where the implicit one takes `X&` defines it as deleted
-      let pc := pt == .ref true cty
+      let pc := pt == .ref true cty false
       let (del, triv) ← defaultedOp false pc
       -- S89: with its `&` ref-qualifier, which its implicit object parameter has ([over.match.funcs.general]/5)
       pure ({ param := pt, ret := m.ret, retConst := m.retConst, refQual := m.refQual, access := m.access, copy := true,
@@ -10858,18 +10961,18 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
   -- assignment operator if it declares no copy constructor, copy assignment operator or
   -- destructor (nor move constructor or move assignment operator, which need `X&&`)
   let implicitCopyA : List AssignInfo := if userCopyAssign then [] else
-    [{ param := .ref constForm cty, ret := .ref false cty, copy := true, deleted := copyDel, inlined := copyTriv }]
+    [{ param := .ref constForm cty false, ret := .ref false cty false, copy := true, deleted := copyDel, inlined := copyTriv }]
   let implicitMoveA : List AssignInfo :=
     if (userDefs.any fun m => isCopyParams (m.params.map (·.ty))) || userCopyAssign || !dtorDefs.isEmpty then []
-    else [{ param := cty, ret := .ref false cty, move := true, deleted := moveDel, inlined := moveTriv }]
+    else [{ param := cty, ret := .ref false cty false, move := true, deleted := moveDel, inlined := moveTriv }]
   -- a defaulted copy constructor taking `const X&` where the implicit one takes `X&` is deleted
   -- ([dcl.fct.def.default]/2); otherwise as /10 says for its parameter
   let copyDeleted (pc : Bool) : Except Err Bool :=
-    if pc then pure (!copyConst || !membersCopyOk) else do pure !(← copyOkFor false)
+    if pc then pure (rvMember || !copyConst || !membersCopyOk) else do pure (rvMember || !(← copyOkFor false))
   let userInfos : List CtorInfo ← (withFn.filter (·.1.ctor)).mapM fun (m, f) => do
     let ps := m.params.map (·.ty)
     let del ← if !m.defaulted then pure false else if ps.isEmpty then pure implicitDefaultDeleted
-      else copyDeleted (match ps with | [Ty.ref c _] => c | _ => true)
+      else copyDeleted (match ps with | [Ty.ref c _ _] => c | _ => true)
     pure { params := ps, explicit := m.explicit, access := m.access, copy := isCopyParams ps,
            deleted := m.deleted || del, deleteText := m.deleteText, declared := true,
            fn := f, inlined := if m.defaulted then ps.isEmpty || trivialCopy else m.deleted
@@ -10877,7 +10980,7 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
   -- [class.default.ctor]/1, [class.copy.ctor]/6, /7: the implicitly declared ones
   let implicitDefault : List CtorInfo := if userCtors then [] else [{ params := [], deleted := implicitDefaultDeleted }]
   let implicitCopy : List CtorInfo ← if userCopy.isSome then pure [] else do
-    pure [{ params := [.ref copyConst cty], copy := true, inlined := trivialCopy, deleted := ← copyDeleted copyConst }]
+    pure [{ params := [.ref copyConst cty false], copy := true, inlined := trivialCopy, deleted := ← copyDeleted copyConst }]
   -- [basic.link]/8: the implicitly declared ones are functions of the table too, after those the
   -- class declares: the default and copy constructors, the copy and move assignment operators and
   -- the destructor
@@ -10941,7 +11044,7 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
         -- for the entries whose final overrider is the class's own: how far up the virtual function's
         -- class is, and the conversion of a covariant result ([class.virtual]/9)
         let retClass : Ty → Option ClassId
-          | .ptr _ (.classT c) | .ref _ (.classT c) => some c
+          | .ptr _ (.classT c) | .ref _ (.classT c) _ => some c
           | _ => none
         (overriderTable baseVirtuals own (fun v => own.find? (·.overrides v)) below).map fun v =>
           if v.overCls != d.id then v
@@ -10956,7 +11059,8 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
       dtorDestroysUnusable := destroyedUnusable
       outDefaultDeleted := implicitDefaultDeleted
       outDtorDeleted := subDtorUnusable || env.unionDtorDeleted d.isUnion ms
-      outCopyDeleted := (!membersCopyOk, outCopyN)
+      outCopyDeleted := (rvMember || !membersCopyOk, rvMember || outCopyN)
+      rvRefMember := rvRefMember
       copyConst := copyConst
       assignConst := constForm
       outAssignDeleted := (outAssignC, outAssignN)
@@ -11266,7 +11370,7 @@ def elabDmis (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
                                access := cenv.access, level := env.level + 1, line := m.line,
                                unevaluated := false, incomplete := none }
         let inits ← match m.ty with
-          | .ref c t => do
+          | .ref c t rv => do
             let e ← (match i with
               | .expr e => pure e
               | .list [.expr e] => pure e
@@ -11274,10 +11378,11 @@ def elabDmis (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
             -- [class.base.init]/13: binding to a temporary, or to a subobject of one, is
             -- ill-formed where the initializer is used
             let r ← elabExpr 100000 denv e
-            match ← bindRef denv c t r .variable with
+            match ← bindRef denv c t rv r .variable with
             | (p, none) =>
-              -- through a cast's lvalue that designates a temporary too (S43, `boundTemp`)
-              if r.cat == .xvalue || boundTemp r.e then pure none else pure (some [([], p)])
+              -- through a cast's lvalue that designates a temporary too (S43, `boundTemp`); since S90 an xvalue need not
+              -- designate one (a cast to an rvalue reference, a call returning one), before every xvalue did
+              if boundTemp r.e then pure none else pure (some [([], p)])
             | (_, some _) => pure none
           | t => do
             let (zero, inits) ← initFor denv t i m.direct
@@ -11361,10 +11466,10 @@ def memberInit (env : Env) (path : List Nat) (ty : Ty) (args : List Init) (paren
     let rel := is.filterMap fun (q, e) => if q.take path.length == path then some (q.drop path.length, e) else none
     if initsBindTemp env ty rel then err env "a mem-initializer binds a reference member to a temporary" else pure is
   match ty with
-  | .ref c t =>
+  | .ref c t rv =>
     match args with
     | [.expr e] | [.list [.expr e]] => do
-      let (p, _) ← bindRef env c t (← elabExpr 100000 env e) .memInit
+      let (p, _) ← bindRef env c t rv (← elabExpr 100000 env e) .memInit
       pure [(path, p)]
     | _ => err env "a reference is initialized from one expression"
   | .classT id =>
@@ -11857,10 +11962,10 @@ def elabStmt (fuel : Nat) (env : Env) : Stmt → Except Err (Env × TStmt)
       | none, .basic .void => pure (env, .ret line none)
       | none, _ => err env "a value must be returned"                    -- [stmt.return]/2
       | some _, .basic .void => err env "a void function cannot return a value"
-      | some (.braced cs), .ref c t =>
+      | some (.braced cs), .ref c t rv =>
         match cs with
         | [.expr e] => do
-          let (p, _) ← bindRef env c t (← elabExpr 100000 env e) .returned
+          let (p, _) ← bindRef env c t rv (← elabExpr 100000 env e) .returned
           pure (env, .ret line (some p))
         | _ => err env "a return statement binds the returned reference to a temporary"   -- [stmt.return]/6
       | some (.braced cs), rt => do
@@ -11873,12 +11978,12 @@ def elabStmt (fuel : Nat) (env : Env) : Stmt → Except Err (Env × TStmt)
         -- in the operand, a bug)
         if bindsTemp env rt v then err env "a return statement binds a reference to a temporary"
         else pure (env, .ret line (some v))
-      | some e, .ref c t => do
-        let r := moveEligible e (← elabExpr 100000 env e)
-        let (p, _) ← bindRef env c t r .returned
+      | some e, .ref c t rv => do
+        let r := moveEligible e (← elabExpr 100000 env e) (env.namesRvalueRef e)
+        let (p, _) ← bindRef env c t rv r .returned
         pure (env, .ret line (some p))
       | some e, rt => do
-        let r := moveEligible e (← elabExpr 100000 env e)
+        let r := moveEligible e (← elabExpr 100000 env e) (env.namesRvalueRef e)
         env.dtorCheck rt                                      -- [stmt.return]/3
         let v ← convertTo env rt r
         if bindsTemp env rt v then err env "a return statement binds a reference to a temporary"   -- [stmt.return]/6
@@ -11988,7 +12093,7 @@ def elabStmt (fuel : Nat) (env : Env) : Stmt → Except Err (Env × TStmt)
           checkTy henv t
           -- [except.handle]/1
           let referred := match t with
-            | .ref _ x => x
+            | .ref _ x _ => x
             | x => x
           if !henv.complete referred then
             return ← err henv (match t with
@@ -12013,7 +12118,7 @@ def elabStmt (fuel : Nat) (env : Env) : Stmt → Except Err (Env × TStmt)
               henv.dtorCheck t
               let e ← copyFrom henv k { e := .caught, ty := t, cat := .lvalue } false
               pure (henv, [(([] : List Nat), e)], none)
-            | .ref c u =>
+            | .ref c u _ =>
               -- a reference to const of a pointer or pointer-to-member type binds to a temporary
               -- holding the converted value where the match converts ([dcl.init.ref]/5)
               match u with
@@ -12091,7 +12196,7 @@ def elabMethod (fuel : Nat) (env : Env) (cls : ClassId) (m : MethodDef) (body : 
       else if m.ctor then
         match m.params.map (·.ty) with
         | [] => if ci.outDefaultDeleted then return ← err env (asDeleted "default constructor" "[class.default.ctor]/2")
-        | [Ty.ref pc t] =>
+        | [Ty.ref pc t false] =>
           if t != cty then return ← err env notSpecial
           if pc && !ci.copyConst then return ← err env (constMismatch "copy constructor")
           if (if pc then ci.outCopyDeleted.1 else ci.outCopyDeleted.2) then return ← err env (asDeleted "copy constructor" "[class.copy.ctor]/10")
@@ -12105,13 +12210,13 @@ def elabMethod (fuel : Nat) (env : Env) (cls : ClassId) (m : MethodDef) (body : 
       else if m.name == "operator=" then
         match m.params.map (·.ty) with
         | [p] =>
-          if !(p == cty || p == .ref true cty || p == .ref false cty) then return ← err env notSpecial
+          if !(p == cty || p == .ref true cty false || p == .ref false cty false) then return ← err env notSpecial
           -- [dcl.fct.def.default]/2: it may have the `&` ref-qualifier, not `&&` (S89)
           if m.refQual == some true then
             return ← err env "a defaulted assignment operator has the ref-qualifier '&&', which the implicitly declared one does not have ([dcl.fct.def.default]/2: it may have '&')"
-          if !(m.ret == .ref false cty && !m.const && (p == .ref true cty || p == .ref false cty)) then
+          if !(m.ret == .ref false cty false && !m.const && (p == .ref true cty false || p == .ref false cty false)) then
             return ← err env "a defaulted assignment operator does not have the type of the implicitly declared one ([dcl.fct.def.default]/2)"
-          let pc := p == .ref true cty
+          let pc := p == .ref true cty false
           if pc && !ci.assignConst then return ← err env (constMismatch "copy assignment operator")
           if (if pc then ci.outAssignDeleted.1 else ci.outAssignDeleted.2) then
             return ← err env (asDeleted "copy assignment operator" "[class.copy.assign]/7")

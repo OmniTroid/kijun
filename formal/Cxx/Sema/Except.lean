@@ -49,7 +49,7 @@ a private, protected or ambiguous base class, by a qualification conversion, or 
 match a handler of type `int D::*`. -/
 def matchConv (tables : ClassId → Option ExcClass) (h e : Ty) : Option Conv :=
   let (t, isRef, toConst) := match h with
-    | .ref c t => (t, true, c)
+    | .ref c t _ => (t, true, c)
     | t => (t, false, false)
   if t == e then some .same
   else match t, e with

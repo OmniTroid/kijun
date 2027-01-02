@@ -276,7 +276,7 @@ theorem reprWanted_not_char (ty here : Ty) (h : accessChar (unqual ty) = false) 
   simp [reprWanted, h]
 
 theorem reprWanted_scalar (ty here : Ty) (hc : ∀ c, here ≠ .classT c) (ha : ∀ b e n, here ≠ .array b e n)
-    (hr : ∀ b e, here ≠ .ref b e) (h : typeAccess ty here ≠ .repr) : reprWanted ty here = false := by
+    (hr : ∀ b e rv, here ≠ .ref b e rv) (h : typeAccess ty here ≠ .repr) : reprWanted ty here = false := by
   unfold reprWanted
   cases here <;> simp_all
 

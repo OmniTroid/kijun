@@ -22,7 +22,7 @@ struct Type {
   Basic basic;
   bool c;      // const qualification of the pointee, element or referent
   u32 inner;   // pointee, element, referent or return type
-  u32 bound;   // Array: the bound
+  u32 bound;   // Array: the bound; Ref: 1 for an rvalue reference ([dcl.ref]/2, S90; Ty.ref's last field in Ast.lean)
   lookup::ClassId cls{};   // Class: the class; MemPtr: the class of the member ([class.pre]/1)
   lookup::EnumId enm{};  // Enum: the enumeration ([dcl.enum]/5)
 };
@@ -49,8 +49,9 @@ struct Types {
   TypeId memPtr(lookup::ClassId cls, bool c, TypeId t) { return intern(Type{TyKind::MemPtr, Basic::Void, c, t, 0, cls, {}}); }
   // A class, [class.pre]/1.
   TypeId classT(lookup::ClassId id) { return intern(Type{TyKind::Class, Basic::Void, false, 0, 0, id, {}}); }
-  // Lvalue reference, [dcl.ref].
-  TypeId ref(bool c, TypeId t) { return intern(Type{TyKind::Ref, Basic::Void, c, t, 0, {}, {}}); }
+  // Reference, [dcl.ref]: an lvalue reference, or with `rv` an rvalue reference ([dcl.ref]/2: distinct types).
+  TypeId ref(bool c, TypeId t, bool rv = false) { return intern(Type{TyKind::Ref, Basic::Void, c, t, rv ? 1u : 0u, {}, {}}); }
+  bool isRvalueRef(TypeId i) const { return v[i].kind == TyKind::Ref && v[i].bound == 1; }
   // A function type with no parameters returning `r` ([dcl.fct]), the one function type a type-id of the
   // subset names (`T()` after sizeof or typeid, [dcl.ambig.res]/2).
   TypeId func(TypeId r) { return intern(Type{TyKind::Func, Basic::Void, false, r, 0, {}, {}}); }

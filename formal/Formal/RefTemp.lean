@@ -123,8 +123,8 @@ theorem refUse_plain : (RefUse.variable == RefUse.returned) = false ∧ (RefUse.
   ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
 
 theorem bindRefOf_cast_direct (conv : Ty → R → Except Err TExpr) (env : Env) (c : Bool) (t : Ty) (r : R)
-    (p : TExpr) (h : bindRefOf conv env c t r .variable = .ok (p, none)) :
-    bindRefOf conv env c t r .cast = .ok (p, none) := by
+    (p : TExpr) (h : bindRefOf conv env c t false r .variable = .ok (p, none)) :
+    bindRefOf conv env c t false r .cast = .ok (p, none) := by
   obtain ⟨e1, e2, e3, e4, e5, e6⟩ := refUse_plain
   unfold bindRefOf at *
   simp only [e1, e2, e3, e4, e5, e6, Bool.or_false, Bool.false_and, Bool.false_eq_true, ite_false] at h ⊢
@@ -143,18 +143,18 @@ theorem bindRefOf_cast_direct (conv : Ty → R → Except Err TExpr) (env : Env)
         · cases hd : env.dtorCheck t <;> simp [hd, pure, Except.pure] at h
 
 theorem bindRefWith_cast_direct (conv : Ty → R → Except Err TExpr) (env : Env) (c : Bool) (t : Ty) (r : R)
-    (p : TExpr) (h : bindRefWith conv env c t r .variable = .ok (p, none)) :
-    bindRefWith conv env c t r .cast = .ok (p, none) := by
+    (p : TExpr) (h : bindRefWith conv env c t false r .variable = .ok (p, none)) :
+    bindRefWith conv env c t false r .cast = .ok (p, none) := by
   unfold bindRefWith at *
-  cases hX : refOperand env c t r with
+  cases hX : refOperand env c t false r with
   | error e => simp [hX, bind, Except.bind] at h
   | ok r1 =>
     simp only [hX, bind, Except.bind] at h ⊢
     exact bindRefOf_cast_direct conv env c t r1 p h
 
 theorem bindRefOf_cast_temp (conv : Ty → R → Except Err TExpr) (env : Env) (c : Bool) (t : Ty) (r : R)
-    (p v : TExpr) (h : bindRefOf conv env c t r .variable = .ok (p, some v)) :
-    bindRefOf conv env c t r .cast = .ok (.addr (.constObj (.temp t v)), none) := by
+    (p v : TExpr) (h : bindRefOf conv env c t false r .variable = .ok (p, some v)) :
+    bindRefOf conv env c t false r .cast = .ok (.addr (.constObj (.temp t v)), none) := by
   obtain ⟨e1, e2, e3, e4, e5, e6⟩ := refUse_plain
   unfold bindRefOf at *
   simp only [e1, e2, e3, e4, e5, e6, Bool.or_false, Bool.false_and, Bool.false_eq_true, ite_false] at h ⊢
@@ -173,10 +173,10 @@ theorem bindRefOf_cast_temp (conv : Ty → R → Except Err TExpr) (env : Env) (
         · cases hd : env.dtorCheck t <;> simp_all [pure, Except.pure]
 
 theorem bindRefWith_cast_temp (conv : Ty → R → Except Err TExpr) (env : Env) (c : Bool) (t : Ty) (r : R)
-    (p v : TExpr) (h : bindRefWith conv env c t r .variable = .ok (p, some v)) :
-    bindRefWith conv env c t r .cast = .ok (.addr (.constObj (.temp t v)), none) := by
+    (p v : TExpr) (h : bindRefWith conv env c t false r .variable = .ok (p, some v)) :
+    bindRefWith conv env c t false r .cast = .ok (.addr (.constObj (.temp t v)), none) := by
   unfold bindRefWith at *
-  cases hX : refOperand env c t r with
+  cases hX : refOperand env c t false r with
   | error e => simp [hX, bind, Except.bind] at h
   | ok r1 =>
     simp only [hX, bind, Except.bind] at h ⊢

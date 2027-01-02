@@ -167,15 +167,29 @@ theorem castExpr_not_away (env : Env) (kind : CastKind) (c : Bool) (to : Ty) (r 
     castExpr env kind c to r = staticCast env kind c to r := by
   simp [castExpr, h]
 
+theorem constCastOperand_e (rv : Bool) (r : R) :
+    (constCastOperand rv r).e = r.e ∨ (constCastOperand rv r).e = tempOf r.const r.ty r.e := by
+  unfold constCastOperand
+  by_cases h : (rv && r.cat == .prvalue && isClassTy r.ty) = true
+  · exact .inr (by rw [if_pos h])
+  · exact .inl (by rw [if_neg h])
+
+/-- The value or object of a const_cast is its operand's, its prvalue's, or (S90, a class prvalue cast to an rvalue
+reference) the temporary materialized from it. -/
 theorem constCast_value (env : Env) (to : Ty) (r r' : R) (h : constCast env to r = .ok r') :
-    r'.e = r.e ∨ r'.e = (rvalue r).e := by
+    r'.e = r.e ∨ r'.e = (rvalue r).e ∨ r'.e = tempOf r.const r.ty r.e := by
   unfold constCast at h
   split at h
-  · repeat' (first | (split at h) | (cases h; done))
-    cases h; exact .inl rfl
+  · rename_i rv
+    have hq := constCastOperand_e rv r
+    generalize constCastOperand rv r = q at h hq
+    cases rv <;> simp only [Bool.true_and, Bool.false_and, Bool.not_true, Bool.not_false, Bool.false_eq_true,
+      ite_false] at h <;> repeat' (first | (split at h) | (cases h; done))
+    all_goals (cases h; rcases hq with hq | hq)
+    all_goals first | exact .inl hq | exact .inr (.inr hq)
   all_goals (try dsimp only at h)
   all_goals repeat' (first | (split at h) | (cases h; done))
-  all_goals (cases h; exact .inr rfl)
+  all_goals (cases h; exact .inr (.inl rfl))
 
 end Elab
 

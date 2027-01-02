@@ -213,13 +213,13 @@ def qual (C : Ctx) (fuel : Nat) (c : Bool) (t : Ty) : M String :=
     | .array _ e n => type C fuel (.array true e n)
     | _ => sub (.konst t) do pure ("K" ++ (← type C fuel t))
 
-/-- <type> (5.1.5): builtin types, pointers `P`, lvalue references `R`, arrays `A <n> _`, function types
+/-- <type> (5.1.5): builtin types, pointers `P`, lvalue references `R`, rvalue references `O` (S90), arrays `A <n> _`, function types
 `F ... E`, pointers to members `M <class> <type>`, classes and enumerations by their names. -/
 def type (C : Ctx) : Nat → Ty → M String
   | 0, _ => throw "a type nested too deeply"
   | _ + 1, .basic b => pure (builtin b)
   | fuel + 1, t@(.ptr c u) => sub (.ty t) do pure ("P" ++ (← qual C fuel c u))
-  | fuel + 1, t@(.ref c u) => sub (.ty t) do pure ("R" ++ (← qual C fuel c u))
+  | fuel + 1, t@(.ref c u rv) => sub (.ty t) do pure ((if rv then "O" else "R") ++ (← qual C fuel c u))
   | fuel + 1, t@(.array c u n) =>
     if n == 0 then throw "an array of unknown bound (its Itanium mangling not checked against Clang and GCC)" else
     sub (.ty t) do pure ("A" ++ toString n ++ "_" ++ (← qual C fuel c u))

@@ -26,14 +26,14 @@ and the policy of unwinding before `std::terminate` (`TerminateUnwind` in `Cxx/P
 namespace Cxx.Catch
 open Cxx.Lookup (ClassId)
 
-theorem matchConv_same (tables : ClassId → Option ExcClass) (e : Ty) (h : ∀ c t, e ≠ .ref c t) :
+theorem matchConv_same (tables : ClassId → Option ExcClass) (e : Ty) (h : ∀ c t rv, e ≠ .ref c t rv) :
     matchConv tables e e = some .same := by
   cases e with
-  | ref c t => exact absurd rfl (h c t)
+  | ref c t rv => exact absurd rfl (h c t rv)
   | _ => simp [matchConv]
 
-theorem matchConv_ref_same (tables : ClassId → Option ExcClass) (c : Bool) (e : Ty) :
-    matchConv tables (.ref c e) e = some .same := by
+theorem matchConv_ref_same (tables : ClassId → Option ExcClass) (c : Bool) (e : Ty) (rv : Bool) :
+    matchConv tables (.ref c e rv) e = some .same := by
   simp [matchConv]
 
 theorem handles_any (tables : ClassId → Option ExcClass) (e : Ty) : handles tables none e = some .any := rfl
@@ -82,7 +82,7 @@ theorem matchConv_ptrBase {tables : ClassId → Option ExcClass} {h e : Ty} {d :
 /-- [except.handle]/3: a handler of type `T&`, `T` a pointer type that is not const, matches only by the
 first bullet, an exception object of type `T`. -/
 theorem matchConv_nonconst_ref (tables : ClassId → Option ExcClass) (c : Bool) (t e : Ty) (k : Conv)
-    (h : matchConv tables (.ref false (.ptr c t)) e = some k) : k = .same := by
+    (h : matchConv tables (.ref false (.ptr c t) false) e = some k) : k = .same := by
   cases e <;> simp only [matchConv] at h <;> (repeat' split at h) <;> simp_all
 
 theorem nodup_key_uniq {β : Type} : ∀ {l : List (ClassId × β)}, (l.map (·.1)).Nodup →
@@ -227,8 +227,8 @@ open Cxx.Lookup (ClassId)
 /-- A handler of type `std::bad_cast`, `std::bad_cast&` or `const std::bad_cast&` matches it. -/
 theorem badCast_matches_self (tables : ClassId → Option ExcClass) (bc : ClassId) (c : Bool) :
     matchConv tables (.classT bc) (.classT bc) = some .same ∧
-    matchConv tables (.ref c (.classT bc)) (.classT bc) = some .same :=
-  ⟨matchConv_same tables _ (fun _ _ h => by cases h), matchConv_ref_same tables c _⟩
+    matchConv tables (.ref c (.classT bc) false) (.classT bc) = some .same :=
+  ⟨matchConv_same tables _ (fun _ _ _ h => by cases h), matchConv_ref_same tables c _ false⟩
 
 /-- A handler of type `std::exception`, `std::exception&` or `const std::exception&` matches it when the
 table of `std::bad_cast` lists `std::exception` as an unambiguous public base class, as `finish` writes it
@@ -238,7 +238,7 @@ theorem badCast_matches_base (tables : ClassId → Option ExcClass) (bc ex : Cla
     (e : ExcClass) (p : List Nat) (hne : ex ≠ bc) (ht : tables bc = some e)
     (hb : e.bases.find? (·.1 == ex) = some (ex, p)) :
     matchConv tables (.classT ex) (.classT bc) = some (.base p) ∧
-    matchConv tables (.ref c (.classT ex)) (.classT bc) = some (.base p) := by
+    matchConv tables (.ref c (.classT ex) false) (.classT bc) = some (.base p) := by
   have hbase : baseOf tables bc ex = some p := by simp [baseOf, ht, hb]
   have hne' : (Ty.classT ex == Ty.classT bc) = false := by simp [hne]
   constructor

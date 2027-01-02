@@ -1583,6 +1583,11 @@ def catalogue : List Entry := [
     standard := "There shall be no references to references ([dcl.ref]/5); only a typedef-name or decltype-specifier denoting a reference type gives reference collapsing (/7). In `int& (&r) = i;` the parentheses do not alter the binding ([dcl.meaning.general]/8), so `r` is declared a reference to a reference, which is ill-formed (S90)."
     behavior := "Clang 21 accepts it without a diagnostic, as if the reference collapsed; GCC 16 rejects it (\"cannot declare reference to 'int&', which is not a typedef or a template type argument\")."
     switch := none
+    clang := .has probed, gcc := .lacks probed, msvc := .unknown },
+  { id := "static-cast-rvalue-reference-bit-field", kind := .nonconforming, rules := ["[expr.static.cast]/3", "[dcl.init.ref]/5", "[class.bit]/3"]
+    standard := "An lvalue of type T1 cast to \"rvalue reference to T2\": \"If the value is not a bit-field, the result refers to the object ...; otherwise, the lvalue-to-rvalue conversion is applied to the bit-field and the resulting prvalue is used as the operand of the static_cast for the remainder of this subclause\" ([expr.static.cast]/3), so `int&& r = static_cast<int&&>(s.b);` binds a temporary holding the bit-field's value, and `r = 1;` leaves `s.b` unchanged (S90): the probe exits 3."
+    behavior := "Clang 21's binaries write through the reference into the bit-field (exit 2 at -O0 and -O2); GCC 16 binds a temporary (exit 3)."
+    switch := none
     clang := .has probed, gcc := .lacks probed, msvc := .unknown }
 ]
 

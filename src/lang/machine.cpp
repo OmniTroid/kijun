@@ -5832,7 +5832,7 @@ struct Machine {
     switch (x.kind) {
       case TyKind::Ptr: return types.ptr(false, unqual(x.inner));
       case TyKind::Array: return types.array(false, unqual(x.inner), x.bound);
-      case TyKind::Ref: return types.ref(false, unqual(x.inner));
+      case TyKind::Ref: return types.ref(false, unqual(x.inner), x.bound == 1);
       default: return ty;
     }
   }

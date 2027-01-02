@@ -46,13 +46,13 @@ theorem elemConst_constOver (k : Bool) (e : Ty) (n : Nat) : elemConst (constOver
 /-- What a declarator gives a type alias: `(c, t)` with an array's const in its elements (`c` false for an
 array type). Using the alias with a `const` of its own (`c'`) gives what spelling `c t` there gives. -/
 theorem alias_as_spelled (c c' : Bool) (t : Ty) (harr : ∀ k e n, t = .array k e n → c = false)
-    (href : ∀ k u, t ≠ .ref k u) : qualify (c' || (aliasType c t).1) t = qualify (c' || c) t := by
+    (href : ∀ k u rv, t ≠ .ref k u rv) : qualify (c' || (aliasType c t).1) t = qualify (c' || c) t := by
   cases t with
   | array k e n => rw [harr k e n rfl]; rfl
-  | ref k u => exact absurd rfl (href k u)
+  | ref k u rv => exact absurd rfl (href k u rv)
   | _ => rfl
 
-theorem alias_ref (c k : Bool) (u : Ty) : aliasType c (.ref k u) = (false, .ref k u) := rfl
+theorem alias_ref (c k : Bool) (u : Ty) (rv : Bool) : aliasType c (.ref k u rv) = (false, .ref k u rv) := rfl
 
 theorem topConst_false (t : Ty) : topConst false t = false := by
   cases t <;> rfl
@@ -86,10 +86,11 @@ theorem callResult_class (k : Lookup.ClassId) (rc : Bool) (call : TExpr) :
     callResult (.classT k) rc call = { e := call, ty := .classT k, cat := .prvalue, const := rc } := rfl
 
 /-- A call of a function whose return type is not const-qualified has the result S38 gave it: an lvalue of
-the referenced type for an lvalue reference, otherwise a prvalue of the return type without const. -/
+the referenced type for an lvalue reference (S90: an xvalue for an rvalue reference), otherwise a prvalue of the return
+type without const. -/
 theorem callResult_unqualified (ret : Ty) (call : TExpr) :
     callResult ret false call = match ret with
-      | .ref c t => { e := .refGlv call, ty := t, cat := .lvalue, const := c }
+      | .ref c t rv => { e := .refGlv call, ty := t, cat := if rv then .xvalue else .lvalue, const := c }
       | t => { e := call, ty := t, cat := .prvalue } := by
   cases ret <;> rfl
 

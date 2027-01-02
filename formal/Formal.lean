@@ -78,3 +78,4 @@ import Formal.UnionPad
 import Formal.OutDefault
 import Formal.UnionCopy
 import Formal.OdrUse
+import Formal.RvalueRef

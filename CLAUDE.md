@@ -179,7 +179,7 @@ DESIGN.md, build order).
   of the dynamic type opaque (S85, below); and special member functions defaulted outside their class, with deleted functions that are
   not members (S86, below); and a union's padding after its active member changes and after its aggregate initialization (S87, below); and a union's padding
   after its copy (S88, below); and [basic.def.odr]/12 by odr-use, with defaulted assignment operators with the `&` ref-qualifier
-  (S89, below).
+  (S89, below); and rvalue references, with xvalues and the casts to them (S90, below).
   `tests/run/run.py` checks each
   program's result against its expectation and against binaries built by the
   compilers.
@@ -2807,7 +2807,52 @@ DESIGN.md, build order).
   [basic.def.odr]/9 (unevaluated temporaries) and [class.dtor]/12 (pure virtual destructors of unused derived classes); rechecked
   2027-01-01 (revision 121c, issues up to CWG3270, no change, compilers unchanged): the partly reused and ended-storage entries,
   CWG3024, [expr.add]/6 (CWG1701), [expr.assign]/2 (P1839), CWG1634 (MODEL.md).
-- Next: first the rest of object representations: pointer arithmetic through `char*` and
+- Rvalue references, slice 1 (S90, MODEL.md 4 and 14, DESIGN.md step 5). Probes first (Clang 21.1.8, GCC 16.2.0, both tools, 69
+  forms): every form with `&&` stopped; two neighbouring bugs were found. Commit 1 (both tools): `typedef int& L; L& r = i;` was
+  called ill-formed ("a reference to a reference"), where [dcl.ref]/7 collapses it (`Parse.refOver`, ptrOps' `spec`, carried
+  through `declaratorAN` and `parenDeclarator`; catalogue `reference-to-reference-parenthesized`: Clang accepts `int& (&r)`). The type
+  ([D] MODEL.md 4): `Ty.ref c t rv`, the C++ `TyKind::Ref` with `bound` 1 (`Types::isRvalueRef`), every pattern revisited, printed
+  `int&&`, `rref(...)` in the log, mangled `O`; checked behaviour-preserving by the snapshot before the parsers took `&&`.
+  Declarators and type-ids (both parsers): `&&` a ptr-operator (`rrefOver`: over a typedef-name's reference type the type itself),
+  the four stops gone (`using R = S&&;` was "expected ';'", a bug), [except.handle]/1 by the type (through a typedef-name too),
+  `new int&&` [expr.new]/1's. Semantic analysis: [dcl.init.ref]/5 by the declared type's `rv` (`bindRefOf`, `refOperand`,
+  `rvalueRefBlocked`; C++ `Sema::bindRef`, `refOperand`, `rvalueRefBlocked`): /5.3's direct binding of an xvalue or class prvalue,
+  /5.4's lvalue or non-compatible rvalue of a reference-related type ill-formed with the rule, a temporary otherwise, a const object
+  only for a reference to const (variables, arguments, casts, members, braced lists by [dcl.init.list]/3.9, /3.10), extended by every
+  form S43 and S44 extend; an xvalue designating no extendable temporary extends nothing (before, a stop); [I] an rvalue bit-field
+  binds a temporary (docs/UNCLEAR.md, CWG3139). Xvalues: calls returning `T&&` (`callResult`), `static_cast` (/1, /2 for lvalues and
+  xvalues, /3, /5), `const_cast` (/4: glvalues, class prvalues materialized, `constCastOperand`), `dynamic_cast` (/2: glvalues), C-style
+  and functional casts; a class prvalue operand of a static_cast or dynamic_cast to an rvalue reference materialized ([basic.lval]/7);
+  `&` on an xvalue names it ([expr.unary.op]/3; the message of `ill-class-xvalue-address.cpp` changed, "a prvalue" before). Overload
+  resolution: every `icsRef` site passes the parameter type's `rv` ([over.ics.rank]/3.2.3 fires, an lvalue has no viable `T&&`).
+  [expr.prim.id.unqual]/15: local rvalue references are move-eligible (`moveEligible`'s `rvLocal`, `Env.namesRvalueRef`). Step 5: a
+  user-declared move constructor or move assignment operator stops ([class.copy.ctor]/2, [class.copy.assign]/3; `isCopyParams` and
+  `isCopyParam` no longer take `X&&`); MODEL.md 14's [I] on the implicit move constructor rechecked: it gives the draft's outcome
+  but for a class with a non-static data member of rvalue reference type, whose copy constructor [class.copy.ctor]/10 now deletes
+  (`ClassInfo.rvRefMember`) and whose copy from an xvalue stops. The machine and constant evaluation needed nothing new. No event,
+  read or schema field: only the logs of programs with `&&` changed. Behaviour: the snapshot of both tools on every earlier program
+  and probe is unchanged but `later-rvalue-ref.cpp`, `later-rvalue-param.cpp`, `later-const-cast-rvalue-reference.cpp`,
+  `later-dyncast-rvalue-reference.cpp` (stops, now `rvalue-ref.cpp` exit 3, `rvalue-param.cpp` exit 2,
+  `const-cast-rvalue-reference.cpp` exit 0, `dyncast-rvalue-reference.cpp` exit 0), `later-move-ctor.cpp` (its stop narrowed to the
+  move constructor) and the message of `ill-class-xvalue-address.cpp`. Bugs found and fixed: the two above. Tests: 21 run
+  (`rvalue-ref-*.cpp`; Clang and GCC agree at -O0 and -O2), 22 ill- (`ill-rvalue-ref-*.cpp`), 2 ub-, 6 later-
+  (`later-rvalue-ref-move-*.cpp`, `-member-implicit-move*.cpp`), `ref-collapse-typedef.cpp` and `ill-ref-pointer-typedef.cpp` for
+  commit 1. `Formal/RvalueRef.lean` (`refOver_ref`, `refOver_other`, `rrefOver_ref`, `rrefOver_other`, `collapse_example`,
+  `refOver_idem`, `rrefOver_idem`, `icsRefWith_rvalue_lvalue`, `bindRefOf_rvalue_lvalue`, `callResult_rvalue`, `callResult_lvalue`,
+  `constCast_rvalue_xvalue`, `moveEligible_rvalue_local`, `moveEligible_lvalue_local`, `rvalueRule_int`, `compareScs_rvalue_better`,
+  `mangle_rvalue_int`, `mangle_lvalue_int`, and against S89's copies `refOperand_lvalue`, `bindRefOf_lvalue`); restated for the
+  field: `Formal/ConstAlias.lean`, `ConstValue.lean`, `ConstexprVar.lean`, `Except.lean`, `ImplicitChoice.lean`, `NothrowNew.lean`,
+  `ObjRepr.lean`, `Typeid.lean`, `RefTemp.lean`'s four cast lemmas (for lvalue references), `ConstCast.lean`'s `constCast_value` (a
+  third case, the materialized temporary), `MoveEligible.lean`'s `moveEligible_expr`; `constInit_mono`, `Formal/Angelic.lean`,
+  `typeAccess_s79` and every other proof hold. Catalogue: `reference-to-reference-parenthesized`,
+  `static-cast-rvalue-reference-bit-field` (Clang binds the bit-field itself). docs/UNCLEAR.md: new, [dcl.init.ref]/5.3, /5.4 with
+  [class.bit]/3 (CWG3139); rechecked 2027-01-02 (revision 121c, issues up to CWG3270, no change, compilers unchanged): CWG3024,
+  [expr.add]/6 (CWG1701), [expr.assign]/2 (P1839), the partly reused and ended-storage entries, S89's two entries, CWG1634 (MODEL.md).
+- Next: first move constructors and move assignment operators (user-declared, defaulted and deleted), with the implicit move
+  constructor ([class.copy.ctor]/8, /10, [class.copy.assign]/4; MODEL.md 14's [I] removed, lifting `later-move-ctor.cpp`,
+  `later-rvalue-ref-move-*.cpp`, `later-rvalue-ref-member-implicit-move*.cpp`), and the `&&`-qualified defaulted assignment
+  operators (the catalogue's `defaulted-assignment-rvalue-ref-qualifier`); `std::move` and forwarding references need templates;
+  then the rest of object representations: pointer arithmetic through `char*` and
   `unsigned char*` into an object's representation if the draft settles
   [expr.add]/6 (CWG1701; `later-repr-arithmetic-into-int.cpp`, and with it the bytes of a union beyond its active member and a padding
   byte after byte 0, which only arithmetic reaches), modifications through `char` and `unsigned char` of another type if P1839 lands
@@ -2823,9 +2868,7 @@ DESIGN.md, build order).
   `later-repr-read-padding-folded-reference-temporary-user-constructor.cpp`); the bytes of records of the dynamic type with pointers' bytes
   (`later-repr-read-record-*.cpp`, `later-repr-read-padding-folded-polymorphic.cpp`); and, if another stop needs it, a reason on each
   not-known padding range (S84 gave one to the wide bit-field's; S87's old member's bytes beyond the new one have the generic message,
-  `later-union-pad-old-member-beyond-new.cpp`, the ended-storage question); then the implicit move of
-  a union (and of other classes) once rvalue references enter the subset (`static_cast<U&&>(u)` stops), with the `&&`-qualified
-  defaulted assignment operators the catalogue's `defaulted-assignment-rvalue-ref-qualifier` is about; the address of a deleted
+  `later-union-pad-old-member-beyond-new.cpp`, the ended-storage question); the address of a deleted
   function with pointers to functions; then
   what of S70's stops S76 leaves: an object the maximal array would end beyond its first element and unions among the objects a creation ends
   (`later-operator-new-non-allocating-beyond-first-element.cpp`, `-union-member`), if a sound rule appears; a past-the-end argument beyond

@@ -22,11 +22,9 @@ theorem moveEligible_static (e : Expr) (r : R) (v : Lookup.VarId) (h : r.e = .va
   rw [h]
   split <;> simp_all
 
-theorem moveEligible_expr (e : Expr) (r : R) : (moveEligible e r).e = r.e := by
+theorem moveEligible_expr (e : Expr) (r : R) (rv : Bool) : (moveEligible e r rv).e = r.e := by
   unfold moveEligible
-  split
-  · split <;> rfl
-  · rfl
+  split <;> (try split) <;> rfl
 
 end Elab
 

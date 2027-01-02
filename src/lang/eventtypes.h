@@ -97,7 +97,7 @@ inline void printTy(FILE* f, TypeId t, const PrintCx& cx) {
     case TyKind::Basic: printBasic(f, x.basic); return;
     case TyKind::Ptr: fprintf(f, "ptr(%s", c); printTy(f, x.inner, cx); fputs(")", f); return;
     case TyKind::Array: fprintf(f, "array(%s", c); printTy(f, x.inner, cx); fprintf(f, ",%u)", x.bound); return;
-    case TyKind::Ref: fprintf(f, "ref(%s", c); printTy(f, x.inner, cx); fputs(")", f); return;
+    case TyKind::Ref: fprintf(f, x.bound == 1 ? "rref(%s" : "ref(%s", c); printTy(f, x.inner, cx); fputs(")", f); return;
     case TyKind::Enum: fprintf(f, "enum%u", x.enm.v); return;
     case TyKind::Class: fprintf(f, "class%u", x.cls.v); return;
     case TyKind::MemPtr: fprintf(f, "memptr(class%u,%s", x.cls.v, c); printTy(f, x.inner, cx); fputs(")", f); return;

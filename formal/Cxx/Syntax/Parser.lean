@@ -1067,16 +1067,25 @@ the cv-qualifiers ignored, [dcl.ref]/1). A `&` over a reference type a ptr-opera
 which `checkTy` rejects ([dcl.ref]/5). -/
 def refOver (spec c : Bool) (t : Ty) : Ty :=
   match t with
-  | .ref c' u => if spec then .ref c' u else .ref c t
-  | _ => .ref c t
+  | .ref c' u _ => if spec then .ref c' u false else .ref c t false
+  | _ => .ref c t false
 
-/-- ptr-operator sequence: `*` with optional `const` ([dcl.ptr]) and `&` ([dcl.ref]).
+/-- [dcl.ref]/7 for `&&` (S90): over a typedef-name's reference type `TR` (`spec`), "an attempt to create the type 'rvalue
+reference to cv TR' creates the type TR"; otherwise the rvalue reference to `c t` ([dcl.ref]/2), a reference to a reference
+over a ptr-operator's reference type, which `checkTy` rejects ([dcl.ref]/5). -/
+def rrefOver (spec c : Bool) (t : Ty) : Ty :=
+  match t with
+  | .ref .. => if spec then t else .ref c t true
+  | _ => .ref c t true
+
+/-- ptr-operator sequence: `*` with optional `const` ([dcl.ptr]), `&` and (S90) `&&` ([dcl.ref]).
 Returns the type and whether the outermost level is const. `spec`: no ptr-operator has been applied yet (`refOver`). -/
 def ptrOps (st : State) (ts : List Token) (c : Bool) (t : Ty) (spec : Bool := true) : (Bool × Ty) × List Token :=
   match _hts : ts with
   | { tok := .punct "*", .. } :: { tok := .keyword "const", .. } :: rest => ptrOps st rest true (.ptr c t) false
   | { tok := .punct "*", .. } :: rest => ptrOps st rest false (.ptr c t) false
   | { tok := .punct "&", .. } :: rest => ptrOps st rest false (refOver spec c t) false
+  | { tok := .punct "&&", .. } :: rest => ptrOps st rest false (rrefOver spec c t) false
   -- [dcl.mptr]/2: nested-name-specifier `*`, where it designates a class (an inaccessible
   -- member type in it leaves the tokens to fail as a declarator)
   | { tok := .ident _, .. } :: { tok := .punct "::", .. } :: _
@@ -1097,8 +1106,7 @@ def typeId (st : State) : P (Bool × Ty) := fun ts => do
   let ((c, b), ts) ← declSpecs st ts [] false
   let r := ptrOps st ts c b
   -- [dcl.name]/1: abstract declarators the subset does not model yet
-  if isPunct "&&" r.2 then fail r.2 "an rvalue reference is not in the reference yet"
-  else if isPunct "[" r.2 then fail r.2 "an array type in a type-id is not in the reference yet"
+  if isPunct "[" r.2 then fail r.2 "an array type in a type-id is not in the reference yet"
   else pure r
 
 /-- Whether a type-id at the start of the tokens is followed by `)`. Otherwise what follows `(`
@@ -1843,8 +1851,7 @@ def newExpr (st : State) (fuel : Nat) (global : Bool) : P Expr := fun ts =>
         if !startsType st ts then fail ts "expected the new-type-id of a new-expression ([expr.new]/1)" else
         let ((c, b), ts) ← declSpecs st ts [] false
         let r := ptrOps st ts c b
-        if isPunct "&&" r.2 then fail r.2 "an rvalue reference is not in the reference yet"
-        else if isPunct "[" r.2 then do
+        if isPunct "[" r.2 then do
           -- S64: a noptr-new-declarator: `[ expression opt ]`, then `[ constant-expression ]`s
           let (bound, ts) ← (if isPunct "]" (r.2.drop 1) then pure (none, r.2.drop 2) else do
               let (e, ts) ← expression st fuel (r.2.drop 1)
@@ -2166,7 +2173,6 @@ def declaratorAN (fuel : Nat) (st : State) (c : Bool) (b : Ty) (spec : Bool := t
     else fail ts "an operator function other than the assignment operator, or a conversion function, is not in the reference yet"
   | { tok := .keyword "operator", .. } :: _ =>
     fail ts "an operator function other than the assignment operator, or a conversion function, is not in the reference yet"
-  | { tok := .punct "&&", .. } :: _ => fail ts "an rvalue reference is not in the reference yet"
   | { tok := .punct "...", .. } :: _ => fail ts "a pack is not in the reference yet"
   | _ => fail ts "expected a declarator name"
 
@@ -2714,7 +2720,6 @@ def params (st : State) (fuel : Nat) (acc : List Param) (defaults : Bool) : P (L
     else do
       let ((c, b), ts0) ← declSpecs st ts [] false
       let ((c, t), ts) := ptrOps st ts0 c b
-      if isPunct "&&" ts then fail ts "an rvalue reference is not in the reference yet" else
       -- [dcl.fct]/3, [dcl.meaning.general]: redundant parentheses around the declarator-id and its ptr-operators
       -- (`int(a)`, `M((m))`, `int(*p)`, `int(&r)`) declare what the declarator in them declares
       let ((c, t), name, ts) := match parenDeclarator st (ts.length == ts0.length) 64 c t ts with
@@ -4311,8 +4316,8 @@ def handlers (st : State) (fuel : Nat) (acc : List Handler) : P (List Handler ×
           -- exception-declaration: a type-specifier-seq with a declarator or an abstract-declarator
           let ((c, b), ts) ← declSpecs hst ts [] false
           let ((c, t), ts) := ptrOps hst ts c b
-          -- [except.handle]/1
-          if isPunct "&&" ts then fail ts "the exception-declaration of a handler denotes an rvalue reference type ([except.handle]/1)" else
+          -- [except.handle]/1 (through a typedef-name too, S90)
+          if (match t with | .ref _ _ true => true | _ => false) then fail ts "the exception-declaration of a handler denotes an rvalue reference type ([except.handle]/1)" else
           let (name, ts) := match ts with
             | { tok := .ident n, .. } :: rest => (n, rest)
             | _ => ("", ts)
