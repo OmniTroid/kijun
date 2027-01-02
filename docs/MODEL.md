@@ -1045,6 +1045,22 @@ references silently, where a field forced each to be revisited (the default of a
 "except where explicitly noted, they are semantically equivalent", [dcl.ref]/2). `Formal/RvalueRef.lean` proves the collapsing
 and that for `rv` false the binding functions are S89's.
 
+**[D]** (S92) A function type is `Ty.func r ps cl` (C++ a `TyKind::Func` with its parameter types in `Types::params`, `ps` and
+`psN`, interned by their list, and `c` for the linkage): its return type, its parameter-type-list after [dcl.fct]/5's adjustments,
+and whether its language linkage is C's. [dcl.link]/1: "Two function types with different language linkages are distinct types
+even if they are otherwise identical", so `=_T` tells `int(int)` from `extern "C"`'s `int(int)`, and the function-to-pointer
+conversion of a C function gives a pointer no `int (*)(int)` of C++ language linkage can hold (catalogue
+`function-type-language-linkage`: Clang 21 and GCC 16 ignore the linkage of function types). Considered: leaving the linkage out
+of the type and cataloguing the letter as a deviation of kijun's own, rejected because the standard dialect must read the draft
+strictly; the two compilers' dialects accept what the letter rejects. [dcl.link]/5 gives every function type the parser forms in a
+linkage-specification of C language linkage (`State.cLink`) that linkage, a function's own type the linkage of its first
+declaration's linkage-specification, whether its name has language linkage or not (`FunSig.cLinkage || cSpec`, /5's `f4`); a
+static member function's type is C++'s. Printed `int(*)(int)`, `int(&)(int)` (`Ty.describe`), `func(int;int)` and
+`func(int;int;C)` in the event log; mangled `F <return> <parameters> E`, where `Y` (5.1.5.3) would mark C language linkage:
+Clang and GCC do not mangle it (`typeid(CF).name()` is `FiiE`), so `typeid` of such a type stops. The subset's function types
+have no cv-qualifier-seq, ref-qualifier, exception specification or ellipsis and no const-qualified return type: each stops or
+is ill-formed where the declarator would form it.
+
 ## 5. Queries and when a result may be reused
 
 A query is a function `q(a, C, S)`. Let `R(q, a, C, S)` be the set of

@@ -127,13 +127,21 @@ def Ty.isArith : Ty → Bool
 
 def Ty.describe : Ty → String
   | .basic b => b.name
+  -- S92: a pointer or reference to a function type, `int(*)(int)`, `int(&)(int)` ([dcl.ptr], [dcl.ref], [dcl.fct])
+  | .ptr _ (.func r ps _) => r.describe ++ "(*)(" ++ describeList ps ++ ")"
+  | .ref _ (.func r ps _) rv => r.describe ++ (if rv then "(&&)(" else "(&)(") ++ describeList ps ++ ")"
   | .ptr c t => t.describe ++ (if c then " const" else "") ++ "*"
   | .array _ t n => t.describe ++ s!"[{n}]"
   | .ref c t rv => t.describe ++ (if c then " const" else "") ++ (if rv then "&&" else "&")
   | .enumT _ => "enum"
   | .classT _ => "class"
   | .memPtr _ c t => t.describe ++ (if c then " const" else "") ++ " C::*"
-  | .func r _ => r.describe ++ "()"
+  | .func r ps _ => r.describe ++ "(" ++ describeList ps ++ ")"
+where
+  describeList : List Ty → String
+    | [] => ""
+    | [t] => t.describe
+    | t :: ts => t.describe ++ ", " ++ describeList ts
 
 /-! ### Object layout, [class.mem.general]/7, /24; [basic.align]; [expr.sizeof] -/
 

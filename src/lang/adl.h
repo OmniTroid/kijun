@@ -110,7 +110,10 @@ inline void entities(const Tables& tb, const Types& types, TypeId t, Vec<Entity>
     case TyKind::Ptr:
     case TyKind::Array:
     case TyKind::Ref: entities(tb, types, x.inner, out, fuel - 1); return;
-    case TyKind::Func: return;
+    case TyKind::Func:   // the entities of its parameter types and of its return type (Adl.lean's entities)
+      entities(tb, types, x.inner, out, fuel - 1);
+      for (u32 k = 0; k < x.psN; k++) entities(tb, types, types.params[x.ps + k], out, fuel - 1);
+      return;
     case TyKind::MemPtr:
       entities(tb, types, x.inner, out, fuel - 1);
       classEntities(tb, x.cls, out);

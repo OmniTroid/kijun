@@ -1388,8 +1388,8 @@ def fnTypeId (st : State) (ts : List Token) : Option ((Bool × Ty) × List Token
     let r := ptrOps st ts c b
     let u := r.2.drop 1
     let k := topConst r.1.1 r.1.2
-    if isPunct "(" r.2 && isPunct ")" u then some ((k, .func r.1.2 []), u.drop 1)
-    else if isPunct "(" r.2 && isKw "void" u && isPunct ")" (u.drop 1) then some ((k, .func r.1.2 []), u.drop 2)
+    if isPunct "(" r.2 && isPunct ")" u then some ((k, .func r.1.2 [] false), u.drop 1)
+    else if isPunct "(" r.2 && isKw "void" u && isPunct ")" (u.drop 1) then some ((k, .func r.1.2 [] false), u.drop 2)
     else none
   | .error _ => none
 

@@ -25,16 +25,26 @@ struct Type {
   u32 bound;   // Array: the bound; Ref: 1 for an rvalue reference ([dcl.ref]/2, S90; Ty.ref's last field in Ast.lean)
   lookup::ClassId cls{};   // Class: the class; MemPtr: the class of the member ([class.pre]/1)
   lookup::EnumId enm{};  // Enum: the enumeration ([dcl.enum]/5)
+  // S92, Func: the parameter-type-list after [dcl.fct]/5's adjustments, `psN` types from `ps` in Types::params; `c` is
+  // C language linkage ([dcl.link]/1: "Two function types with different language linkages are distinct types"; the
+  // last field of Ty.func in Ast.lean)
+  u32 ps = 0, psN = 0;
 };
 using TypeId = u32;
 
 struct Types {
   Vec<Type> v;
+  Vec<TypeId> params;   // S92: the parameter types of function types (Type::ps, Type::psN)
+  bool sameParams(const Type& a, const Type& b) const {
+    if (a.psN != b.psN) return false;
+    for (u32 k = 0; k < a.psN; k++) if (params[a.ps + k] != params[b.ps + k]) return false;
+    return true;
+  }
   TypeId intern(Type t) {
     for (u32 i = 0; i < v.n; i++) {
       const Type& o = v[i];
       if (o.kind == t.kind && o.basic == t.basic && o.c == t.c && o.inner == t.inner && o.bound == t.bound &&
-          o.cls == t.cls && o.enm == t.enm)
+          o.cls == t.cls && o.enm == t.enm && sameParams(o, t))
         return i;
     }
     v.push(t);
@@ -52,9 +62,24 @@ struct Types {
   // Reference, [dcl.ref]: an lvalue reference, or with `rv` an rvalue reference ([dcl.ref]/2: distinct types).
   TypeId ref(bool c, TypeId t, bool rv = false) { return intern(Type{TyKind::Ref, Basic::Void, c, t, rv ? 1u : 0u, {}, {}}); }
   bool isRvalueRef(TypeId i) const { return v[i].kind == TyKind::Ref && v[i].bound == 1; }
-  // A function type with no parameters returning `r` ([dcl.fct]), the one function type a type-id of the
-  // subset names (`T()` after sizeof or typeid, [dcl.ambig.res]/2).
-  TypeId func(TypeId r) { return intern(Type{TyKind::Func, Basic::Void, false, r, 0, {}, {}}); }
+  // A function type ([dcl.fct]/1) returning `r` with the parameter types `ps` (`n` of them, after [dcl.fct]/5's
+  // adjustments) and C language linkage if `cl` ([dcl.link]/1; S92, Ty.func in Ast.lean).
+  TypeId func(TypeId r, const TypeId* ps = nullptr, u32 n = 0, bool cl = false) {
+    Type t{TyKind::Func, Basic::Void, cl, r, 0, {}, {}};
+    t.psN = n;
+    TypeId tmp[64];
+    if (n > 64) n = 64;
+    for (u32 k = 0; k < n; k++) tmp[k] = ps[k];   // `ps` may point into `params`, which push may move
+    t.psN = n;
+    u32 mark = params.n;
+    t.ps = mark;
+    for (u32 k = 0; k < n; k++) params.push(tmp[k]);
+    u32 before = v.n;
+    TypeId id = intern(t);
+    if (v.n == before) params.n = mark;   // found: the pushed parameters are not needed
+    return id;
+  }
+  TypeId param(TypeId f, u32 k) const { return params[v[f].ps + k]; }
   const Type& operator[](TypeId i) const { return v[i]; }
   bool isBasic(TypeId i, Basic b) const { return v[i].kind == TyKind::Basic && v[i].basic == b; }
 };

@@ -382,10 +382,14 @@ struct Mangler {
         break;
       }
       case TyKind::Func:
-        // the subset's function types have no parameters (Types::func)
+        // S92: `FY ... E` for C language linkage (5.1.5.3), which Clang 21 and GCC 16 do not mangle: a stop (Mangle.lean)
+        if (x.c) return fail("a function type with C language linkage (Clang and GCC mangle no 'Y', 5.1.5.3)");
         put("F");
         if (!type(x.inner, fuel - 1)) return false;
-        put("vE");
+        if (x.psN == 0) put("v");
+        for (u32 k = 0; k < x.psN; k++)
+          if (!type(types.params[x.ps + k], fuel - 1)) return false;
+        put("E");
         break;
       default: return fail("internal: a type the mangling does not know");
     }

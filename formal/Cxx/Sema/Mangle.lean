@@ -226,7 +226,11 @@ def type (C : Ctx) : Nat → Ty → M String
   | fuel + 1, t@(.memPtr k c u) => sub (.ty t) do
       let cl ← type C fuel (.classT k)
       pure ("M" ++ cl ++ (← qual C fuel c u))
-  | fuel + 1, t@(.func r ps) => sub (.ty t) do
+  -- S92: a function type with C language linkage would be `FY ... E` (5.1.5.3); Clang 21 and GCC 16 mangle no `Y`
+  -- (`typeid(CF).name()` is `FiiE` for an `extern "C"` typedef `CF` of `int(int)`), so it stops
+  | fuel + 1, t@(.func r ps cl) =>
+    if cl then throw "a function type with C language linkage (Clang and GCC mangle no 'Y', 5.1.5.3)" else
+    sub (.ty t) do
       pure ("F" ++ (← type C fuel r) ++ (← params C fuel ps) ++ "E")
   | fuel + 1, .enumT e => do
       let x ← lift (C.enm e)
