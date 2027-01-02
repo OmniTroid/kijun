@@ -128,15 +128,15 @@ def Ty.isArith : Ty → Bool
 def Ty.describe : Ty → String
   | .basic b => b.name
   -- S92: a pointer or reference to a function type, `int(*)(int)`, `int(&)(int)` ([dcl.ptr], [dcl.ref], [dcl.fct])
-  | .ptr _ (.func r ps _) => r.describe ++ "(*)(" ++ describeList ps ++ ")"
-  | .ref _ (.func r ps _) rv => r.describe ++ (if rv then "(&&)(" else "(&)(") ++ describeList ps ++ ")"
+  | .ptr _ (.func r ps cl) => r.describe ++ "(*)(" ++ describeList ps ++ ")" ++ (if cl then " extern \"C\"" else "")
+  | .ref _ (.func r ps cl) rv => r.describe ++ (if rv then "(&&)(" else "(&)(") ++ describeList ps ++ ")" ++ (if cl then " extern \"C\"" else "")
   | .ptr c t => t.describe ++ (if c then " const" else "") ++ "*"
   | .array _ t n => t.describe ++ s!"[{n}]"
   | .ref c t rv => t.describe ++ (if c then " const" else "") ++ (if rv then "&&" else "&")
   | .enumT _ => "enum"
   | .classT _ => "class"
   | .memPtr _ c t => t.describe ++ (if c then " const" else "") ++ " C::*"
-  | .func r ps _ => r.describe ++ "(" ++ describeList ps ++ ")"
+  | .func r ps cl => r.describe ++ "(" ++ describeList ps ++ ")" ++ (if cl then " extern \"C\"" else "")
 where
   describeList : List Ty → String
     | [] => ""

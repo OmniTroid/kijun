@@ -180,7 +180,8 @@ DESIGN.md, build order).
   not members (S86, below); and a union's padding after its active member changes and after its aggregate initialization (S87, below); and a union's padding
   after its copy (S88, below); and [basic.def.odr]/12 by odr-use, with defaulted assignment operators with the `&` ref-qualifier
   (S89, below); and rvalue references, with xvalues and the casts to them (S90, below); and move constructors and move
-  assignment operators, with the implicit move constructor (S91, below).
+  assignment operators, with the implicit move constructor (S91, below); and pointers and references to functions, with the
+  address of an overload set and of a deleted function (S92, below).
   `tests/run/run.py` checks each
   program's result against its expectation and against binaries built by the
   compilers.
@@ -2907,6 +2908,52 @@ DESIGN.md, build order).
   C++ `tryLevel`, `moveEligible` shared with the return statement), so `S s; throw s;` moves where it copied
   (`move-ctor-throw-local.cpp`, `ill-throw-local-nonconst-copy.cpp`; `throwMovable_not_ident`, `throwMovable_try`); no earlier
   outcome changed.
+- Pointers and references to functions, with the address of an overload set and of a deleted function (S92, MODEL.md 2.1, 4,
+  9.1, 9.2 and 14, DESIGN.md step 5). Probes first (Clang 21.1.8, GCC 16.2.0, both tools, 40 programs): every form stopped, and two
+  bugs of earlier steps were found: a call of `main` was accepted ([basic.start.main]/3; now ill-formed, catalogue
+  `main-named-by-expression`, Clang and GCC accept it but with -pedantic-errors), and `int (h());` was called ill-formed ("expected
+  ')'"; now a stop, `int (h())(int);` and `int (h())[2];` ill-formed by [dcl.fct]/11). The type (MODEL.md 4's S92 [D], its own
+  commit with every snapshot unchanged): `Ty.func r ps cl` with the parameter-type-list after [dcl.fct]/5's adjustments and C
+  language linkage (`cl`, [dcl.link]/1: distinct types; catalogue `function-type-language-linkage`: Clang and GCC ignore it;
+  CWG1555, NAD); C++ `TyKind::Func` interning its parameters (`Types::params`) and linkage; printed `int(*)(int)`,
+  `func(int;int;C)` in the log, mangled `F...E`, a C function type stopping for `typeid` (neither compiler mangles `Y`).
+  Declarators and type-ids (both parsers): `( ptr-operators D ) parameters-and-qualifiers` (`ptrFnInner`, `fnSuffix`, `fnParams`;
+  C++ the same), so `(*p)(int)`, `(&r)(int)`, `(&&r)(int)`, `(*const p)(int)`, `(*a[2])(int)` and nested ones in variables,
+  block statics, members, parameters, handlers, typedefs and alias-declarations, and `T(*)(P)`, `T(&)(P)` in the type-ids of casts,
+  `sizeof`, `alignof`, `typeid`, `alignas` and new-expressions (`ptrFnTypeIdFollows` lifting S47's stop for them); the parameters of
+  such a declarator are parsed for the type only (MODEL.md 2.1's S92 [D]: no event); in a linkage-specification the function types
+  have C language linkage (`State.cLink`, [I] docs/UNCLEAR.md); ill-formed with the rule: a function returning a function or an
+  array ([dcl.fct]/11), a cv-qualifier-seq or ref-qualifier there ([dcl.fct]/6), a default argument ([dcl.fct.default]/3), a void
+  parameter; stops: pointers to member functions, a function returning a pointer to function by a parenthesized declarator, a
+  const-qualified return type, noexcept. Semantic analysis: a function lvalue is the pointer to the function in the tree
+  (`TExpr.fnAddr`, MODEL.md 9.1's S92 [D]), the function-to-pointer conversion `rvalue`'s (Exact Match), `&f`, `*p`, references
+  to functions bound directly ([dcl.init.ref]/5.1, /5.3.1; `refDesig`) and [over.ics.rank]/3.2.4 (`Overload.functionRule`),
+  calls through pointers, function lvalues, reference and pointer members (`TExpr.callPtr`, C++ `TK::CallPtr`; as many arguments
+  as parameters, [dcl.fct.default]/3), null pointer conversions, `==`/`!=`, relational comparisons (unspecified when unequal,
+  [expr.rel]/5), `?:` (function lvalue conditionals too), static member functions (`Env.staticFnDesig`), [over.over] in every
+  context with a target (`elabFor`, `ovlSelect`, `Env.resolveOvl`; [I] docs/UNCLEAR.md for arguments); ill-formed: a deleted
+  function named (directly, by [over.over]'s selection, a static member function, a reference; S89's text), `main` named,
+  arithmetic ([expr.add]/1, /2; catalogue `function-pointer-arithmetic`, GCC), `void*` from a pointer to function ([conv.ptr]/2),
+  assignment to a function lvalue ([basic.lval]/10), `sizeof` of a function expression; the function odr-used (S89's closure).
+  The machine: `Val.fn f` (C++ `VK::Fn`; null shared with object pointers), calls by `invoke` after the pointer ([expr.call]/8),
+  the null one's undefined, thrown pointers to functions matched by `Catch` (no `void*` handler, [conv.ptr]/2). Constant
+  evaluation: `CPtr.fn` (C++ `CPtr::fn`, `ConstScalar::fn`), constant initialization of namespace-scope pointers to functions,
+  constexpr ones usable and compared in constant expressions, calls through them in the constant mode checked by `Env.callWhy`.
+  [D] a call of the address of one function with as many arguments as parameters is the call through the pointer; otherwise it
+  stops (docs/UNCLEAR.md: Clang uses default arguments, GCC rejects). No event, read or schema field: the logs change only for
+  programs that stopped before. Behaviour: the snapshot of both tools on every earlier program and probe is unchanged but
+  `later-func-ptr.cpp` and `later-alignof-function-pointer.cpp` (now `func-ptr-basic.cpp`, `func-ptr-alignof.cpp`, running), the
+  messages of five stops that narrowed (`later-ptr-to-memfn.cpp`, `later-operator-new-address.cpp`,
+  `later-mudecl-fn-member-pointer.cpp`, `later-delete-pointer-to-array.cpp`, `dcl-paren-pointer-to-array.cpp`) and their logs.
+  `Formal/FuncPtr.lean` (`func_beq_iff`, `func_linkage_ne`, `rvalue_func`, `stdSteps_func_identity`, `stdSteps_func_rank`,
+  `ptrCompatible_func_void`, `ovlSelected_sub`, `ovlSelected_ty`, `ovlSelected_none`, `fnDesignator_deleted`, `fnDesignator_main`,
+  `fnDesignator_ok`, `overOver_deleted`, `callResult_fnref`, `constPtr_fnAddr`, `cmpPtr_fn_self`, `cmpPtr_fn_ne`, `cmpPtr_fn_null`,
+  `litOfVal_fn`, `functionRule_example`, `mangle_fnptr`, `mangle_fnref`, `mangle_c_linkage`, `evalR_fnAddr`,
+  `invoke_callPtr_fnAddr`) proves the cheap properties; restated: `Formal/ConstAlias.lean`'s `callResult_unqualified`,
+  `Formal/RvalueRef.lean`'s `icsRefWith_rvalue_lvalue`, `callResult_rvalue`, `callResult_lvalue`, `Formal/RefTemp.lean`'s
+  `bindRefWith_cast_direct`, `bindRefWith_cast_temp`, `Formal/BitConst.lean`'s `scalar_ptr_none`, and the `CPtr` cases of
+  `Formal/BaseConst.lean`, `DynConst.lean`, `ConstMono.lean` (`constInit_mono` holds). docs/UNCLEAR.md: new, [over.over]/1 with
+  [over.best.ics.general]/1, [over.match.call.general]/2 with [dcl.fct.default]/1, [dcl.link]/5.
 - Next: first the rest of object representations (waiting on the draft): pointer arithmetic through `char*` and
   `unsigned char*` into an object's representation if the draft settles
   [expr.add]/6 (CWG1701; `later-repr-arithmetic-into-int.cpp`, and with it the bytes of a union beyond its active member and a padding
@@ -2923,8 +2970,18 @@ DESIGN.md, build order).
   `later-repr-read-padding-folded-reference-temporary-user-constructor.cpp`); the bytes of records of the dynamic type with pointers' bytes
   (`later-repr-read-record-*.cpp`, `later-repr-read-padding-folded-polymorphic.cpp`); and, if another stop needs it, a reason on each
   not-known padding range (S84 gave one to the wide bit-field's; S87's old member's bytes beyond the new one have the generic message,
-  `later-union-pad-old-member-beyond-new.cpp`, the ended-storage question); the address of a deleted
-  function with pointers to functions; then the anonymous union's implicit special members if a Core issue settles
+  `later-union-pad-old-member-beyond-new.cpp`, the ended-storage question); then what S92 leaves of functions: type aliases
+  of function types and `F* p` (`later-alias-declaration-function-type.cpp`), parameters of function type adjusted to pointers
+  ([dcl.fct]/5: `later-dcl-ambig-res-function-type-parameter.cpp`, `later-dcl-ambig-res-type-name-in-parentheses.cpp`),
+  `typeid(void(int))` (`later-typeid-function-parameters.cpp`), a function returning a pointer to function by a parenthesized
+  function declarator (`later-func-returning-func-ptr.cpp`) and a function declarator in redundant parentheses
+  (`later-function-declarator-parenthesized.cpp`), the full example of [namespace.udecl]/10 with its `static_cast` to a pointer to
+  function (`udecl-example-10.cpp`'s comment), the address of an allocation function (`later-operator-new-address.cpp`; the
+  implicit declarations have no `FunId`, MODEL.md 3's [D]), the call of the address of an overload set if the draft settles
+  default arguments there (docs/UNCLEAR.md; `later-func-ptr-address-overload-call.cpp`, the probes of the entry), and function types with a const-qualified return
+  type, noexcept and reinterpret_casts between function pointer types (`later-func-ptr-reinterpret-cast.cpp`); then pointers to
+  member functions (S14's list: `&D::f`, `d.operator=(x)`, `&D::operator=`, reusing S18's representation; `later-ptr-to-memfn.cpp`,
+  `later-mudecl-fn-member-pointer.cpp`); then the anonymous union's implicit special members if a Core issue settles
   docs/UNCLEAR.md's [class.copy.ctor]/10 entry; then
   what of S70's stops S76 leaves: an object the maximal array would end beyond its first element and unions among the objects a creation ends
   (`later-operator-new-non-allocating-beyond-first-element.cpp`, `-union-member`), if a sound rule appears; a past-the-end argument beyond
@@ -2999,8 +3056,7 @@ DESIGN.md, build order).
   unnamed types without external linkage, `typedef const struct { } CT;`'s name among them); then the remaining
   items of S23's list: function-try-blocks and noexcept-specifiers, with the noexcept operator and the implicit
   exception specifications of [except.spec]/7 to /9; the rest of S14's list (a virtual
-  assignment operator and `operator=` named explicitly, `d.operator=(x)` and `&D::operator=`, pointers to member
-  functions, reusing S18's representation); S18's small gaps (the composite type of member pointers with
+  assignment operator); S18's small gaps (the composite type of member pointers with
   similar but not identical member types, class names in `Ty.describe`); [class.cdtor]/2's unspecified values
   (the provenance of glvalues obtained from `this`); S24's small follow-ups
   (a redeclaration by a qualified name that is not a definition, default arguments in block-scope function

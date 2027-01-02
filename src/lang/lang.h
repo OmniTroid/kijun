@@ -929,8 +929,17 @@ enum class TK : u8 {
   AllocCall,
   // S72 (TExpr.ucharValue): the Load or call `a`, of an unsigned ordinary character type, evaluated where an indeterminate or
   // erroneous value it produces is no undefined or erroneous behavior ([basic.indet]/2; semantic analysis's `carry`).
-  UCharValue
+  UCharValue,
+  // S92 (TExpr.fnAddr): the pointer to the function `fn`, the value of a function lvalue and of `&f` (MODEL.md 9.1's S92 [D]).
+  FnAddr,
+  // S92 (TExpr.callPtr): a call through the prvalue pointer to function `a`, of the function type in `value` (its TypeId),
+  // the arguments in `args` (`argsFrom`, `argsN`) in the order `seq`, `a` sequenced before each ([expr.call]/8).
+  CallPtr
 };
+// The nodes whose operands include a list in `args` (Call, MCall, Ctor, Inherit, AllocCall, CallPtr), for the walkers.
+inline bool hasArgList(TK k) {
+  return k == TK::Call || k == TK::MCall || k == TK::Ctor || k == TK::Inherit || k == TK::AllocCall || k == TK::CallPtr;
+}
 // S67: the kinds of parameters of the replaceable global allocation and deallocation functions (TExpr.allocCall's parameter-type-list).
 enum class AllocParam : u8 { Size, Ptr, Align, Nothrow };
 // S64: what TExpr.newArray records besides its operands and lists: the element type, whether the elements are const, the
@@ -1396,6 +1405,7 @@ struct ConstScalar {
   lookup::ClassId mpCls{};
   u32 mpSteps[kMaxPath] = {};
   u32 upN = 0, downN = 0, memberN = 0;
+  lookup::FunId fn{};   // S92 (CPtr.fn): with K::Ptr and `null` false, the pointer to this function (none: an object pointer)
 };
 
 // S85 (PadStep.fold in Elab.lean): a range [lo, hi) of bytes, by their offsets from a subobject, with the padding state `k`

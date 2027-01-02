@@ -65,12 +65,20 @@ end Parse
 
 namespace Elab
 
+/-- S92: for an argument that designates no overload set and is no function lvalue (which binds an rvalue reference,
+[dcl.init.ref]/5.3.1). -/
 theorem icsRefWith_rvalue_lvalue (user : UserConvs) (env : Env) (c : Bool) (t : Ty) (r : R)
-    (hl : r.cat = .lvalue) (hr : env.refRelated t r.ty = true) : icsRefWith user env c t r true = .ok none := by
+    (hl : r.cat = .lvalue) (hr : env.refRelated t r.ty = true) (ho : r.ovl = none) (hf : isFnTy r.ty = false) :
+    icsRefWith user env c t r true = .ok none := by
   have hne : (Cat.lvalue != Cat.lvalue) = false := rfl
+  obtain ⟨e, ty, cat, cst, zl, bit, ovl⟩ := r
+  simp only at hl hr ho hf
+  subst hl; subst ho
   unfold icsRefWith
-  simp only [hl, hne, hr, Bool.false_eq_true, ite_false, ite_true, pure, Except.pure]
-  split <;> rfl
+  simp only [ovlSelect]
+  cases ty
+  case func => simp [isFnTy] at hf
+  all_goals (simp only [hne, hr, Bool.false_eq_true, ite_false, ite_true, pure, Except.pure]; split <;> rfl)
 
 theorem bindRefOf_rvalue_lvalue (conv : Ty → R → Except Err TExpr) (env : Env) (c : Bool) (t : Ty) (r : R)
     (use : RefUse) (hl : r.cat = .lvalue) (hr : env.refRelated t r.ty = true) :
@@ -81,11 +89,18 @@ theorem bindRefOf_rvalue_lvalue (conv : Ty → R → Except Err TExpr) (env : En
   unfold bindRefOf
   simp [hl, hx, hll, rvalueRefBlocked, hr]
 
-theorem callResult_rvalue (c : Bool) (t : Ty) (rc : Bool) (call : TExpr) :
-    (callResult (.ref c t true) rc call).cat = .xvalue := rfl
+/-- S92: of a reference to an object type (a reference to function gives a function lvalue, [expr.call]/15). -/
+theorem callResult_rvalue (c : Bool) (t : Ty) (rc : Bool) (call : TExpr) (hf : isFnTy t = false) :
+    (callResult (.ref c t true) rc call).cat = .xvalue := by
+  cases t <;> simp_all [callResult, isFnTy]
 
-theorem callResult_lvalue (c : Bool) (t : Ty) (rc : Bool) (call : TExpr) :
-    callResult (.ref c t false) rc call = { e := .refGlv call, ty := t, cat := .lvalue, const := c } := rfl
+theorem callResult_lvalue (c : Bool) (t : Ty) (rc : Bool) (call : TExpr) (hf : isFnTy t = false) :
+    callResult (.ref c t false) rc call = { e := .refGlv call, ty := t, cat := .lvalue, const := c } := by
+  cases t <;> simp_all [callResult, isFnTy]
+
+/-- S92, [expr.call]/15: a call returning a reference to function, lvalue or rvalue, is a function lvalue. -/
+theorem callResult_fn (c : Bool) (r : Ty) (ps : List Ty) (cl rv rc : Bool) (call : TExpr) :
+    callResult (.ref c (.func r ps cl) rv) rc call = { e := call, ty := .func r ps cl, cat := .lvalue } := rfl
 
 theorem constCast_rvalue_xvalue (env : Env) (tc : Bool) (t : Ty) (r r' : R)
     (h : constCast env (.ref tc t true) r = .ok r') : r'.cat = .xvalue := by

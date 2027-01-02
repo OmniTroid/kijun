@@ -61,8 +61,9 @@ def matchConv (tables : ClassId → Option ExcClass) (h e : Ty) : Option Conv :=
     | .ptr .., .basic .nullptrT | .memPtr .., .basic .nullptrT => some .null
     | .ptr tc tt, .ptr ec et =>
       if Overload.qualConv e t then some .qual
-      -- [conv.ptr]/2: to a pointer to void, keeping the qualification ([conv.qual])
-      else if tt == .basic .void then (if tc || !ec then some .toVoid else none)
+      -- [conv.ptr]/2: to a pointer to void, keeping the qualification ([conv.qual]); from an object pointer type only (S92: a
+      -- pointer to function converts to none)
+      else if tt == .basic .void then (if (tc || !ec) && !(match et with | .func .. => true | _ => false) then some .toVoid else none)
       -- [conv.ptr]/3: to a pointer to an unambiguous public base class, then [conv.qual]
       else match tt, et with
         | .classT b, .classT d => if tc || !ec then (baseOf tables d b).map (.ptrBase d) else none

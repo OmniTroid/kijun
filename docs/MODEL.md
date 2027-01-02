@@ -245,6 +245,15 @@ counter. In the subset every point is in one unit and no event carries an earlie
 `p` says which scopes a search visits. A parse hypothesis that fails commits nothing
 (DESIGN.md, "Speculation").
 
+**[D]** (S92) The parameter-declaration-clause of a function declarator that is not a function's own (in a pointer, reference
+or array declarator, `int (*p)(int x)`, or an abstract declarator of a type-id) is parsed for the function type only: its
+parameters' names are not declared and no event records its function parameter scope ([basic.scope.param]/1). Reason: no
+construct of the subset looks a name up in that scope (a default argument there is ill-formed, [dcl.fct.default]/3; `decltype`
+is outside the subset), and the declarator functions of the parser return no state. Two parameters of one name are ill-formed
+([basic.scope.scope]/6) by a check of their names, and a parameter name used as the first name of a later parameter's
+declaration, which its lookup would find, stops. Considered: entering a function parameter scope in the log for each such
+declarator, which would change the log of every such program for events nothing reads.
+
 ### 2.2 Declaration properties carried by events
 
 ```
@@ -3123,6 +3132,23 @@ the case (`byteAt`'s reason); the machine's zero steps (`storeValRaw` with `padM
 such store. Objects created over such bytes decode a wide bit-field from its value bits (`createdObjCells.partDecoded`, C++
 `createdParts`; `Formal/WideBits.lean`'s `decodeField_wide_unsigned`, `decodeField_wide_signed`), its extra bits padding.
 
+**[D]** (S92) A pointer to function is a value of its own, `Val.fn f` (C++ `VK::Fn` with `Val::fn`), pointing to the function
+`f` by its `FunId`; the null pointer value of a pointer to function type is `Val.ptr .null`, shared with the object pointers, so
+zero-initialization, `nullptr`, [conv.ptr]/1's null pointer conversion and the comparisons with them need nothing new.
+Considered: a `Ptr` case (every match on an object pointer would have had to reject it) and `Val.fn (Option FunId)` with its own
+null (the null conversions and zero-initialization would have had to know the pointer's type). A glvalue of function type is in
+the typed tree as the pointer to its function (`TExpr.fnAddr f`, C++ `TK::FnAddr`): an lvalue of function type designates a
+function, which occupies no storage and is no object, so it has no `Loc`; the function-to-pointer conversion ([conv.func]) and
+`&f` ([expr.unary.op]/3) are that same tree with the pointer type, `*p` of a pointer to function is `p`'s tree with the function
+type, and a reference to function holds the pointer in its cell, its name's tree the load of it (`refDesig`). A call through a
+pointer or a function lvalue (`TExpr.callPtr F p args seq`, C++ `TK::CallPtr`) evaluates `p` first ([expr.call]/8: the
+postfix-expression is sequenced before each argument), then is the call of the function it points to by name (`invoke`, its
+parameters initialized as a direct call's, the constant mode's invocation checks included); a call through the null pointer
+value is undefined ([expr.call]/1: it "refers to" no function). Equality compares the functions ([expr.eq]/4); a relational
+comparison of two unequal pointers to functions is unspecified ([expr.rel]/5's note), `unspecified` as the machine's other
+unspecified comparisons. Bytes: a pointer to function's object representation is opaque, as an object pointer's (DESIGN.md
+component 1's S80 entry), so a read of its bytes stops.
+
 ### 9.2 Constant evaluation
 
 **[D]** [expr.const.core]/2: `E` is a core constant expression unless its
@@ -4426,6 +4452,18 @@ bytes; a binary cannot tell an erroneous value). **[I]** (docs/UNCLEAR.md's [cla
 variable is "a context requiring a constant expression", so the constant mode performs no copy elision: `S s = S(); return s;` copies
 the local into the variable, whose padding stays erroneous (9.1's S81 [I] on memberwise copies).
 
+**[D]** (S92) A constant pointer to function is `CPtr.fn f` (C++ `CPtr::fn` with `null` false, `ConstScalar::fn` at the
+boundary): `constPtr` of `TExpr.fnAddr f`, a permitted result ([expr.const.const]/2: "a pointer to a non-immediate function"),
+accepted by `constInit` and `constInitCx` as constexpr-representable anywhere ([expr.const.init]/2), so `int (*p)(int) = g;` is
+constant initialization ([basic.start.static]/2, `func-ptr-constant-initialization.cpp`) and a constexpr pointer to function is
+usable in constant expressions; `cmpPtr` gives `eq` for one function and `ne` for two (a relational comparison of two unequal
+ones is then no constant expression, [expr.const.core]/2's unspecified result); `Env.litOfVal` folds it back to `&f`; the
+constant mode's boundary passes it (`valOfC`, `resultVal`). A call through a pointer is not judged by the pure evaluators:
+`whyNot` names `constexprCall`, so the machine's constant mode evaluates it, the function the pointer points to checked by
+`Env.callWhy` as a direct call's (`constInvoke`: `call` for a function that is not constexpr, `undefinedConstexpr`), a null
+pointer's call the machine's undefined operation. A pointer to function in a temporary created within an evaluation
+(`CScalar`) is not represented (a stop).
+
 ### 9.3 Nondeterminism in reference mode
 
 A **chooser** `ρ` resolves every unspecified choice. It assigns each allocation
@@ -5097,6 +5135,19 @@ Error = ill-formed(message) | not in the reference yet(message)
     rvalue references entered the subset, section 14; before S90 every rvalue reference stopped, "an rvalue reference is not in
     the reference yet"), and the implicit move constructor of a class with a non-static data member of rvalue reference type;
     since S91 they are in the subset (section 14);
+  - (since S92) pointers to member functions (`&S::f` of a non-static member function, `int (S::*)(int)`: "a pointer to member
+    function is not in the reference yet", `later-ptr-to-memfn.cpp`, `later-mudecl-fn-member-pointer.cpp`), a function
+    returning a pointer or reference to a function declared by a parenthesized function declarator (`int (*h())(int)`,
+    `later-func-returning-func-ptr.cpp`; an alias of the pointer type works), a function declarator in redundant parentheses
+    (`int (h());`, `later-function-declarator-parenthesized.cpp`; before S92 called ill-formed), the call of the address of an
+    overload set or with default arguments ([over.match.call.general]/2, `later-func-ptr-address-overload-call.cpp`, docs/UNCLEAR.md), type
+    aliases of function types and parameters of function type ([dcl.fct]/5's adjustment), function types with a const-qualified
+    return type, a cv-qualifier-seq, a ref-qualifier or an exception specification, reinterpret_casts between function pointer
+    types and to and from `void*` (`later-func-ptr-reinterpret-cast.cpp`), the address of an overload set of static member
+    functions and of the allocation functions (`later-operator-new-address.cpp`), and the bytes of a pointer to function (opaque,
+    as a pointer's, the policy's S80 entry); before S92 every pointer and reference to function stopped ("a declarator of a
+    pointer or reference to an array or a function", "naming the function ... other than to call it", "a call of something
+    other than a named function");
   - noexcept-specifiers ("a noexcept-specifier is not in the reference yet", since S23; before, "'noexcept'
     after a function declarator") and the noexcept operator ("the noexcept operator", `later-noexcept-operator.cpp`),
     function-try-blocks ("a function-try-block", `later-function-try-block*.cpp`; before S23 `int f() try {`
@@ -6823,6 +6874,31 @@ Assignment operators (`AssignInfo`, `selectAssign` and the assignment operators 
   (`Arg.ofR`'s `rv`), which for a user-declared `S& operator=(S&& o)` would have made the temporary of `a = S()` a const object
   and `o.v = 9` undefined (found by S91's probes before the code was committed; `move-assign-modifies-source.cpp`); no earlier
   program could tell (the implicit operator reads its source only).
+- **[D]** (S92) A function named other than to call it: an id-expression designating one function that is not a member is an
+  lvalue of its function type ([expr.prim.id.unqual]/3; `Env.fnDesignator`), ill-formed if it is deleted
+  ([dcl.fct.def.delete]/2, S89's text with it) or `main` ([basic.start.main]/3, which also makes a call of `main` ill-formed:
+  accepted before S92, a bug since the first commit; catalogue `main-named-by-expression`), odr-used where potentially evaluated
+  (`TExpr.odrFns`, a root of S89's closure, so `int (*p)() = u;` with `u` never defined is diagnosed). A static member function by
+  `S::f`, `&S::f` or `E.f` ([expr.ref]/7: `E` evaluated) is the same with C++ language linkage ([dcl.link]/5); a non-static one
+  and an overload set of member functions stop.
+- **[D]** (S92) [over.over]: an expression designating two or more functions (possibly after `&`) is resolved where its context
+  has a target type (`elabFor`: an object or reference initialized, the right side of `=`, a return value, an explicit type
+  conversion; a parameter by `ovlSelect` for each candidate's implicit conversion sequence and by `Env.resolveOvl` where the
+  selected candidate's argument is converted, docs/UNCLEAR.md's [over.over]/1 entry): the function whose type is the target's
+  function type (/2, /4), ill-formed if none (/5); with no target, two or more functions selected are ill-formed (/2, /5). The
+  subset has no templates, constraints or function pointer conversions, so /3 and /5's eliminations never apply.
+- **[D]** (S92) The function-to-pointer conversion ([conv.func]) is an Lvalue Transformation: `rvalue` performs it, a sequence
+  with it alone is the identity (Exact Match), and [over.ics.rank]/3.2.1 ignores it; [over.ics.rank]/3.2.4 (`functionRule`)
+  prefers binding an lvalue reference to a function lvalue to binding an rvalue reference to it; [dcl.init.ref]/5.1, /5.3.1 bind
+  both kinds of reference to a function lvalue of their type directly, and nothing else. [conv.ptr]/2 and the composite pointer
+  type with `void*` ([expr.type]/3) are for object pointers only, so a pointer to function converts to no `void*` but by a
+  reinterpret_cast (a stop) and is compared with none; [expr.add]/1, /2 make its arithmetic ill-formed (catalogue
+  `function-pointer-arithmetic`: GCC accepts it).
+- **[I]** (S92; docs/UNCLEAR.md's [dcl.link]/5 entry) The linkage-specification of C language linkage gives every function type the
+  parser forms within it C language linkage, those of declarators in function bodies and of type-ids included.
+- **[D]** (S92) A call of the address of one function with as many arguments as parameters is the call through the pointer; with
+  fewer (default arguments) or of an overload set of two or more it stops (docs/UNCLEAR.md's [over.match.call.general]/2 entry:
+  Clang 21 applies default arguments, GCC 16 rejects the call).
 - **[D]** [basic.indet]/2: an erroneous value of `unsigned char` produced by the
   right operand of a simple assignment to an `unsigned char` lvalue replaces its
   value, without erroneous behavior, where the right operand is a read of an

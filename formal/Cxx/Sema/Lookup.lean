@@ -63,6 +63,10 @@ structure State where
   it for every other declaration a using-declarator names. The log records member functions as
   declarations of non-types only. -/
   memberFns : List EventId := []
+  /-- S92: the tokens being parsed are in a linkage-specification of C language linkage ([dcl.link]/5: "the specified language
+  linkage applies to the function types of all function declarators"): the function types the parser forms have C
+  language linkage (`Ty.func`'s last field, [dcl.link]/1). Not part of the log. -/
+  cLink : Bool := false
 
 /-- The number of events in the log: the next event's ID. -/
 def State.len (st : State) : Nat :=

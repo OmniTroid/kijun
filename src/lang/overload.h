@@ -271,8 +271,12 @@ inline bool rvalueRule(const Scs& a, const Scs& b) {
   return a.hasRef && b.hasRef && !a.ref.implicitObject && !b.ref.implicitObject && a.ref.rvalueRef && a.ref.toRvalue &&
          !b.ref.rvalueRef;
 }
-// /3.2.4: bindings to function lvalues, which the subset has none of.
-inline bool functionRule(const Scs&, const Scs&) { return false; }
+// /3.2.4 (S92, functionRule in Overload.lean): `a` binds an lvalue reference to an lvalue of function type, `b` an rvalue
+// reference to one.
+inline bool functionRule(const Types& types, const Scs& a, const Scs& b) {
+  return a.hasRef && b.hasRef && types[a.ref.ty].kind == TyKind::Func && types[b.ref.ty].kind == TyKind::Func &&
+         !a.ref.rvalueRef && !a.ref.toRvalue && b.ref.rvalueRef && !b.ref.toRvalue;
+}
 // /3.2.5: differ only in the qualification conversion, yielding similar types T1 != T2 with
 // const T2 reference-compatible with T1.
 inline bool qualRule(const Types& types, Types& mut, const Scs& a, const Scs& b) {
@@ -302,7 +306,7 @@ inline bool rule(Types& types, u32 k, const Scs& a, const Scs& b) {
     case 0: return properSub(a, b);
     case 1: return rankRule(a, b);
     case 2: return rvalueRule(a, b);
-    case 3: return functionRule(a, b);
+    case 3: return functionRule(types, a, b);
     case 4: return qualRule(types, types, a, b);
     case 5: return refRule(types, types, a, b);
     default: return sourceRule(a, b);

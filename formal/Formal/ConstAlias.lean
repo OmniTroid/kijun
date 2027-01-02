@@ -90,9 +90,13 @@ the referenced type for an lvalue reference (S90: an xvalue for an rvalue refere
 type without const. -/
 theorem callResult_unqualified (ret : Ty) (call : TExpr) :
     callResult ret false call = match ret with
+      -- S92: a reference to function gives a function lvalue, the pointer the reference holds
+      | .ref _ t@(.func ..) _ => { e := call, ty := t, cat := .lvalue }
       | .ref c t rv => { e := .refGlv call, ty := t, cat := if rv then .xvalue else .lvalue, const := c }
       | t => { e := call, ty := t, cat := .prvalue } := by
-  cases ret <;> rfl
+  cases ret with
+  | ref c t rv => cases t <;> rfl
+  | _ => rfl
 
 end Elab
 

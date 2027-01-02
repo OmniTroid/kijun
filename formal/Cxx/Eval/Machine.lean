@@ -50,6 +50,10 @@ inductive Val where
   without a value records that the object is outside its lifetime and not under construction or
   destruction (MODEL.md 14). -/
   | dyn : Lookup.ClassId → DynPhase → List Nat → List Nat → Val
+  /-- S92 (MODEL.md 9.1's S92 [D]): a pointer to function that points to the function `f` ([basic.compound]/3); the null
+  pointer value of a pointer to function type is `ptr .null`, shared with object pointers (zero-initialization,
+  [conv.ptr]/1, `nullptr` and the comparisons with it are theirs). No object: its bytes are opaque (the policy's S80 entry). -/
+  | fn : Lookup.FunId → Val
 
 /-- An lvalue: an object, by allocation and path. -/
 structure Loc where
@@ -4560,6 +4564,8 @@ def valOfC (t : Target) (obj : Obj → Bool → M Nat) : CVal → M Val
   | .int x => pure (.int x)
   | .memPtr m => pure (.memPtr m)
   | .ptr .null => pure (.ptr .null)
+  -- S92: a pointer to a function
+  | .ptr (.fn f) => pure (.fn f)
   | .ptr (.elem loc i n single) => do
     let a ← match loc.root with
       | .obj o g => obj o g
@@ -5969,7 +5975,7 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
     | .ucharValue e =>
       match e with
       | .load ty l => do readCarry (← evalL fuel c l) ty
-      | .call .. | .mcall .. => invoke fuel c e none
+      | .call .. | .mcall .. | .callPtr .. => invoke fuel c e none
       | .caughtValue ty => evalCaught fuel c ty true
       | e => evalR fuel c e
     -- S73: [conv.array]/1 against the operand's array type (`decayAt`)
@@ -6622,8 +6628,12 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
       let (x, y) ← unsequenced o (do asInt (← evalR fuel c a)) (do asInt (← evalR fuel c b))
       pure (.int (if FloatArith.cmp (ty.format t) op x.toNat y.toNat then 1 else 0))
     | .ptrToBool a => do
-      let p ← asPtr (← evalR fuel c a)
-      pure (.int (if p == .null then 0 else 1))
+      match ← evalR fuel c a with
+      -- S92, [conv.bool]: a pointer to function is never null
+      | .fn _ => pure (.int 1)
+      | v =>
+        let p ← asPtr v
+        pure (.int (if p == .null then 0 else 1))
     | .neg ty a => do
       let v ← asInt (← evalR fuel c a)
       pure (.int (← liftArith (IntArith.neg t ty v)))
@@ -6661,8 +6671,21 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
       let (p, q) ← unsequenced o (do asPtr (← evalR fuel c a)) (do asPtr (← evalR fuel c b))
       pure (.int (← ptrDiff p q))
     | .ptrCmp op a b o => do
-      let (p, q) ← unsequenced o (do asPtr (← evalR fuel c a)) (do asPtr (← evalR fuel c b))
-      pure (.int (if (← ptrCmp t op p q) then 1 else 0))
+      let (x, y) ← unsequenced o (evalR fuel c a) (evalR fuel c b)
+      match x, y with
+      -- S92, [expr.eq]/4: pointers to functions compare equal iff both are null or both point to the same function; [expr.rel]/5:
+      -- a relational comparison of two that compare equal is `<=`, `>=`, of two unequal ones unspecified (its note)
+      | .fn _, _ | _, .fn _ =>
+        let eq := match x, y with
+          | .fn f, .fn g => f == g
+          | _, _ => false
+        if op == .eq || op == .ne then pure (.int (if eq == (op == .eq) then 1 else 0))
+        else if eq then pure (.int (if op == .le || op == .ge then 1 else 0))
+        else stop (.unspecified "relational comparison of unequal pointers to functions [expr.rel]/5")
+      | _, _ =>
+        let p ← asPtr x
+        let q ← asPtr y
+        pure (.int (if (← ptrCmp t op p q) then 1 else 0))
     | .logAnd a b => do
       let x ← asInt (← evalR fuel c a)
       if x == 0 then pure (.int 0) else evalR fuel c b
@@ -6682,6 +6705,8 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
     | .addr l => do
       let loc ← evalL fuel c l
       pure (.ptr (← addrOf loc))
+    -- S92: the pointer to a function, the value of a function lvalue and of `&f` (`TExpr.fnAddr`)
+    | .fnAddr f => pure (.fn f)
     | .comma a b => do
       evalDiscard fuel c a
       evalR fuel c b
@@ -6693,6 +6718,10 @@ def evalR (fuel : Nat) (c : Ctx) (e : TExpr) : M Val :=
         if lo ≤ v && v ≤ hi then pure (.int v)
         else ub "[expr.static.cast]/8" "value outside the range of the enumeration"
       | none => pure (.int (convertInt t u v))
+    -- S92: a call through a pointer, of the function its pointer points to (`invoke`); its result's type is its function
+    -- type's return type
+    | .callPtr (.func (.classT _) _ _) _ _ _ => noResult
+    | .callPtr .. => do noUnset (← invoke fuel c e none)
     | .call f _ _ | .mcall _ f _ _ _ _ _ =>
       match ((c.prog.def? f).map (·.ret) : Option Ty) with
       | some (Ty.classT _) => noResult
@@ -6855,7 +6884,7 @@ def evalInto (fuel : Nat) (c : Ctx) (e : TExpr) (loc : Loc) : M Unit :=
     | .comma a b => do
       evalDiscard fuel c a
       evalInto fuel c b loc
-    | .call .. | .mcall .. => do
+    | .call .. | .mcall .. | .callPtr .. => do
       let _ ← invoke fuel c e (some loc)
     -- a step of a constructor: the object's dynamic type is now its class, in this phase
     -- (S56: also in the constant mode, for an object created within the evaluation; S53 to S55 stopped here)
@@ -7061,6 +7090,14 @@ def invoke (fuel : Nat) (c : Ctx) (e : TExpr) (result : Option Loc) (complete : 
   | 0 => stop (.limit "evaluation nested too deeply")
   | fuel + 1 =>
     match e with
+    -- S92, [expr.call]/1, /8: a call through a pointer: the postfix-expression first, sequenced before each argument; then the
+    -- call of the function it points to, as a call of it by name ([expr.call]/2: "that function is called"); a null pointer
+    -- value points to no function
+    | .callPtr _ p args o => do
+      match ← evalR fuel c p with
+      | .fn f => invoke fuel c (.call f args o) result complete
+      | .ptr .null => ub "[expr.call]/1" "a call through the null pointer value of a pointer to function, which points to no function"
+      | _ => stop (.internal "a call through a value that is no pointer to function")
     | .call f args o => do
       constInvoke c f
       match c.prog.def? f with

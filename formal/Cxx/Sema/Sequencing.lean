@@ -75,6 +75,9 @@ def expr (o : Seq) : Nat → TExpr → TExpr
     | .addr a => .addr (go a)
     -- [expr.call]/8: the initializations of the parameters are indeterminately sequenced
     | .call n args s => .call n (args.map go) (fix o s)
+    -- S92: the same through a pointer, the postfix-expression first ([expr.call]/8)
+    | .callPtr t f args s => .callPtr t (go f) (args.map go) (fix o s)
+    | .fnAddr _ => e
     | .mcall c n obj args first s v => .mcall c n (go obj) (args.map go) first (fix o s) v
     -- S61: the object expression is the call's postfix-expression's; no argument, so no open order
     | .dtorCall c f obj v => .dtorCall c f (go obj) v

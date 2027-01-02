@@ -2172,3 +2172,63 @@ candidate Core issues are recorded in MODEL.md and not yet copied here.
   `tests/unclear/class-copy-ctor-10-anonymous-union.{1,...,4}.cpp`.
 - **Status**: candidate Core issue (the CWG list, revision 121c, issues up to CWG3270, read 2027-01-02, has none on it; CWG2743,
   review, is about copying non-trivial objects nested within a union, CWG2773, open, about naming anonymous union members).
+
+### [over.over]/1, [over.best.ics.general]/1, [over.match.viable]/4: what implicit conversion sequence does an argument designating an overload set have?
+
+- **Wording**: [over.over]/1 resolves "an expression that designates an overload set S and that appears without arguments" by
+  "the target type required in the context", one target being "a parameter of a function ([expr.call])"; [over.match.viable]/4
+  needs "an implicit conversion sequence ... that converts that argument to the corresponding parameter", and
+  [over.best.ics.general] forms sequences from an expression's type, which an overload set does not have. Only the note of
+  [over.over] ("If f and g are both overload sets, the Cartesian product of possibilities is considered to resolve f(&g)")
+  says overload resolution and [over.over] combine. Readings: (a) for each candidate, the parameter type is the target: the
+  function it selects is the argument, an identity (Exact Match, the function-to-pointer conversion being an Lvalue
+  Transformation), and a candidate whose parameter selects no function is not viable; (b) the set is resolved once, with no
+  target, before overload resolution (then `use(f)` with two functions named `f` is always ill-formed, [over.over]/5).
+- **kijun**: (a) (`ovlSelect` in Elab.lean, C++ `Sema::ovlSelect`, at the start of `icsValueWith` and `icsRefWith`; the
+  selected candidate's argument resolved again with its checks, `Env.resolveOvl`). `tests/run/func-ptr-overload-set.cpp`.
+- **Clang** (clang version 21.1.8, `-std=c++2c -pedantic-errors`): probe 1 (both candidates select a function) rejected, "call
+  to 'use' is ambiguous"; probe 2 (one does) accepted, exit 10.
+- **GCC** (g++ (GCC) 16.2.0, same flags): probe 1 rejected, "call of overloaded 'use(<unresolved overloaded function type>)' is
+  ambiguous"; probe 2 accepted, exit 10.
+- Clang and GCC agree with each other and with kijun's reading (a). Probes:
+  `tests/unclear/over-over-1-argument-overload-set.{1,2}.cpp`.
+- **Status**: not a defect by the note's intent; candidate Core issue for the normative wording (the CWG list, revision 121c,
+  issues up to CWG3270, read 2027-01-02: CWG2572, review, "Address of overloaded function with no target", concerns the
+  no-target case; none this one).
+
+### [over.match.call.general]/2, [dcl.fct.default]/1, [over.match.viable]/2: does a call of the address of an overload set use default arguments?
+
+- **Wording**: "If the postfix-expression is the address of an overload set, overload resolution is applied using that set as
+  described above", and [over.match.viable]/2 makes a candidate with more parameters than arguments viable if the rest have
+  default arguments. But the call is through a prvalue pointer to function ([expr.call]/1), whose function type has no default
+  arguments ([dcl.fct.default]/3's footnote: they "cannot appear ... in declarations of pointers to functions"). Readings: (a)
+  overload resolution, then the call of the selected function with its default arguments, as a call by name; (b) overload
+  resolution selects the function, the call is through its address, as many arguments as its parameters.
+- **kijun**: not decided: a call of the address of one function with as many arguments as parameters is the call through the
+  pointer (both readings agree); with fewer arguments, and the address of an overload set of two or more functions, the call
+  stops, naming the case (`callThrough`'s `addrSet` in Elab.lean, C++ the same). `tests/run/later-func-ptr-address-overload-call.cpp`
+  (probe 1 cannot be a `later-` program: GCC rejects it).
+- **Clang** (clang version 21.1.8, `-std=c++2c -pedantic-errors`): probe 1 (`(&g)()` with `g(int x = 4)`) accepted, exit 4 (the
+  default argument used, reading (a)); probe 2 (`(&f)(0L)` of `f(int)`, `f(long)`) accepted, exit 2.
+- **GCC** (g++ (GCC) 16.2.0, same flags): probe 1 rejected, "too few arguments to function" (reading (b)); probe 2 accepted,
+  exit 2.
+- Clang and GCC disagree on probe 1. Probes: `tests/unclear/over-match-call-general-2-default-argument.{1,2}.cpp`.
+- **Status**: candidate Core issue (none on the CWG list, revision 121c, issues up to CWG3270, read 2027-01-02).
+
+### [dcl.link]/5, [dcl.name]/1: do the function declarators in the body of a function defined in a linkage-specification, and the abstract declarators of its type-ids, get its language linkage?
+
+- **Wording**: "In a linkage-specification, the specified language linkage applies to the function types of all function
+  declarators and to all functions and variables whose names have external linkage"; a function body is part of the
+  function-definition, which is the declaration in the linkage-specification; a type-id's type is "the same as the type of the
+  hypothetical identifier" of a declarator ([dcl.name]/1). Readings: (a) textually: every function declarator (and abstract
+  declarator) the tokens of the linkage-specification contain, those in function bodies included; (b) only the declarators of
+  the declarations it directly contains, their parameters' included (the example's `pf`).
+- **kijun**: (a) (`State.cLink` in Lookup.lean, set by the parser's `topLevel` for every token of a linkage-specification;
+  MODEL.md 4's S92 [D]).
+- **Clang** (clang version 21.1.8, `-std=c++2c -pedantic-errors`): probe 1 accepted, exit 0; no probe can tell the readings
+  apart, since Clang gives function types no language linkage (catalogue `function-type-language-linkage`).
+- **GCC** (g++ (GCC) 16.2.0, same flags): probe 1 accepted, exit 0; likewise.
+- Neither compiler distinguishes the readings; kijun's (a) makes probe 1 ill-formed by [dcl.link]/1. Probe:
+  `tests/unclear/dcl-link-5-function-body-declarators.1.cpp`.
+- **Status**: candidate Core issue (the CWG list, revision 121c, read 2027-01-02: CWG1555, NAD, "Language linkage and function
+  type compatibility", confirms that the linkage is part of the type; CWG1185 and CWG678 are about member functions).

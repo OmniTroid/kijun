@@ -1694,7 +1694,10 @@ Where the work actually stands, and what was deliberately done out of order:
   [over.ics.rank]/3.2.3 (S90), and move constructors and move assignment operators, user-declared, defaulted in the class
   and outside it and deleted, with the implicit move constructor (declared by [class.copy.ctor]/8, deleted by /10 and then
   ignored by overload resolution, trivial by /12, memberwise from xvalues by /15), /6's and [class.copy.assign]/2's deleted
-  implicit copy members, and the implicit move assignment operator keyed by `X&&` (S91), and so is
+  implicit copy members, and the implicit move assignment operator keyed by `X&&` (S91), and pointers and references to
+  functions: the function type with its parameter-type-list and language linkage, declarators and type-ids, function lvalues,
+  the function-to-pointer conversion, `&f`, calls through pointers and function lvalues, comparisons, [over.over]'s address of
+  an overload set, the address of a deleted function and of `main` ill-formed, and their constant values (S92), and so is
   overloading of functions, member functions,
   constructors and assignment operators (S3, S4); templates are not.
 - Step 1 is built for what the subset uses (S6):

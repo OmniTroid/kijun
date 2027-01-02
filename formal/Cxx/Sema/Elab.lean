@@ -236,6 +236,18 @@ inductive TExpr where
   function), with the arguments; the `Seq` orders the initializations of the parameters
   ([expr.call]/8). -/
   | call : Lookup.FunId → List TExpr → Seq → TExpr
+  /-- S92: the pointer to the function `f` ([basic.compound]/3), the value of `&f` ([expr.unary.op]/3) and of the
+  function-to-pointer conversion of a function lvalue designating `f` ([conv.func]). A glvalue of function type is in the
+  tree as the pointer to its function (MODEL.md 9.1's S92 [D]): an lvalue of function type designates a function, no object,
+  so its evaluation gives that pointer; `*p` of a pointer to function, a reference to function and the call of a function
+  returning one are that pointer's expression with the function type. -/
+  | fnAddr : Lookup.FunId → TExpr
+  /-- S92: a call whose postfix-expression is not a name of a function ([expr.call]/1, /3): of the function type `F`, through
+  the prvalue pointer to function `p` (the function-to-pointer conversion of a function lvalue, a pointer's value), with the
+  arguments converted to `F`'s parameter types (copy-initialization, [expr.call]/7; no default arguments, which are no part of
+  the type, [dcl.fct.default]/1, /3), the parameters' initializations indeterminately sequenced (the sequencing step), the
+  postfix-expression sequenced before each argument ([expr.call]/8). -/
+  | callPtr : Ty → TExpr → List TExpr → Seq → TExpr
   | comma : TExpr → TExpr → TExpr
   /-- Conversion of an integer value to an enumeration ([expr.static.cast]/8): to the
   fixed underlying type, or unchanged if within the given range and undefined otherwise. -/
@@ -798,6 +810,10 @@ single-element array (`single`: `a` is the object itself, `n = 1`; [expr.add]/4,
 inductive CPtr where
   | null : CPtr
   | elem : CLoc → Nat → Nat → Bool → CPtr
+  /-- S92: a pointer to the function `f` ([basic.compound]/3), a permitted result of a constant expression ([expr.const.const]/2:
+  a pointer value that points to a function), which the machine's `Val.fn` is; the null pointer value of a pointer to function
+  type is `null`. -/
+  | fn : Lookup.FunId → CPtr
   deriving DecidableEq, Repr
 
 /-- The value of a scalar of a constant object (MODEL.md 9.2): an integer, `bool` or enumeration value, or a
@@ -824,6 +840,8 @@ def CVal.scalar? : CVal → Option CScalar
   | .memPtr p => some (.memPtr p)
   | .ptr .null => some (.ptr none)
   | .ptr (.elem a i n single) => a.root.base?.map fun b => .ptr (some (b, a.path, i, n, single))
+  -- S92: a pointer to function in a temporary created within the evaluation is not represented (a stop)
+  | .ptr (.fn _) => none
 
 /-- What constant evaluation knows of the program's objects (MODEL.md 9.2). `vals`: the objects usable in constant
 expressions whose values it represents ([expr.const.init]/8: variables and the temporaries their references
@@ -1133,6 +1151,7 @@ def _root_.Cxx.TExpr.kids : TExpr → List TExpr
   | .comma a b | .memAccess _ a b | .postIncr _ a b => [a, b]
   | .cond _ a b c | .compound _ a b c => [a, b, c]
   | .call _ args _ | .ctor _ _ args _ => args
+  | .callPtr _ p args _ => p :: args
   | .mcall _ _ o args _ _ _ => o :: args
   | .build _ inits => inits.map (·.2)
   | .inherit _ _ args _ _ full sub => args ++ full.map (·.2) ++ sub.map (·.2)
@@ -2254,6 +2273,10 @@ structure R where
   /-- A glvalue that is a bit-field of this width ([class.bit]), or the prvalue an
   lvalue-to-rvalue conversion read from one, a converted bit-field ([conv.prom]/1). -/
   bit : Option Nat := none
+  /-- S92, [over.over]/1: an argument of a call that designates an overload set of at least two functions that are not members,
+  `&` before it or not, by its name: resolved for each parameter type, the target, where an implicit conversion sequence is
+  formed (`ovlSelect`) and where the argument is converted (`Env.resolveOvl`); `e` and `ty` are the first function's. -/
+  ovl : Option (Bool × String × List FunSig) := none
 
 def err {α : Type} (env : Env) (msg : String) : Except Err α := .error s!"line {env.line}: {msg}"
 
@@ -2318,12 +2341,106 @@ bug since the first commit), in an unevaluated operand too. -/
 def Env.notMain (env : Env) (f : Lookup.FunId) : Except Err Unit :=
   if env.isMain f then err env "the function main shall not be named by an expression ([basic.start.main]/3)" else pure ()
 
+/-! ### Functions named other than to call them (S92): function lvalues, pointers to functions, [over.over] -/
+
+/-- S92: whether a type is a function type ([dcl.fct]). -/
+def isFnTy : Ty → Bool
+  | .func .. => true
+  | _ => false
+
+/-- S92: the function type of a function that is not a member ([dcl.fct]/1): its return type, its parameter-type-list, and the
+language linkage of the linkage-specification of its first declaration ([dcl.link]/1, /5: also where its name has none, the
+`f4` of /5's example: `cLinkage || cSpec`). -/
+def FunSig.fnTy (sig : FunSig) : Ty := .func sig.ret sig.params (sig.cLinkage || sig.cSpec)
+
+/-- S92, [expr.prim.id.unqual]/3, [expr.prim.id.qual]: an id-expression designating the function `sig` (named `n`): an lvalue
+of its function type, in the tree as the pointer to it (`TExpr.fnAddr`, MODEL.md 9.1's S92 [D]). Ill-formed where it is
+deleted ([dcl.fct.def.delete]/2, S89's text) or `main` ([basic.start.main]/3); a function with a const-qualified return type
+([dcl.fct]/1) stops. The function is odr-used where the expression is potentially evaluated ([basic.def.odr]/4, /8;
+`TExpr.odrFns`). -/
+def Env.fnDesignator (env : Env) (sig : FunSig) (n : String) : Except Err R := do
+  env.selectedOk sig n
+  env.notMain sig.fn
+  if sig.retConst then err env "a function type with a const-qualified return type is not in the reference yet" else
+  pure { e := .fnAddr sig.fn, ty := sig.fnTy, cat := .lvalue }
+
+/-- S92, [expr.unary.op]/3: `&` of a function lvalue: a prvalue pointer to the function ("a pointer to function"), the same
+pointer in the tree. -/
+def addrOfFn (r : R) : R := { e := r.e, ty := .ptr false r.ty, cat := .prvalue }
+
+/-- S92: the functions that are not members an id-expression designates, in the order of the table of functions (`[]` where it
+designates a variable, an enumerator or a member, or nothing). -/
+def Env.fnsNamed (env : Env) (r : Ref) : List FunSig :=
+  if (env.bound r).isSome then [] else callCandidates env.funs r.decls
+
+/-- S92, [over.over]/1: an expression designating an overload set of at least two functions that are not members, possibly
+preceded by `&` (redundant parentheses ignored, its note: `(f)` is the name with `Ref.paren`): whether `&` precedes it, the name
+and the functions. One function is a function lvalue's or its address's expression as any. -/
+def Env.overloadSetOf (env : Env) : Expr → Option (Bool × String × List FunSig)
+  | .ident n r => let fs := env.fnsNamed r; if fs.length ≥ 2 && !env.ambiguousRef r then some (false, n, fs) else none
+  | .unary "&" (.ident n r) => let fs := env.fnsNamed r; if fs.length ≥ 2 && !env.ambiguousRef r then some (true, n, fs) else none
+  | _ => none
+
+/-- S92, [over.over]/2, /4: the function type of a target type, a pointer to function or a reference to function type
+(functions that are not members match those), if it is one. -/
+def targetFnTy : Ty → Option Ty
+  | .ptr _ f@(.func ..) | .ref _ f@(.func ..) _ => some f
+  | _ => none
+
+/-- S92, [over.over]/2, /5: the functions of `sigs` selected for the target type `target`: those whose type is its function
+type (the subset has no function pointer conversion, [conv.fctptr], and no templates). -/
+def ovlSelected (target : Ty) (sigs : List FunSig) : List FunSig :=
+  sigs.filter fun sig => some sig.fnTy == targetFnTy target
+
+/-- S92, [over.over]: the overload set `sigs` named `n` (`&` before it if `amp`) resolved for the target type `target`: the one
+function selected (/5: "there shall remain exactly one selected function"; two functions of one name and type are one
+function, [basic.link]/8), as a function lvalue or, after `&`, its address; ill-formed where none is selected. -/
+def Env.overOver (env : Env) (target : Ty) (amp : Bool) (n : String) (sigs : List FunSig) : Except Err R :=
+  match ovlSelected target sigs with
+  | sig :: _ => do
+    let r ← env.fnDesignator sig n
+    pure (if amp then addrOfFn r else r)
+  | [] => err env s!"no function of the overload set '{n}' has the function type of the target type {target.describe} ([over.over]/2, /5)"
+
+/-- S92, [over.over]/2, /5: the message for an overload set of two or more functions with no target. -/
+def overloadNoTarget (n : String) : String :=
+  s!"the overload set '{n}' is named with no target type, and more than one function is selected ([over.over]/2, /5)"
+
+/-- S92: the argument `r` that designates an overload set (`R.ovl`) resolved for the parameter type `pt`, as an implicit
+conversion sequence considers it ([over.best.ics.general]/1, [over.over]/1's "a parameter of a function"; docs/UNCLEAR.md's
+[over.over]/1 entry): the function selected as the argument, with no check of its deletedness (diagnosed if the candidate is
+selected, [over.best.ics.general]/2); none where no function is selected, which makes the candidate not viable. An argument
+that designates no overload set is itself. -/
+def ovlSelect (pt : Ty) (r : R) : Option R :=
+  match r.ovl with
+  | none => some r
+  | some (amp, _, sigs) =>
+    match ovlSelected pt sigs with
+    | sig :: _ =>
+      let f : R := { e := .fnAddr sig.fn, ty := sig.fnTy, cat := .lvalue }
+      some (if amp then addrOfFn f else f)
+    | [] => none
+
+/-- S92: the argument `r` resolved for the parameter type `pt` where it is converted: the overload set's function selected
+(`Env.overOver`, its checks included); any other argument itself. -/
+def Env.resolveOvl (env : Env) (pt : Ty) (r : R) : Except Err R :=
+  match r.ovl with
+  | none => pure r
+  | some (amp, n, sigs) => env.overOver pt amp n sigs
+
 /-- [expr.type]/2: the const of a prvalue whose type is initially `const t` (`c`): kept for a class type,
 dropped for the other types (non-class, non-array; the subset has no prvalue of array type). -/
 def prvalueConst (c : Bool) (t : Ty) : Bool :=
   match t with
   | .classT _ => c
   | _ => false
+
+/-- S92, [expr.type]/1: the glvalue a reference to `t` holding the pointer `p` designates: its referent, and for a reference to
+function the function lvalue, in the tree as the pointer itself (MODEL.md 9.1's S92 [D]). -/
+def refDesig (t : Ty) (p : TExpr) : TExpr :=
+  match t with
+  | .func .. => p
+  | _ => .refGlv p
 
 /-- [expr.call]/15, [expr.type]/2: the result of a call `call` of a function whose return type is `ret`,
 `rc` its top-level const: an lvalue if `ret` is an lvalue reference type, an xvalue if it is an rvalue reference type
@@ -2332,6 +2449,9 @@ def prvalueConst (c : Bool) (t : Ty) : Bool :=
 otherwise (the cv-qualification of a prvalue of non-class, non-array type is dropped). -/
 def callResult (ret : Ty) (rc : Bool) (call : TExpr) : R :=
   match ret with
+  -- S92, [expr.call]/15: a call returning a reference to function, lvalue or rvalue, is an lvalue of the function type, in the
+  -- tree as the pointer the reference holds (MODEL.md 9.1's S92 [D])
+  | .ref _ t@(.func ..) _ => { e := call, ty := t, cat := .lvalue }
   | .ref c t rv => { e := .refGlv call, ty := t, cat := if rv then .xvalue else .lvalue, const := c }
   | .classT _ => { e := call, ty := ret, cat := .prvalue, const := rc }
   | t => { e := call, ty := t, cat := .prvalue }
@@ -2449,6 +2569,9 @@ def rvalue (r : R) : R :=
   match r.cat, r.ty with
   | .prvalue, _ => r
   | _, .array c t _ => { e := .decay r.ty r.e, ty := .ptr c t, cat := .prvalue }
+  -- S92, [conv.func]: the function-to-pointer conversion of a function lvalue, "a pointer to the function", the expression the
+  -- tree holds the lvalue as (`TExpr.fnAddr`)
+  | _, .func .. => { e := r.e, ty := .ptr false r.ty, cat := .prvalue }
   | _, t => { e := .load t r.e, ty := t, cat := .prvalue, bit := r.bit }
 
 def toInt (to from' : Basic) (e : TExpr) : TExpr := if to == from' then e else .intConv to e
@@ -3598,7 +3721,9 @@ def toBool (env : Env) (r : R) : Except Err TExpr :=
 /-- Whether a pointer to `from` converts implicitly to a pointer to `to`: the same type
 with at least the qualification ([conv.qual]), or to `void` ([conv.ptr]/2). -/
 def ptrCompatible (toC : Bool) (to : Ty) (fromC : Bool) (from' : Ty) : Bool :=
-  Overload.qualConv (.ptr fromC from') (.ptr toC to) || ((toC || !fromC) && to == .basic .void)
+  Overload.qualConv (.ptr fromC from') (.ptr toC to) ||
+    -- [conv.ptr]/2: from a pointer to an object type only (S92: a pointer to function is none, [basic.compound]/3)
+    ((toC || !fromC) && to == .basic .void && !(match from' with | .func .. => true | _ => false))
 
 /-- An error that says the reference does not model a case is passed on; any other makes the
 candidate not viable. -/
@@ -3668,7 +3793,8 @@ def stdSteps (env : Env) (to : Ty) (r : R) : Option (List Overload.Step) :=
         if !(tc || !fc) then none
         else some ({ conv := .ptrConv k, src := src, dst := mid } ::
           (if mid == to then [] else [{ conv := .qual, src := mid, dst := to }]))
-      if tt == .basic .void && ft != .basic .void then via (.ptr fc (.basic .void)) .toVoid   -- [conv.ptr]/2
+      if tt == .basic .void && ft != .basic .void && !(match ft with | .func .. => true | _ => false) then
+        via (.ptr fc (.basic .void)) .toVoid   -- [conv.ptr]/2 (S92: of an object pointer type only)
       else match ft, tt, env.baseSteps ft tt with
         | .classT d, .classT b, some _ => via (.ptr fc tt) (.toBase d b (env.above b))  -- [conv.ptr]/3
         | _, _, _ => none
@@ -3704,6 +3830,10 @@ from any other type, another class included ([over.ics.user]; the subset has no 
 functions); otherwise a standard conversion sequence. -/
 def icsValueWith (user : UserConvs) (env : Env) (pt : Ty) (r : R) (ref : Option Overload.Binding := none) :
     Except Err (Option Overload.Ics) :=
+  -- S92, [over.over]/1: an argument designating an overload set, resolved for the parameter type
+  match ovlSelect pt r with
+  | none => pure none
+  | some r =>
   let src := (rvalue r).ty
   match pt with
   | .classT x =>
@@ -3723,8 +3853,15 @@ converts the expression to the referenced type, for a temporary (/2). A bit-fiel
 lvalue of its type (/4). -/
 def icsRefWith (user : UserConvs) (env : Env) (c : Bool) (t : Ty) (r : R) (rv : Bool := false) :
     Except Err (Option Overload.Ics) :=
+  -- S92, [over.over]/1: an argument designating an overload set, resolved for the parameter type
+  match ovlSelect (.ref c t rv) r with
+  | none => pure none
+  | some r =>
   let s := r.ty
   let bind (toRv : Bool) : Overload.Binding := { const := c, ty := t, rvalueRef := rv, toRvalue := toRv }
+  -- S92, [dcl.init.ref]/5.1, /5.3.1: a function lvalue binds an lvalue reference and an rvalue reference to its type directly
+  -- (an lvalue: [over.ics.rank]/3.2.4 tells them apart, `Overload.functionRule`)
+  let fnLvalue := match s with | .func .. => r.cat == Cat.lvalue | _ => false
   let direct : Option (List Overload.Step) :=
     if Overload.qualConv (.ptr r.const s) (.ptr c t) then
       some (if s == t then [] else [{ conv := .qual, src := s, dst := t }])
@@ -3734,7 +3871,8 @@ def icsRefWith (user : UserConvs) (env : Env) (c : Bool) (t : Ty) (r : R) (rv : 
       | _, _, _ => none
   match direct with
   | some steps =>
-    if rv then
+    if fnLvalue then pure (some (.std { src := s, steps := steps, ref := some (bind false) }))
+    else if rv then
       if r.cat != .lvalue then pure (some (.std { src := s, steps := steps, ref := some (bind true) })) else pure none
     else if r.cat == .lvalue then pure (some (.std { src := s, steps := steps, ref := some (bind false) }))
     else if c then pure (some (.std { src := s, steps := steps, ref := some (bind true) }))
@@ -3909,6 +4047,10 @@ def Env.related (env : Env) : Ty → Ty → Bool
 /-- Standard conversion of an expression to a type, as in copy-initialization
 ([dcl.init.general]/15, [conv]); for a class only the copy of an object of the class. -/
 def convertStd (env : Env) (to : Ty) (r : R) : Except Err TExpr :=
+  -- S92, [over.over]/1: an argument designating an overload set, resolved for the target type
+  match env.resolveOvl to r with
+  | .error e => .error e
+  | .ok r =>
   let r' := rvalue r
   match to, r'.ty with
   -- [dcl.init.general]/15: std::nullptr_t becomes bool only in a direct-initialization
@@ -4201,6 +4343,16 @@ when the reference binds to a temporary that must live as long as a variable ([c
 temporary instead. -/
 def bindRefWith (conv : Ty → R → Except Err TExpr) (env : Env) (c : Bool) (t : Ty) (rv : Bool) (r0 : R) (use : RefUse) :
     Except Err (TExpr × Option TExpr) := do
+  -- S92, [over.over]/1: an overload set resolved for the reference type
+  let r0 ← env.resolveOvl (.ref c t rv) r0
+  match t with
+  -- S92, [dcl.init.ref]/5.1, /5.3.1: a reference to a function type binds a function lvalue of that type directly, lvalue and
+  -- rvalue references alike; the reference holds the pointer to the function (the lvalue's expression); nothing else binds it
+  -- (/5.2, /5.4: no temporary of a function type)
+  | .func .. =>
+    if r0.cat == .lvalue && r0.ty == t then pure (r0.e, none)
+    else err env s!"a reference to {t.describe} binds only a function lvalue of that type ([dcl.init.ref]/5)"
+  | _ =>
   bindRefOf conv env c t rv (← refOperand env c t rv r0) use
 
 
@@ -4655,6 +4807,10 @@ def binaryOp (env : Env) (op : String) (l r : R) : Except Err R := do
       return prInt .bool (.memPtrCmp ne (env.memPtrDepth rc) (.memPtr none) r.e .unset)
     else return ← err env s!"invalid operands to '{op}'"
   | _, _ => pure ()
+  -- S92, [expr.add]/1, /2: no arithmetic on a pointer to function, which is no pointer to a completely-defined object type
+  let fnPtr (x : R) : Bool := match x.ty with | .ptr _ (.func ..) => true | _ => false
+  if (op == "+" || op == "-") && (fnPtr l || fnPtr r) then
+    return ← err env "a pointer to function is no pointer to a completely-defined object type, the operand of additive arithmetic ([expr.add]/1, /2)"
   match l.ty, r.ty with
   | .ptr c pt, .basic ib =>
     if (op == "+" || op == "-") && ib.isInteger && pt != .basic .void then
@@ -4685,8 +4841,9 @@ def binaryOp (env : Env) (op : String) (l r : R) : Except Err R := do
         else err env "the base class is inaccessible here"
       | _, _ => err env s!"invalid operands to '{op}'"
     | _, _, _ =>
-    -- [expr.type]/3: with a pointer to void the composite pointer type is a pointer to void
-    if lt != rt && (lt == .basic .void || rt == .basic .void) && (cmpOp op).isSome then
+    -- [expr.type]/3: with a pointer to void the composite pointer type is a pointer to void, the other a pointer to an object
+    -- type or void (S92: a pointer to function and a pointer to void have none)
+    if lt != rt && (lt == .basic .void || rt == .basic .void) && (cmpOp op).isSome && !fnPtr l && !fnPtr r then
       pure (prInt .bool (.ptrCmp ((cmpOp op).getD .eq) l.e r.e .unset))
     -- [expr.type]/4.6: similar pointer types have a composite pointer type, cv-combined ([conv.qual]/3)
     else if lt != rt && Overload.similar lt rt && (cmpOp op).isSome then
@@ -4967,6 +5124,8 @@ def modifiable (env : Env) (r : R) : Except Err Unit :=
   else if r.const then err env "assignment to a const object"
   else match r.ty with
     | .array .. => err env "an array is not assignable"
+    -- S92, [basic.lval]/10: a function lvalue is no modifiable lvalue ([expr.assign]/2, [expr.pre.incr]/1)
+    | .func .. => err env "a function lvalue is not a modifiable lvalue ([basic.lval]/10)"
     | _ => pure ()
 
 abbrev Inits := List (List Nat × TExpr)
@@ -5046,6 +5205,8 @@ end of an array. -/
 def CPtr.target : CPtr → Option CLoc
   | .null => none
   | .elem a i n single => if i < n then some (if single then a else { a with path := a.path ++ [i] }) else none
+  -- S92: a function is no object
+  | .fn _ => none
 
 /-- [expr.add]/4: a pointer value plus `j`: the null pointer value plus 0 is the null pointer value; a pointer to
 element `i` of an array of `n` elements points to element `i + j` if `0 ≤ i + j ≤ n`; none (undefined) otherwise. -/
@@ -5055,6 +5216,8 @@ def CPtr.add (p : CPtr) (j : Int) : Option CPtr :=
   | .elem a i n s =>
     let k := Int.ofNat i + j
     if 0 ≤ k && k ≤ Int.ofNat n then some (.elem a k.toNat n s) else none
+  -- S92: no arithmetic on a pointer to function (ill-formed, [expr.add]/1)
+  | .fn _ => none
 
 /-- [expr.add]/5: the difference of two pointer values: 0 for two null pointer values, `i - j` for elements `i` and
 `j` of one array object; none (undefined) otherwise. -/
@@ -5072,6 +5235,7 @@ def CPtr.diff : CPtr → CPtr → Option Int
 value and where constant evaluation does not know the root's type. -/
 def CPtr.offset (t : Target) (L : Layouts) (consts : Consts) : CPtr → Option (Nat × Nat)
   | .null => none
+  | .fn _ => none
   | .elem a i _ single => do
     let rt ← consts.rootTy a.root
     let base := Layouts.offsetOf t L rt a.path
@@ -5126,6 +5290,10 @@ def cmpPtr (t : Target) (L : Layouts) (consts : Consts) (p q : CPtr) : PtrOrd :=
   match p, q with
   | .null, .null => .eq
   | .null, .elem .. | .elem .., .null => .ne
+  -- S92, [expr.eq]/4: pointers to functions compare equal iff both point to the same function, or both are null; [expr.rel]/5:
+  -- unequal ones are ordered by no rule (its note: unspecified)
+  | .fn f, .fn g => if f == g then .eq else .ne
+  | .fn _, _ | _, .fn _ => .ne
   | .elem a i _ sa, .elem b j _ sb =>
     -- the comparison of two pointers into objects constant evaluation knows as such
     let generic : PtrOrd :=
@@ -5458,6 +5626,8 @@ usable in constant expressions, and pointer arithmetic within an array object ([
 undefined. -/
 def constPtr (t : Target) (L : Layouts) (consts : Consts) : TExpr → Option CPtr
   | .nullPtr => some .null
+  -- S92: the pointer to a function, a constant ([expr.const.const]/2)
+  | .fnAddr f => some (.fn f)
   | .zero (.ptr ..) => some .null
   | .addr x => do consts.ptrTo L (← constPath t L consts x)
   | .decay _ x => do consts.decayOf L (← constPath t L consts x)
@@ -5726,6 +5896,8 @@ def constInit (t : Target) (L : Layouts) (consts : Consts) : Nat → TExpr → B
     let staticPtr (p : CPtr) : Bool := match p with
       | .null => true
       | .elem a .. => a.root.static
+      -- S92, [expr.const.init]/2: "a pointer to a non-immediate function" is permitted
+      | .fn _ => true
     match e with
     | .intLit .. | .floatLit .. | .nullPtr | .zero _ => true
     -- an implicitly defined default constructor of a polymorphic class is constexpr
@@ -5879,6 +6051,9 @@ def whyNot (t : Target) (L : Layouts) (consts : Consts) (notUsable : VarId → B
     -- [expr.const.core]/2: the invocation of a function (`Env.callWhy`: a non-constexpr one, an undefined constexpr one,
     -- or one whose constant evaluation is not in the reference yet; S51), a virtual call by its possible targets
     | .call f _ _ | .ctor _ f _ _ | .inherit _ f _ _ _ _ _ => callWhy f false
+    -- S92: a call through a pointer, whose function the machine's constant mode finds and checks ([expr.const.core]/2's
+    -- invocation bullets, `constInvoke`), a null one undefined there
+    | .callPtr .. => .constexprCall
     | .mcall _ f _ _ _ _ v => callWhy f v.isSome
     -- S61: an explicit destructor call and a pseudo-destructor call: [expr.const.core]/2's bullet for an object whose
     -- lifetime did not begin within the evaluation, the invocation of the destructor, the plan of destruction and the
@@ -6262,7 +6437,7 @@ def Env.constStop (env : Env) (e : TExpr) (required : Bool := true) : Except Err
     return ← err env s!"the expression is not a constant expression: {NotConstant.undefinedConstexpr.message}"
   if !e.classTemps 100000 || (constEval t env.layouts env.consts e).isSome then pure ()
   -- a pointer into a temporary created within the evaluation, whose lifetime ended ([I], `NotConstant.tempResult`)
-  else if (constPtr t env.layouts env.consts e).any (fun p => match p with | .elem a .. => a.root.isTemp | .null => false) then
+  else if (constPtr t env.layouts env.consts e).any (fun p => match p with | .elem a .. => a.root.isTemp | .null | .fn _ => false) then
     err env s!"the constant evaluation of an expression with a temporary object of class type created within it is not in the reference yet: {NotConstant.tempResult.message}"
   else match whyNot t env.layouts env.consts env.notUsable env.callWhy 1000 e with
   | .unknown => err env "the constant evaluation of an expression with a temporary object of class type created within it is not in the reference yet (MODEL.md 9.2)"
@@ -6366,8 +6541,25 @@ def isDesig : Init → Bool
 reference, its referent ([expr.type]/1). -/
 def staticVar (s : StaticInfo) : R :=
   match s.ty with
-  | .ref c t _ => { e := .refGlv (.load (.ptr c t) (.var (.var s.id) true)), ty := t, cat := .lvalue, const := c }
+  | .ref c t _ => { e := refDesig t (.load (.ptr c t) (.var (.var s.id) true)), ty := t, cat := .lvalue, const := c }
   | t => { e := .var (.var s.id) true, ty := t, cat := .lvalue, const := s.const }
+
+/-- S92, [expr.prim.id.qual]/5, [expr.unary.op]/3: `C::f` designating member functions, not called: for one static member
+function, an lvalue of its function type (a static member function's type has C++ language linkage, [dcl.link]/5), its
+access checked as for a call ([class.access.base]/5), ill-formed if it is deleted ([dcl.fct.def.delete]/2); a non-static one
+(a pointer to member function with `&`) and an overload set of member functions stop; none for a name of no member
+function. -/
+def Env.staticFnDesig (env : Env) (mf : MemberFound) (desig : ClassId) (m : String) : Option (Except Err R) :=
+  if !(mf.ent.any (·.method)) then none else some do
+  match env.candidates mf.decl (mf.found.decls.map (·.val)) (homesNat mf.found.homes) with
+  | some [c] =>
+    if !c.m.static then err env "a pointer to member function, or a non-static member function named without an object other than to call it, is not in the reference yet"
+    else if !env.memberOkIn c.homes desig none then err env s!"'{m}' is a private or protected member"
+    else if c.m.deleted then err env (withReason s!"the member function '{m}' is deleted" c.m.deleteText)
+    else if c.m.retConst then err env "a function type with a const-qualified return type is not in the reference yet"
+    else pure { e := .fnAddr c.m.fn, ty := .func c.m.ret c.m.params false, cat := .lvalue }
+  | some _ => err env "the address of an overload set of member functions is not in the reference yet"
+  | none => err env "the class is incomplete here"
 
 /-- A static member named by `C::m` or `E.m`, as class member lookup found it (`mf`: declared in
 class `mf.decl`, designated in the naming class `desig`), with its access checked
@@ -6727,7 +6919,7 @@ def memberAccess (env : Env) (obj : R) (cls desig : ClassId) (n : String) : Exce
     if !env.memberOkIn hs d (some o) then err env s!"'{n}' is a private or protected member"
     else match ty with
       -- [expr.ref]/8: a reference member designates the object it is bound to
-      | .ref c t _ => pure { e := .refGlv (.load (.ptr c t) (.member cid j oe)), ty := t, cat := .lvalue, const := c }
+      | .ref c t _ => pure { e := refDesig t (.load (.ptr c t) (.member cid j oe)), ty := t, cat := .lvalue, const := c }
       | t =>
         -- the qualification is the union of the object's and the member's
         let c := const || mc
@@ -6744,8 +6936,15 @@ def memberAccess (env : Env) (obj : R) (cls desig : ClassId) (n : String) : Exce
       let r ← access (← toMember) obj.const mf.decl j (.classT u) false none mf.homes desig cls
       access r.e r.const u jj v.ty v.const v.bit [(u, .pub)] u u
     | _, _ =>
+      -- S92, [expr.ref]/7: `E1.E2` naming a static member function is an lvalue of its function type, the object expression
+      -- evaluated ([expr.ref]/2) and discarded
+      if v.method && (match env.staticFnDesig mf desig n with | some (.ok _) => true | _ => false) &&
+          ((env.candidates mf.decl (mf.found.decls.map (·.val)) (homesNat mf.found.homes)).any fun cs => cs.all (·.m.static)) then
+        match env.staticFnDesig mf desig n with
+        | some x => do let r ← x; pure { r with e := .comma (discard env.target obj) r.e }
+        | none => err env "internal: a static member function"
       -- [expr.ref]/8: a member function is only the left operand of a call
-      if v.method then err env s!"the member function '{n}' is not called"
+      else if v.method then err env s!"the member function '{n}' is not called"
       else if mf.found.kind.isType || v.isType then err env s!"'{n}' names a type"
       else err env s!"no member named '{n}'"
   | none =>
@@ -6944,6 +7143,29 @@ def elabExpr (fuel : Nat) (env : Env) (e : Expr) : Except Err R :=
     | .classT _, .prvalue => if env.unevaluated then pure r else do env.dtorCheck r.ty; pure r
     | _, _ => pure r
 
+/-- S92, [over.over]/1: the expression `e` in a context whose target type is `target` (an object or reference being
+initialized, the left side of an assignment, a parameter, a return value, an explicit type conversion): one designating an
+overload set is resolved to the function the target selects (`Env.overOver`); any other is `elabExpr`'s. -/
+def elabFor (fuel : Nat) (env : Env) (target : Ty) (e : Expr) : Except Err R :=
+  match fuel with
+  | 0 => err env "expression too deeply nested"
+  | fuel + 1 =>
+    match env.overloadSetOf e with
+    | some (amp, n, sigs) => env.overOver target amp n sigs
+    | none => elabExpr fuel env e
+
+/-- S92: an argument of a call, before overload resolution: one designating an overload set is kept as the set (`R.ovl`),
+which each candidate's parameter type resolves ([over.over]/1: "a parameter of a function"); any other is `elabExpr`'s. -/
+def elabArgR (fuel : Nat) (env : Env) (e : Expr) : Except Err R :=
+  match fuel with
+  | 0 => err env "expression too deeply nested"
+  | fuel + 1 =>
+    match env.overloadSetOf e with
+    | some (amp, n, sig :: sigs) =>
+      let f : R := { e := .fnAddr sig.fn, ty := sig.fnTy, cat := .lvalue, ovl := some (amp, n, sig :: sigs) }
+      pure (if amp then { addrOfFn f with ovl := f.ovl } else f)
+    | _ => elabExpr fuel env e
+
 def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
   | e =>
   match fuel with
@@ -7035,10 +7257,17 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
         | none =>
         match v.ty with
         -- [expr.type]/1: the expression has the referenced type and designates the referent
-        | .ref c t _ => .ok { e := .refGlv (.load (.ptr c t) (.var (.var id) v.global)), ty := t, cat := .lvalue, const := c }
+        | .ref c t _ => .ok { e := refDesig t (.load (.ptr c t) (.var (.var id) v.global)), ty := t, cat := .lvalue, const := c }
         | _ => .ok { e := .var (.var id) v.global, ty := v.ty, cat := .lvalue, const := v.const }
       | none =>
-        if env.foundFunction r then err env s!"naming the function '{n}' other than to call it is not in the reference yet"
+        -- S92, [expr.prim.id.unqual]/3: a name of a function that is not a member, an lvalue of its function type; of an
+        -- overload set of two or more, selected with no target, ill-formed ([over.over]/2, /5; a target resolves it first,
+        -- `elabFor`)
+        if env.foundFunction r then
+          match env.fnsNamed r with
+          | [sig] => env.fnDesignator sig n
+          | [] => err env s!"'{n}' was not declared"
+          | _ => err env (overloadNoTarget n)
         else err env s!"'{n}' was not declared"
     | .qual id m =>
       -- [expr.prim.id.qual]: an enumerator named through its enumeration
@@ -7058,8 +7287,9 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
       -- [expr.throw]/2: the array-to-pointer conversion of the operand (the subset has no
       -- function-to-pointer conversion); the type of the exception object, without top-level
       -- cv-qualifiers, which `Ty` does not carry at the top
+      -- S92: and the function-to-pointer conversion
       let r := match r.ty with
-        | .array .. => rvalue r
+        | .array .. | .func .. => rvalue r
         | _ => r
       let ety := r.ty
       if (match ety with | .func .. => true | _ => false) then
@@ -7067,7 +7297,7 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
       -- [except.throw]/3
       if !env.complete ety then return ← err env "the exception object would have an incomplete type ([except.throw]/3)"
       if env.abstract ety then return ← err env "the exception object would have an abstract class type ([except.throw]/3)"
-      if (match ety with | .ptr _ x => x != .basic .void && !env.complete x | _ => false : Bool) then
+      if (match ety with | .ptr _ (.func ..) => false | .ptr _ x => x != .basic .void && !env.complete x | _ => false : Bool) then
         return ← err env "the exception object would be a pointer to an incomplete type ([except.throw]/3)"
       -- [except.throw]/5: copy-initialization of the exception object's class from an lvalue of the
       -- class, const, in a context unrelated to it is well-formed; and its destructor is potentially
@@ -7135,6 +7365,8 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
       let some mf ← env.memberLookup id m | err env (env.noMember id m)
       -- for a static member it is a pointer to the variable
       if mf.ent.any (·.global) then elabExpr fuel env (.unary "&" (.memberName id m true)) else
+      -- S92: for a static member function, a pointer to the function ([expr.unary.op]/3)
+      if let some x := env.staticFnDesig mf id m then do return addrOfFn (← x) else
       match mf.ent.bind (·.field) with
       | none =>
         if mf.ent.any (·.method) then err env "a pointer to member function is not in the reference yet"
@@ -7164,6 +7396,10 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
       match ← staticMember env mf id m with
       | some r => pure r
       | none =>
+      -- S92: static member functions not called: an lvalue of the one function's type (`Env.staticFnDesig`)
+      let cands := env.candidates mf.decl (mf.found.decls.map (·.val)) (homesNat mf.found.homes)
+      if mf.ent.any (·.method) && (cands.any fun cs => !cs.isEmpty && cs.all (·.m.static)) then
+        if let some x := env.staticFnDesig mf id m then return ← x
       -- [expr.prim.id.general]/2: in a member function of X, with C X or a base class of X,
       -- `C::m` is (*this).C::m
       if (env.this?.any fun (x, _) => env.reaches x id) then
@@ -7206,12 +7442,17 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
       | "*" =>
         let r := rvalue r
         match r.ty with
+        -- S92, [expr.unary.op]/1: through a pointer to function, an lvalue referring to the function, in the tree as the
+        -- pointer (MODEL.md 9.1's S92 [D]); the machine calls what the pointer points to
+        | .ptr _ pt@(.func ..) => pure { e := r.e, ty := pt, cat := .lvalue }
         | .ptr c pt =>
           if pt == .basic .void then err env "cannot dereference a pointer to void"
           else pure { e := .deref r.e, ty := pt, cat := .lvalue, const := c }
         | _ => err env "indirection requires a pointer"
       | "&" =>
-        if r.cat == .xvalue then err env "cannot take the address of an xvalue ([expr.unary.op]/3: the operand of '&' shall be an lvalue)"
+        -- S92, [expr.unary.op]/3: of a function lvalue, a pointer to the function
+        if (match r.ty with | .func .. => r.cat == Cat.lvalue | _ => false) then pure (addrOfFn r)
+        else if r.cat == .xvalue then err env "cannot take the address of an xvalue ([expr.unary.op]/3: the operand of '&' shall be an lvalue)"
         else if r.cat != .lvalue then err env "cannot take the address of a prvalue"
         else if r.bit.isSome then err env "the address of a bit-field"     -- [expr.unary.op]/3, [class.bit]/3
         else pure { e := .addr r.e, ty := .ptr r.const r.ty, cat := .prvalue }
@@ -7327,7 +7568,8 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
           let v ← listValue fuel env l.ty cs (env.dialect.assignListDirect && isScalarTy l.ty)
           pure { e := .assign l.ty (activateL env l.e) v, ty := l.ty, cat := .lvalue, const := l.const, bit := l.bit }
       | _ =>
-      let r ← elabExpr fuel env b
+      -- S92: the left side is the target of a right operand designating an overload set ([over.over]/1)
+      let r ← if op == "=" then elabFor fuel env l.ty b else elabExpr fuel env b
       if op == "=" then
         let v ← convertTo env l.ty r
         -- [expr.assign]/1: the result is a bit-field if the left operand is one
@@ -7352,8 +7594,9 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
       if ra.ty == .basic .void || rb.ty == .basic .void then
         match isThrow a, isThrow b with
         | true, true => return { e := .cond false cc ra.e rb.e, ty := .basic .void, cat := .prvalue }
-        | true, false => return { rb with e := .cond (rb.cat != .prvalue) cc ra.e rb.e, zeroLit := false }
-        | false, true => return { ra with e := .cond (ra.cat != .prvalue) cc ra.e rb.e, zeroLit := false }
+        -- S92: a function lvalue is the pointer in the tree, evaluated as a prvalue
+        | true, false => return { rb with e := .cond (rb.cat != .prvalue && !isFnTy rb.ty) cc ra.e rb.e, zeroLit := false }
+        | false, true => return { ra with e := .cond (ra.cat != .prvalue && !isFnTy ra.ty) cc ra.e rb.e, zeroLit := false }
         | false, false =>
           -- [I] two operands of type void neither of which is a throw-expression (MODEL.md 14)
           if ra.ty == .basic .void && rb.ty == .basic .void then
@@ -7378,7 +7621,11 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
       -- xvalue ("glvalues of the same value category and the same type", before S43 a prvalue, a bug); /4.1,
       -- /4.2: when only one is const, only the other converts to a reference to it (an rvalue reference for an
       -- xvalue, bound directly)
-      if condGlvalue (isClass ra) ra rb then
+      -- S92, [expr.cond]/5: two function lvalues of one function type give a function lvalue of it, in the tree as the pointer
+      -- the operand evaluated gives (MODEL.md 9.1's S92 [D])
+      if (match ra.ty with | .func .. => ra.cat == Cat.lvalue && rb.cat == Cat.lvalue && ra.ty == rb.ty | _ => false) then
+        pure { e := .cond false cc ra.e rb.e, ty := ra.ty, cat := .lvalue }
+      else if condGlvalue (isClass ra) ra rb then
         -- [expr.cond]/5: the result is a bit-field if an operand is one. [I] For the promotion
         -- of the value read from it ([conv.prom]/5) its width is the larger, an operand that is
         -- not a bit-field counting with the width of its type
@@ -7903,7 +8150,7 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
         if ms.isEmpty then return ← err env s!"the member '{n}' is not a function"
         let as ← args.mapM fun a => match a with
           | .braced cs => pure (Sum.inr cs)
-          | e => do pure (Sum.inl (← elabExpr fuel env e))
+          | e => do pure (Sum.inl (← elabArgR fuel env e))
         -- [over.match.funcs.general]/4: the implicit object parameter of a static member function,
         -- and the contrived object argument, match any object ([over.best.ics.general]/8)
         -- [namespace.udecl]/12: the implicit object parameter of a function a using-declarator of a
@@ -7994,6 +8241,36 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
               let qualified := match f with | .memberName .. | .memberQ .. => true | _ => false
               let vc : Option VCall := if m.virt && !qualified then some { cls := oc, explicit := pre } else none
               pure (result (.mcall cls m.fn oe vs false .unset vc))
+      -- S92, [expr.call]/1: a call whose postfix-expression is an lvalue referring to a function (the function-to-pointer
+      -- conversion suppressed; the tree holds the same pointer) or a prvalue of function pointer type, not a name of a
+      -- function: its arguments copy-initialize the parameters of its function type ([expr.call]/7), as many as there are
+      -- (default arguments are no part of the type, [dcl.fct.default]/3; [over.match.viable]/2 needs a function), each
+      -- parameter the target of an argument designating an overload set ([over.over]/1)
+      let callThrough (rf : R) : Except Err R := do
+        match (rvalue rf).ty with
+        | .ptr _ ft@(.func ret ps _) =>
+          if args.length != ps.length then
+            err env s!"a call through an expression of type {(rvalue rf).ty.describe} takes {ps.length} argument(s), {args.length} given ([expr.call]/7, [dcl.fct.default]/3)"
+          -- [expr.call]/15: a prvalue result has a complete type; /7: no parameter of abstract class type
+          else if !(match ret with | .classT _ => env.complete ret | _ => true) then err env "the call returns an incomplete class type"
+          else if ps.any env.abstract then err env "a call with a parameter of abstract class type"
+          else if env.abstract ret then err env "a prvalue of abstract class type"
+          else do
+            let vs ← (args.zip ps).mapM fun (a, pt) => elabArg fuel env pt a
+            pure (callResult ret false (.callPtr ft (rvalue rf).e vs .unset))
+        | _ => err env "the postfix-expression of a call has neither function type nor function pointer type ([expr.call]/1)"
+      -- S92, [over.match.call.general]/2: the address of an overload set as the postfix-expression: overload resolution
+      -- with that set; with one function and as many arguments as parameters that is the call through the pointer, otherwise
+      -- (default arguments, several functions) it stops (docs/UNCLEAR.md: Clang 21 applies them, GCC 16 does not)
+      let addrSet : Option (String × List FunSig) := match f with
+        | .unary "&" (.ident n r) => if (env.fnsNamed r).isEmpty then none else some (n, env.fnsNamed r)
+        | _ => none
+      if let some (n, sigs) := addrSet then
+        match sigs with
+        | [sig] =>
+          if sig.params.length == args.length then return ← callThrough (addrOfFn (← env.fnDesignator sig n))
+          else return ← err env "a call of the address of a function with default arguments for the missing arguments ([over.match.call.general]/2) is not in the reference yet"
+        | _ => return ← err env "a call of the address of an overload set ([over.match.call.general]/2) is not in the reference yet"
       match member? with
       | some (cls, desig, n, set, homes) =>
         match env.candidates cls set homes with
@@ -8025,6 +8302,10 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
           match ← env.memberLookup desig n with
           | none => err env (env.noMember desig n)
           | some mf =>
+            -- S92: a data member (static or not) of pointer to function or reference to function type, called through
+            if (mf.ent.any fun v => !v.method && (match v.ty with | .ptr _ (.func ..) | .ref _ (.func ..) _ => true | _ => false)) then
+              callThrough (← memberAccess env obj id desig n)
+            else
             match env.candidates mf.decl (mf.found.decls.map (·.val)) (homesNat mf.found.homes) with
             | none => err env s!"no member named '{n}'"
             | some ms => memberCall ms desig n (some (obj, id)) true
@@ -8032,14 +8313,17 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
       | .ident n r =>
         if env.ambiguousRef r then err env (ambiguousRefMessage n) else
         match env.bound r with
-        | some _ => err env s!"'{n}' is not a function"
+        | some v =>
+          -- S92: a variable (a parameter, a member) of pointer to function or reference to function type
+          if (match v.ty with | .ptr _ (.func ..) | .ref _ (.func ..) _ => true | _ => false) then callThrough (← elabExpr fuel env f)
+          else err env s!"'{n}' is not a function"
         | none =>
         -- [over.call.func]/3: the candidates are the functions lookup finds, those of namespace
         -- scopes declared before the call ([basic.lookup.general]); the subset declares functions
         -- only there, and a variable of the namespace scope with the name conflicts with them
         let elabArgs : Except Err (List (Sum R (List Init))) := args.mapM fun a => match a with
           | .braced cs => pure (Sum.inr cs)
-          | e => do pure (Sum.inl (← elabExpr fuel env e))
+          | e => do pure (Sum.inl (← elabArgR fuel env e))
         -- the arguments are analyzed before the candidates are complete, which argument-dependent
         -- lookup adds; with no function found by ordinary lookup, an argument that is ill-formed
         -- leaves the name undeclared
@@ -8106,7 +8390,12 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
             let vs := vs ++ (sig.defaults.drop m).filterMap id
             -- [expr.call]/15: a call is an lvalue if the result type is an lvalue reference
             pure (callResult sig.ret sig.retConst (.call sig.fn vs .unset))
-      | _ => err env "a call of something other than a named function is not in the reference yet"
+      -- S92: any other postfix-expression, of function type or function pointer type ([expr.call]/1)
+      | _ => do
+        let rf ← elabExpr fuel env f
+        match (rvalue rf).ty with
+        | .ptr _ (.func ..) => callThrough rf
+        | _ => err env "a call of something other than a named function or a pointer to function is not in the reference yet"
     -- [expr.dynamic.cast]: to an lvalue reference type, throwing on failure (/10)
     | .cast .dynamic _ (.ref c t rv) a => do
       checkTy env (.ref c t rv)
@@ -8122,7 +8411,8 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
       checkTy env to
       -- [basic.lval]/9: the result of a cast to a class type is a prvalue of it
       env.prvalueOk to
-      let r ← elabExpr fuel env a
+      -- S92: the explicit type conversion is the target of an operand designating an overload set ([over.over]/1)
+      let r ← elabFor fuel env to a
       -- [expr.cast]/4, [expr.type.conv]/2: in C-style or functional notation, a conversion that casts away
       -- constness is not a static_cast ([expr.static.cast]/1) but one of the other interpretations; one that
       -- does not is elaborated as a static_cast is (`castExpr_not_away`)
@@ -8241,7 +8531,9 @@ def elabExprCore (fuel : Nat) (env : Env) : Expr → Except Err R
         if id == inc then err env "sizeof applied to an array whose bound is not known yet" else pure ()
       | _, _ => pure ()
       let ty' := match r.ty with | .ref _ x _ => x | x => x
-      if !env.complete ty' then err env "sizeof applied to an incomplete type"
+      -- S92, [expr.sizeof]/1: not to an expression of function type
+      if (match ty' with | .func .. => true | _ => false) then err env "sizeof applied to an expression of function type ([expr.sizeof]/1)"
+      else if !env.complete ty' then err env "sizeof applied to an incomplete type"
       -- [expr.sizeof]/1: nor to a glvalue that designates a bit-field
       else if r.cat != .prvalue && r.bit.isSome then err env "sizeof applied to a bit-field"
       else pure (prInt .ulong (.intLit .ulong (env.sizeOfTy r.ty)))
@@ -8317,8 +8609,9 @@ def elabArg (fuel : Nat) (env : Env) (pt : Ty) (a : Expr) : Except Err TExpr :=
         let v ← listValue fuel env t cs false
         pure (.addr (if c then .constObj (.temp t v) else .temp t v))
     | .braced cs, _ => do env.paramValue pt (← listValue fuel env pt cs false)
-    | _, .ref c t rv => do pure (← bindRef env c t rv (← elabExpr fuel env a) .argument).1
-    | _, _ => do env.paramValue pt (← convertTo env pt (← elabExpr fuel env a))
+    -- S92: the parameter is the target of an argument designating an overload set ([over.over]/1)
+    | _, .ref c t rv => do pure (← bindRef env c t rv (← elabFor fuel env pt a) .argument).1
+    | _, _ => do env.paramValue pt (← convertTo env pt (← elabFor fuel env pt a))
 
 /-- [over.ics.list]: the implicit conversion sequence of the braced-init-list `cs` to a parameter of
 type `pt` (`rv`: an rvalue reference to `pt`'s referenced type). Whether a list can initialize an
@@ -8413,7 +8706,8 @@ def initScalar (fuel : Nat) (env : Env) (ty : Ty) (path : List Nat) (e : Expr) (
   match fuel with
   | 0 => err env "initializer nested too deeply"
   | fuel + 1 => do
-  let r ← elabExpr fuel env e
+  -- S92: the object is the target of an initializer designating an overload set ([over.over]/1)
+  let r ← elabFor fuel env ty e
   -- [dcl.init.list]/3: an enumeration with a fixed underlying type is direct-list-initialized
   -- from one integer that converts to that type without narrowing
   match ty, (rvalue r).ty with
@@ -8986,7 +9280,8 @@ def initFor (env : Env) (ty : Ty) (i : Init) (direct : Bool) : Except Err (Bool 
   | .expr (.string _), true => do pure (true, ← initBraced 1000000 env ty [] [i])
   | .expr _, true => err env "an array needs a braced initializer or a string literal"
   | .expr e, false => do
-    let r ← elabExpr 100000 env e
+    -- S92: the object is the target of an initializer designating an overload set ([over.over]/1)
+    let r ← elabFor 100000 env ty e
     pure (false, [([], ← convertTo env ty r)])
   | .list [.expr e], false =>
     if isScalarTy ty then do pure (true, ← initScalar 1000000 env ty [] e direct)
@@ -9018,7 +9313,7 @@ def parenInit (env : Env) (ty : Ty) (i : Init) : Except Err (Bool × Inits) :=
         if ci.aggregate then err env "a parenthesized aggregate initialization is not in the reference yet"
         else do pure (false, ← classArgs 1000000 env ci args .direct [])
   | .array .., _ => err env "a parenthesized aggregate initialization is not in the reference yet"
-  | _, .list [.expr e] => do pure (false, [([], ← convertDirect env ty (← elabExpr 100000 env e))])
+  | _, .list [.expr e] => do pure (false, [([], ← convertDirect env ty (← elabFor 100000 env ty e))])
   | _, _ => err env "a scalar is initialized from one expression"
 
 
@@ -9046,7 +9341,7 @@ def constInitCx (t : Target) (L : Layouts) (consts : Consts) (auto : Bool) : Nat
     -- `constexpr const B* p = &d;` for automatic `a` and `d` were called ill-formed, bugs of S41 and S46)
     (auto && (constPtr t L consts e).any fun p => match p with
       | .elem a .. => !a.root.isTemp
-      | .null => true) || match e with
+      | .null | .fn _ => true) || match e with
       | .addr x | .decay _ x => auto && autoAddr fuel x
       | .build _ inits => inits.all (constInitCx t L consts auto fuel ·.2)
       | .inThis _ x => constInitCx t L consts auto fuel x
@@ -9086,7 +9381,7 @@ def constexprVerdict (t : Target) (L : Layouts) (consts : Consts) (notUsable : V
     if constInit t L consts 1000 e then none
     else if constInitCx t L consts (!static) 1000 e then none
     -- a pointer into a temporary created within the evaluation (S48)
-    else if (constPtr t L consts e).any (fun p => match p with | .elem a .. => a.root.isTemp | .null => false) then
+    else if (constPtr t L consts e).any (fun p => match p with | .elem a .. => a.root.isTemp | .null | .fn _ => false) then
       some .tempResult
     else some (match whyNot t L consts notUsable callWhy 1000 e with
       | .unknown => if static && autoAddrOf 1000 e then .automatic else .unknown
@@ -9406,6 +9701,8 @@ def Env.litOfVal (env : Env) (t : Ty) (v : CVal) : Option TExpr :=
   | .memPtr none => some (.memPtr none)
   | .memPtr (some m) => if m.up.isEmpty && m.down.isEmpty then some (.memPtr (some m)) else none
   | .ptr .null => some .nullPtr
+  -- S92: a pointer to a function
+  | .ptr (.fn f) => some (.fnAddr f)
   -- the address of a `type_info` object, as a polymorphic `typeid`'s constant evaluation gives it (S50)
   | .ptr (.elem { root := .typeInfo ty, path := [] } 0 1 true) => some (.addr (.typeInfo ty))
   | .ptr (.elem { root := .str b us k, path := [] } i n false) =>
@@ -9746,9 +10043,10 @@ def elabVar (env : Env) (d : VarDecl) (global : Bool) (key : VarKey) :
             | _ => err env "a reference is initialized from one expression"
     let bound ← (match d.init with
       | none => err env s!"the reference '{d.name}' needs an initializer"
-      | some (.expr e) => do bind (← elabExpr 100000 env' e) false
+      -- S92: the reference is the target of an initializer designating an overload set ([over.over]/1)
+      | some (.expr e) => do bind (← elabFor 100000 env' ty e) false
       | some (.list [.expr e]) =>
-        if d.paren then do bind (← elabExpr 100000 env' e) false
+        if d.paren then do bind (← elabFor 100000 env' ty e) false
         else do
           -- [dcl.init.list]/3.9: from the one element if the referenced type is reference-related to its type,
           -- otherwise /3.10 (before S43 always from the element, `const S& r{1};` for an aggregate `S` called
@@ -12127,12 +12425,13 @@ def elabStmt (fuel : Nat) (env : Env) : Stmt → Except Err (Env × TStmt)
         -- in the operand, a bug)
         if bindsTemp env rt v then err env "a return statement binds a reference to a temporary"
         else pure (env, .ret line (some v))
+      -- S92: the return value is the target of an operand designating an overload set ([over.over]/1)
       | some e, .ref c t rv => do
-        let r := moveEligible e (← elabExpr 100000 env e) (env.namesRvalueRef e)
+        let r := moveEligible e (← elabFor 100000 env (.ref c t rv) e) (env.namesRvalueRef e)
         let (p, _) ← bindRef env c t rv r .returned
         pure (env, .ret line (some p))
       | some e, rt => do
-        let r := moveEligible e (← elabExpr 100000 env e) (env.namesRvalueRef e)
+        let r := moveEligible e (← elabFor 100000 env rt e) (env.namesRvalueRef e)
         env.dtorCheck rt                                      -- [stmt.return]/3
         let v ← convertTo env rt r
         if bindsTemp env rt v then err env "a return statement binds a reference to a temporary"   -- [stmt.return]/6
@@ -12251,7 +12550,8 @@ def elabStmt (fuel : Nat) (env : Env) : Stmt → Except Err (Env × TStmt)
               | _ => "the exception-declaration of a handler denotes an incomplete type ([except.handle]/1)")
           if henv.abstract t then
             return ← err henv "the exception-declaration of a handler denotes an abstract class type ([except.handle]/1)"
-          if (match t with | .ptr _ x => x != .basic .void && !henv.complete x | _ => false : Bool) then
+          -- S92: a pointer to function is no pointer to an incomplete type
+          if (match t with | .ptr _ (.func ..) => false | .ptr _ x => x != .basic .void && !henv.complete x | _ => false : Bool) then
             return ← err henv "the exception-declaration of a handler denotes a pointer to an incomplete type ([except.handle]/1)"
           -- its variable, a block variable of the handler's block scope: one that a declaration names,
           -- or an unnamed object ([except.handle]/15, MODEL.md 3)
@@ -12822,6 +13122,11 @@ def _root_.Cxx.TExpr.odrFns (env : Env) : Nat → TExpr → List Lookup.FunId
     (match e with
      | .call f _ _ | .mcall _ f _ _ _ _ none | .ctor _ f _ _ | .inherited _ f => f :: (env.paramTysOf f).flatMap env.dtorOf
      | .mcall _ f _ _ _ _ (some _) | .inherit _ f _ _ _ _ _ => (env.paramTysOf f).flatMap env.dtorOf
+     -- S92: a function named other than to call it is odr-used ([basic.def.odr]/4, /8: its name is a potentially evaluated
+     -- expression, not of a virtual function); a call through a pointer potentially invokes the destructors of its parameters,
+     -- of the function type's parameter types ([expr.call]/7)
+     | .fnAddr f => [f]
+     | .callPtr (.func _ ps _) _ _ _ => ps.flatMap env.dtorOf
      | .temp t _ | .extend _ _ t _ | .throwE t _ | .done t _ => env.dtorOf t
      | .newArray t .. => env.dtorOf t
      | .deleteObj _ (some (_, d, _)) _ _ | .deleteArray _ (some (_, d)) _ _ | .dtorCall _ d _ _ => [d]
@@ -13017,7 +13322,7 @@ def _root_.Cxx.TExpr.numberExt (own : Bool) : Nat → Nat → TExpr → Nat × T
     match e with
     | .intLit .. | .floatLit .. | .strLit .. | .nullPtr | .memPtr _ | .var .. | .old | .rhs | .thisPtr | .zero _
     | .setDynamic .. | .setState .. | .done .. | .inherited .. | .typeInfo _ | .rethrow | .caught | .caughtValue _
-    | .fullStart | .fullEnd | .endActive | .uninit _ | .padding _ => (n, e)
+    | .fullStart | .fullEnd | .endActive | .uninit _ | .padding _ | .fnAddr _ => (n, e)
     | .extend tmp g t a =>
       if own then let (n', a) := go (n + 1) a; (n', .extend ⟨n⟩ g t a)
       else one (.extend tmp g t) a
@@ -13054,6 +13359,10 @@ def _root_.Cxx.TExpr.numberExt (own : Bool) : Nat → Nat → TExpr → Nat × T
     | .addr a => one .addr a
     -- [expr.call]/7: each argument initializes a parameter
     | .call fn args s => let (n, args) := numberAll arg n args; (n, .call fn args s)
+    | .callPtr t p args s =>
+      let (n, p) := go n p
+      let (n, args) := numberAll arg n args
+      (n, .callPtr t p args s)
     | .mcall c fn obj args first s v =>
       let (n, obj) := go n obj
       let (n, args) := numberAll arg n args

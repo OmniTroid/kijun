@@ -267,6 +267,8 @@ def constInit (t : Target) (L : Layouts) (consts : Consts) : Nat → TExpr → B
     let staticPtr (p : CPtr) : Bool := match p with
       | .null => true
       | .elem a .. => a.root.static
+      -- S92: the constructor `CPtr.fn` added, which S45's `constPtr` never gives
+      | .fn _ => true
     match e with
     | .intLit .. | .floatLit .. | .nullPtr | .zero _ => true
     -- an implicitly defined default constructor of a polymorphic class is constexpr
@@ -445,10 +447,10 @@ theorem addr_static {t : Target} {L : Layouts} {consts : Consts} {n : Nat} {x : 
 theorem addr_mono {t : Target} {L : Layouts} {consts : Consts} {n : Nat} {x e : TExpr} {aty : Ty} (hL : ∀ c k, (L.cls? c).any (fun x => x.isVirtualSlot k) = false)
     (he : e = .addr x ∨ e = .decay aty x)
     (h : (match S45.constPtr t L consts e with
-      | some p => (match p with | .null => true | .elem a .. => a.root.static)
+      | some p => (match p with | .null => true | .elem a .. => a.root.static | .fn _ => true)
       | none => S45.constInit.constAddr t L consts n x && (S45.constInit.rootOf n x).all fun r => (consts.rootTy r).isNone) = true) :
     (match constPtr t L consts e with
-      | some p => (match p with | .null => true | .elem a .. => a.root.static)
+      | some p => (match p with | .null => true | .elem a .. => a.root.static | .fn _ => true)
       | none => constInit.constAddr t L consts n x && (constInit.rootOf n x).all fun r => (consts.rootTy r).isNone) = true := by
   have mPtr := (mono_all t L consts hL).2.2.1
   revert h

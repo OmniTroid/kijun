@@ -87,9 +87,9 @@ inline bool matchConv(const Types& types, const Tables& tab, TypeId h, TypeId e,
       out = Conv{ConvKind::Qual};
       return true;
     }
-    // [conv.ptr]/2: to a pointer to void, keeping the qualification ([conv.qual])
+    // [conv.ptr]/2: to a pointer to void, keeping the qualification ([conv.qual]); from an object pointer type only (S92)
     if (types.isBasic(tt.inner, Basic::Void)) {
-      if (!(tt.c || !et.c)) return false;
+      if (!(tt.c || !et.c) || types[et.inner].kind == TyKind::Func) return false;
       out = Conv{ConvKind::ToVoid};
       return true;
     }

@@ -228,15 +228,18 @@ theorem scalar_val (x : CVal) (sc : CScalar) (h : x.scalar? = some sc) : sc.val 
   | ptr p =>
     cases p with
     | null => simp [CVal.scalar?] at h; subst h; rfl
+    | fn _ => simp [CVal.scalar?] at h
     | elem a i n single =>
       obtain ⟨r, path⟩ := a
       cases r <;> simp [CVal.scalar?, CRoot.base?] at h <;> subst h <;> rfl
 
 /-- A pointer value is a temporary's scalar exactly when it does not point into a temporary created within the
-evaluation (S49). -/
-theorem scalar_ptr_none (p : CPtr) : (CVal.ptr p).scalar? = none ↔ ∃ a i n s, p = .elem a i n s ∧ a.root.isTemp = true := by
+evaluation (S49) and (S92) is no pointer to function. -/
+theorem scalar_ptr_none (p : CPtr) :
+    (CVal.ptr p).scalar? = none ↔ (∃ a i n s, p = .elem a i n s ∧ a.root.isTemp = true) ∨ (∃ f, p = .fn f) := by
   cases p with
   | null => simp [CVal.scalar?]
+  | fn _ => simp [CVal.scalar?]
   | elem a i n single =>
     obtain ⟨r, path⟩ := a
     cases r <;> simp [CVal.scalar?, CRoot.base?, CRoot.isTemp]

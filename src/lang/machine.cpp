@@ -46,7 +46,9 @@ bool samePtr(const Ptr& a, const Ptr& b) {
 // construction or destruction.
 // S72 (Val.unset in Machine.lean): Unset, a prvalue of an unsigned ordinary character type whose value is indeterminate
 // (`i` 1) or erroneous (`i` 0), produced only where semantic analysis marked the evaluation (TK::UCharValue, [basic.indet]/2).
-enum class VK : u8 { Int, Ptr, Void, Obj, MemPtr, Dyn, Unset };
+// S92 (Val.fn in Machine.lean): Fn, a pointer to the function `fn`; the null pointer value of a pointer to function type is a
+// Ptr's null, as the object pointers'.
+enum class VK : u8 { Int, Ptr, Void, Obj, MemPtr, Dyn, Unset, Fn };
 struct Val {
   VK kind = VK::Void;
   u64 i = 0;   // bits, sign- or zero-extended per the value's type
@@ -59,6 +61,7 @@ struct Val {
   bool pads = false;
   lookup::ClassId dcls{};   // Dyn: the class and the phase
   DynPhase phase = DynPhase::Started;
+  lookup::FunId fn{};       // Fn: the function
 };
 
 struct Loc {
@@ -5157,7 +5160,7 @@ struct Machine {
         return evalInt(x.a, Val(), Val(), c) && evalInto(c != 0 ? x.b : x.c, l);
       }
       case TK::Comma: return evalDiscard(x.a, Val(), Val()) && evalInto(x.b, l);
-      case TK::Call: case TK::MCall: {
+      case TK::Call: case TK::MCall: case TK::CallPtr: {
         Val unused;
         return invoke(e, &l, unused);
       }
@@ -6912,7 +6915,7 @@ struct Machine {
           Loc l;
           return evalL(y.a, old, rhs, l) && readCarry(l, static_cast<TypeId>(y.value), out);
         }
-        if (y.kind == TK::Call || y.kind == TK::MCall) return invoke(x.a, nullptr, out);
+        if (y.kind == TK::Call || y.kind == TK::MCall || y.kind == TK::CallPtr) return invoke(x.a, nullptr, out);
         if (y.kind == TK::CaughtValue) return caughtValue(static_cast<TypeId>(y.value), out, true);
         return evalR(x.a, old, rhs, out);
       }
@@ -7023,9 +7026,12 @@ struct Machine {
         return true;
       }
       case TK::PtrToBool: {
-        Ptr p;
-        if (!evalPtr(x.a, old, rhs, p)) return false;
-        out = intVal(p.kind != PK::Null);
+        Val v;
+        if (!evalR(x.a, old, rhs, v)) return false;
+        // S92, [conv.bool]: a pointer to function is never null
+        if (v.kind == VK::Fn) { out = intVal(1); return true; }
+        if (v.kind != VK::Ptr) return internal("pointer expected");
+        out = intVal(v.p.kind != PK::Null);
         return true;
       }
       case TK::Neg: {
@@ -7113,12 +7119,34 @@ struct Machine {
         return true;
       }
       case TK::PtrCmp: {
-        Ptr p, q;
+        Val a, b;
         bool r;
-        if (!unsequenced(x.seq, [&] { return evalPtr(x.a, old, rhs, p); }, [&] { return evalPtr(x.b, old, rhs, q); }) ||
-            !ptrCmp(static_cast<CmpOp>(x.op), p, q, r))
-          return false;
+        if (!unsequenced(x.seq, [&] { return evalR(x.a, old, rhs, a); }, [&] { return evalR(x.b, old, rhs, b); })) return false;
+        // S92, [expr.eq]/4: pointers to functions equal iff both null or to one function; [expr.rel]/5: unequal ones unordered
+        if (a.kind == VK::Fn || b.kind == VK::Fn) {
+          bool eq = a.kind == VK::Fn && b.kind == VK::Fn && a.fn == b.fn;
+          CmpOp op = static_cast<CmpOp>(x.op);
+          if (op == CmpOp::Eq || op == CmpOp::Ne) out = intVal(eq == (op == CmpOp::Eq));
+          else if (eq) out = intVal(op == CmpOp::Le || op == CmpOp::Ge);
+          else return stop("unspecified", "relational comparison of unequal pointers to functions [expr.rel]/5");
+          return true;
+        }
+        if (a.kind != VK::Ptr || b.kind != VK::Ptr) return internal("pointer expected");
+        if (!ptrCmp(static_cast<CmpOp>(x.op), a.p, b.p, r)) return false;
         out = intVal(r);
+        return true;
+      }
+      // S92: the pointer to a function (TExpr.fnAddr)
+      case TK::FnAddr: {
+        out = Val{};
+        out.kind = VK::Fn;
+        out.fn = x.fn;
+        return true;
+      }
+      case TK::CallPtr: {
+        if (types[types[TypeId(x.value)].inner].kind == TyKind::Class) return noResult();
+        if (!invoke(e, nullptr, out)) return false;
+        if (out.kind == VK::Unset) return unsetStop(out);
         return true;
       }
       case TK::LogAnd: {
@@ -8115,9 +8143,23 @@ struct Machine {
     return true;
   }
   bool invoke(u32 e, const Loc* result, Val& out, bool complete = true, int argsFirst = -1) {
+    const TExpr y = prog.exprs[e];
+    if (y.kind != TK::CallPtr) return invokeX(y, result, out, complete, argsFirst);
+    // S92, [expr.call]/1, /8 (Machine.lean's `.callPtr`): the postfix-expression first, then the call of the function the
+    // pointer points to, as a call of it by name; the null pointer value points to no function
+    Val fp;
+    if (!evalR(y.a, Val{}, Val{}, fp)) return false;
+    if (fp.kind == VK::Ptr && fp.p.kind == PK::Null)
+      return ub("[expr.call]/1", "a call through the null pointer value of a pointer to function, which points to no function");
+    if (fp.kind != VK::Fn) return internal("a call through a value that is no pointer to function");
+    TExpr c = y;
+    c.kind = TK::Call;
+    c.fn = fp.fn;
+    return invokeX(c, result, out, complete, argsFirst);
+  }
+  bool invokeX(const TExpr x, const Loc* result, Val& out, bool complete, int argsFirst) {
     Depth d(*this);
     if (!d.ok) return false;
-    const TExpr x = prog.exprs[e];
     const TFun* f = callee(x);
     Val self;
     const FinalOverrider* covariant = nullptr;
@@ -8484,6 +8526,13 @@ struct Machine {
     Ptr p;
     if (c.null) {
       out = ptrVal(p);
+      return true;
+    }
+    // S92: a pointer to a function
+    if (c.fn.v != NONE) {
+      out = Val{};
+      out.kind = VK::Fn;
+      out.fn = c.fn;
       return true;
     }
     u32 a = 0;
@@ -9668,6 +9717,13 @@ void constEvalCall(const Target& t, const Program& prog, Types& types, const Con
       out.c.v = v.i;
       return;
     case VK::Ptr: m.resultPtr(v.p, out); return;
+    // S92: a pointer to a function, a permitted result ([expr.const.const]/2)
+    case VK::Fn:
+      out.ok = true;
+      out.c.k = ConstScalar::K::Ptr;
+      out.c.null = false;
+      out.c.fn = v.fn;
+      return;
     case VK::MemPtr: {
       out.ok = true;
       out.c.k = ConstScalar::K::MemPtr;
@@ -9729,6 +9785,13 @@ void scalarOut(Machine& m, const Val& v, ConstResult& out) {
       out.c.v = v.i;
       return;
     case VK::Ptr: m.resultPtr(v.p, out); return;
+    // S92: a pointer to a function, a permitted result ([expr.const.const]/2)
+    case VK::Fn:
+      out.ok = true;
+      out.c.k = ConstScalar::K::Ptr;
+      out.c.null = false;
+      out.c.fn = v.fn;
+      return;
     case VK::MemPtr: {
       out.ok = true;
       out.c.k = ConstScalar::K::MemPtr;

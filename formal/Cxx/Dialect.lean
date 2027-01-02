@@ -799,9 +799,19 @@ def catalogue : List Entry := [
     behavior := "Clang accepts the definition, as of one of the two functions."
     switch := none
     clang := .has probed, gcc := .lacks probed, msvc := .unknown },
+  { id := "function-type-language-linkage", kind := .extension, rules := ["[dcl.link]/1", "[dcl.link]/5"]
+    standard := "Two function types with different language linkages are distinct types even if they are otherwise identical: a pointer to a C function does not convert to a pointer to a C++ function of the same parameters and return type, nor the other way: `extern \"C\" int c(int); int (*pc)(int) = c;` (probe 1) and `extern \"C\" { typedef int (*CF)(int); } CF x = g;` for a C++ `g` (probe 2) are ill-formed (S92)."
+    behavior := "Clang 21 and GCC 16 accept both: their function types carry no language linkage, and Itanium mangling has no `Y` in either (`typeid(CF).name()` is `FiiE`)."
+    switch := none
+    clang := .has probed, gcc := .has probed, msvc := .unknown  },
+  { id := "function-pointer-arithmetic", kind := .extension, rules := ["[expr.add]/1", "[expr.post.incr]/1", "[expr.sub]/1"]
+    standard := "A pointer operand of additive arithmetic is a pointer to a completely-defined object type, and a pointer to function is none: `p + 1` (probe 1), `p++` (probe 2) and `p[0]` (probe 3) for a pointer to function `p` are ill-formed (S92)."
+    behavior := "GCC 16 accepts them (a -Wpointer-arith warning, an error with -pedantic-errors); Clang 21 rejects them."
+    switch := none
+    clang := .lacks probed, gcc := .has probed, msvc := .unknown  },
   { id := "main-named-by-expression", kind := .extension, rules := ["[basic.start.main]/3"]
-    standard := "The function main shall not be named by an expression: a call `main()` is ill-formed (S92)."
-    behavior := "Clang 21 and GCC 16 accept it, warning only with -pedantic (Clang's -Wmain, GCC's -Wpedantic)."
+    standard := "The function main shall not be named by an expression: a call `main()` is ill-formed (probe 1), and so are `&main` and `main` converted to a pointer to function (probe 2; S92)."
+    behavior := "Clang 21 and GCC 16 accept both, warning only with -pedantic (Clang's -Wmain, GCC's -Wpedantic)."
     switch := none
     clang := .has probed, gcc := .has probed, msvc := .unknown  },
   { id := "c-linkage-main", kind := .extension, rules := ["[basic.start.main]/3", "[dcl.link]/5"]

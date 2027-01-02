@@ -62,6 +62,8 @@ def resultVal (s : State) : Val → Except NotConstant CVal
   -- ([expr.const.const]/4: a constituent value that "is indeterminate or erroneous")
   | .unset _ => .error .erroneousResult
   | .void | .dyn .. => .error (.notYet "a result that is not a value")
+  -- S92: a pointer to a function, a permitted result ([expr.const.const]/2)
+  | .fn f => .ok (.ptr (.fn f))
 
 /-- S55: a scalar of the result object of a class prvalue (`constEvalObj`) as a constant value: a pointer into that object
 itself (`State.cresult`) as one into the variable's or temporary's object it is (`CRoot.obj`, with its storage duration),

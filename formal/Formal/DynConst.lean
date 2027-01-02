@@ -167,6 +167,7 @@ theorem constInitCx_ptr (t : Target) (L : Layouts) (consts : Consts) (fuel : Nat
     constInitCx t L consts true (fuel + 1) e = true := by
   cases p with
   | null => simp [constInitCx, hp]
+  | fn _ => simp [constInitCx, hp]
   | elem a i n s => simp [constInitCx, hp, hn a i n s rfl]
 
 end Cxx

@@ -146,11 +146,22 @@ theorem bindRefWith_cast_direct (conv : Ty → R → Except Err TExpr) (env : En
     (p : TExpr) (h : bindRefWith conv env c t false r .variable = .ok (p, none)) :
     bindRefWith conv env c t false r .cast = .ok (p, none) := by
   unfold bindRefWith at *
-  cases hX : refOperand env c t false r with
-  | error e => simp [hX, bind, Except.bind] at h
-  | ok r1 =>
-    simp only [hX, bind, Except.bind] at h ⊢
-    exact bindRefOf_cast_direct conv env c t r1 p h
+  -- S92: the overload set resolved and the reference to function bound before `refOperand`, neither by the use
+  cases hR : env.resolveOvl (.ref c t false) r with
+  | error e => simp [hR, bind, Except.bind] at h
+  | ok r0 =>
+    simp only [hR, bind, Except.bind] at h ⊢
+    cases t
+    case func => exact h
+    all_goals
+      (revert h
+       generalize hT : refOperand env c _ false r0 = x
+       intro h
+       cases x with
+       | error e => simp [bind, Except.bind] at h
+       | ok r1 =>
+         simp only [bind, Except.bind] at h ⊢
+         exact bindRefOf_cast_direct conv env c _ r1 p h)
 
 theorem bindRefOf_cast_temp (conv : Ty → R → Except Err TExpr) (env : Env) (c : Bool) (t : Ty) (r : R)
     (p v : TExpr) (h : bindRefOf conv env c t false r .variable = .ok (p, some v)) :
@@ -176,11 +187,26 @@ theorem bindRefWith_cast_temp (conv : Ty → R → Except Err TExpr) (env : Env)
     (p v : TExpr) (h : bindRefWith conv env c t false r .variable = .ok (p, some v)) :
     bindRefWith conv env c t false r .cast = .ok (.addr (.constObj (.temp t v)), none) := by
   unfold bindRefWith at *
-  cases hX : refOperand env c t false r with
-  | error e => simp [hX, bind, Except.bind] at h
-  | ok r1 =>
-    simp only [hX, bind, Except.bind] at h ⊢
-    exact bindRefOf_cast_temp conv env c t r1 p v h
+  -- S92: the overload set resolved and the reference to function bound before `refOperand`, neither by the use
+  cases hR : env.resolveOvl (.ref c t false) r with
+  | error e => simp [hR, bind, Except.bind] at h
+  | ok r0 =>
+    simp only [hR, bind, Except.bind] at h ⊢
+    cases t
+    case func =>
+      exfalso
+      revert h
+      simp only [err, pure, Except.pure]
+      split <;> simp
+    all_goals
+      (revert h
+       generalize hT : refOperand env c _ false r0 = x
+       intro h
+       cases x with
+       | error e => simp [bind, Except.bind] at h
+       | ok r1 =>
+         simp only [bind, Except.bind] at h ⊢
+         exact bindRefOf_cast_temp conv env c _ r1 p v h)
 
 theorem constEval_load_temp (t : Target) (L : Layouts) (consts : Consts) (ty : Ty) (b : Basic) (v : TExpr) :
     constEval t L consts (.load ty (.temp (.basic b) v)) = constEval t L consts v := by

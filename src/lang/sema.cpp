@@ -1033,6 +1033,10 @@ struct R {
   // A glvalue that is a bit-field of this width ([class.bit]), or the prvalue an
   // lvalue-to-rvalue conversion read from one, a converted bit-field ([conv.prom]/1).
   u32 bit = 0xffffffffu;
+  // S92 (R.ovl in Elab.lean): an argument designating an overload set of two or more functions that are not members, by the
+  // Ref of its name (NONE: none), `&` before it if `ovlAmp`
+  u32 ovlRef = 0xffffffffu;
+  bool ovlAmp = false;
 };
 
 // [expr.type]/2: the const of a prvalue whose type is initially `const t` (`c`): kept for a class type,
@@ -1042,6 +1046,8 @@ static bool prvalueConst(const Types& types, bool c, TypeId t) { return c && typ
 // its top-level const: an lvalue if `ret` is an lvalue reference type, an xvalue if it is an rvalue reference type
 // (S90), otherwise a prvalue, `const ret` for a class type (callResult in Elab.lean).
 static R callResult(const Types& types, TypeId ret, bool rc, u32 call, u32 deref) {
+  // S92, [expr.call]/15: a reference to function, lvalue or rvalue, gives a function lvalue, the pointer the reference holds
+  if (types[ret].kind == TyKind::Ref && types[types[ret].inner].kind == TyKind::Func) return R{call, types[ret].inner, true, false, false};
   if (types[ret].kind == TyKind::Ref) {
     bool rv = types.isRvalueRef(ret);
     return R{deref, types[ret].inner, !rv, types[ret].c, false, rv};
@@ -2606,7 +2612,7 @@ struct Sema {
     prog.exprs[v].obj = Obj::ofVar(si.id);
     prog.exprs[v].flag = true;
     if (types[si.ty].kind == TyKind::Ref)
-      return R{un(TK::RefGlv, typed(un(TK::Load, v), types.ptr(types[si.ty].c, types[si.ty].inner))), types[si.ty].inner,
+      return R{refDesig(types[si.ty].inner, typed(un(TK::Load, v), types.ptr(types[si.ty].c, types[si.ty].inner))), types[si.ty].inner,
                true, types[si.ty].c, false};
     return R{v, si.ty, true, si.c, false};
   }
@@ -2869,6 +2875,8 @@ struct Sema {
   R rvalue(R r) {
     if (!r.lvalue && !r.xv) return r;
     if (isArray(r.ty)) return R{typed(un(TK::Decay, r.e), r.ty), types.ptr(types[r.ty].c, types[r.ty].inner), false, false, false};
+    // S92, [conv.func]: the function-to-pointer conversion, the same pointer in the tree
+    if (types[r.ty].kind == TyKind::Func) return R{r.e, types.ptr(false, r.ty), false, false, false};
     R out{typed(un(TK::Load, r.e), r.ty), r.ty, false, false, false};
     out.bit = r.bit;
     return out;
@@ -3031,7 +3039,9 @@ struct Sema {
   bool ptrCompatible(TypeId to, TypeId from) const {
     const Type& a = types[to];
     const Type& b = types[from];
-    return overload::qualConv(types, from, to) || ((a.c || !b.c) && types.isBasic(a.inner, Basic::Void));
+    // [conv.ptr]/2 from an object pointer type only (S92: a pointer to function is none)
+    return overload::qualConv(types, from, to) ||
+           ((a.c || !b.c) && types.isBasic(a.inner, Basic::Void) && types[b.inner].kind != TyKind::Func);
   }
 
   // Runs a conversion: an error that says the reference does not model a case is passed on
@@ -3065,7 +3075,122 @@ struct Sema {
   }
   // The type of an expression after its Lvalue Transformation.
   TypeId afterLvalue(const R& r) {
+    if ((r.lvalue || r.xv) && types[r.ty].kind == TyKind::Func) return types.ptr(false, r.ty);   // S92, [conv.func]
     return (r.lvalue || r.xv) && isArray(r.ty) ? types.ptr(types[r.ty].c, types[r.ty].inner) : r.ty;
+  }
+  // S92 (FunSig.fnTy): the function type of the function `fi` that is not a member, the language linkage of its first
+  // declaration's linkage-specification included ([dcl.link]/1, /5).
+  TypeId fnTy(u32 fi) {
+    const FunSig& f = funs[fi];
+    return types.func(f.ret, f.params.p, f.params.n, f.cLinkage || f.cSpec);
+  }
+  // S92 (Env.fnDesignator): an id-expression designating the function `fi`, an lvalue of its function type in the tree as the
+  // pointer to it (TK::FnAddr); deleted ([dcl.fct.def.delete]/2) and main ([basic.start.main]/3) ill-formed.
+  bool fnDesignator(u32 fi, R& out) {
+    if (funs[fi].deleted) {
+      char dm[300];
+      snprintf(dm, sizeof dm, "the function '%.*s' is deleted", (int)funs[fi].name.n, funs[fi].name.p);
+      return err(withReason(dm, funs[fi].delHas, funs[fi].delFrom, funs[fi].delN));
+    }
+    if (isMain(funs[fi].fn)) return err(kMainNamed);
+    if (funs[fi].retConst) return err("a function type with a const-qualified return type is not in the reference yet");
+    u32 e = mk(TK::FnAddr);
+    prog.exprs[e].fn = funs[fi].fn;
+    out = R{e, fnTy(fi), true, false, false};
+    return true;
+  }
+  // S92, [expr.unary.op]/3: `&` of a function lvalue (addrOfFn).
+  R addrOfFn(const R& r) { return R{r.e, types.ptr(false, r.ty), false, false, false}; }
+  // S92 (refDesig): the glvalue a reference to `to` holding the pointer `p` designates; for a reference to function the
+  // function lvalue, the pointer itself.
+  u32 refDesig(TypeId to, u32 p) { return types[to].kind == TyKind::Func ? p : un(TK::RefGlv, p); }
+  // S92 (Env.fnsNamed): the functions that are not members an id-expression's Ref designates.
+  void fnsNamed(u32 ref, Vec<u32>& out) const {
+    VarInfo v;
+    if (ref == NONE || bound(ref, v)) return;
+    for (u32 i = 0; i < funs.n; i++)
+      if (funFound(i, ref)) out.push(i);
+  }
+  // S92 (Env.overloadSetOf): `e`, possibly after `&`, designates two or more functions that are not members.
+  bool overloadSetOf(u32 e, bool& amp, u32& ref) const {
+    const Expr& x = ast.exprs[e];
+    amp = false;
+    u32 id = e;
+    if (x.kind == EKind::Unary && x.op == Str("&") && ast.exprs[x.a].kind == EKind::Ident) { amp = true; id = x.a; }
+    if (ast.exprs[id].kind != EKind::Ident) return false;
+    ref = ast.exprs[id].ref;
+    if (ambiguousRef(ref)) return false;
+    Vec<u32> fs;
+    fnsNamed(ref, fs);
+    bool r = fs.n >= 2;
+    free(fs.p);
+    return r;
+  }
+  // S92 (targetFnTy): the function type of a pointer to function or reference to function target type, NONE otherwise.
+  TypeId targetFnTy(TypeId t) const {
+    const Type& x = types[t];
+    if ((x.kind == TyKind::Ptr || x.kind == TyKind::Ref) && types[x.inner].kind == TyKind::Func) return x.inner;
+    return NONE;
+  }
+  // S92 (ovlSelected): the first function of the set `ref` whose type is the target's function type, NONE if none.
+  u32 ovlSelected(TypeId target, u32 ref) {
+    TypeId ft = targetFnTy(target);
+    Vec<u32> fs;
+    fnsNamed(ref, fs);
+    u32 r = NONE;
+    for (u32 i = 0; i < fs.n && r == NONE; i++)
+      if (ft != NONE && fnTy(fs[i]) == ft) r = fs[i];
+    free(fs.p);
+    return r;
+  }
+  // S92 (Env.overOver): the overload set resolved for the target type ([over.over]/2, /5).
+  bool overOver(TypeId target, bool amp, u32 ref, R& out) {
+    u32 fi = ovlSelected(target, ref);
+    if (fi == NONE) return err("no function of the overload set has the function type of the target type ([over.over]/2, /5)");
+    if (!fnDesignator(fi, out)) return false;
+    if (amp) out = addrOfFn(out);
+    return true;
+  }
+  // S92 (ovlSelect): an argument designating an overload set resolved for the parameter type `pt` by an implicit conversion
+  // sequence, no deletedness checked; false: no function selected, not viable. Any other argument itself.
+  bool ovlSelect(TypeId pt, R r, R& out) {
+    out = r;
+    if (r.ovlRef == NONE) return true;
+    u32 fi = ovlSelected(pt, r.ovlRef);
+    if (fi == NONE) return false;
+    u32 e = mk(TK::FnAddr);
+    prog.exprs[e].fn = funs[fi].fn;
+    out = R{e, fnTy(fi), true, false, false};
+    if (r.ovlAmp) out = addrOfFn(out);
+    return true;
+  }
+  // S92 (Env.resolveOvl): the argument resolved where it is converted.
+  bool resolveOvl(TypeId pt, R& r) {
+    if (r.ovlRef == NONE) return true;
+    return overOver(pt, r.ovlAmp, r.ovlRef, r);
+  }
+  // S92 (elabFor): an expression in a context whose target type is `target` ([over.over]/1).
+  bool exprFor(TypeId target, u32 e, R& out) {
+    bool amp;
+    u32 ref;
+    if (overloadSetOf(e, amp, ref)) return overOver(target, amp, ref, out);
+    return expr(e, out);
+  }
+  // S92 (elabArgR): an argument before overload resolution, an overload set kept as the set.
+  bool exprArg(u32 e, R& out) {
+    bool amp;
+    u32 ref;
+    if (!overloadSetOf(e, amp, ref)) return expr(e, out);
+    Vec<u32> fs;
+    fnsNamed(ref, fs);
+    u32 ex = mk(TK::FnAddr);
+    prog.exprs[ex].fn = funs[fs[0]].fn;
+    out = R{ex, fnTy(fs[0]), true, false, false};
+    free(fs.p);
+    if (amp) out = addrOfFn(out);
+    out.ovlRef = ref;
+    out.ovlAmp = amp;
+    return true;
   }
   static overload::Conv conv(overload::ConvKind k) {
     overload::Conv c;
@@ -3137,7 +3262,8 @@ struct Sema {
         return true;
       };
       overload::Conv k = conv(ConvKind::Ptr);
-      if (types.isBasic(T.inner, Basic::Void) && !types.isBasic(S.inner, Basic::Void)) {  // [conv.ptr]/2
+      if (types.isBasic(T.inner, Basic::Void) && !types.isBasic(S.inner, Basic::Void) &&
+          types[S.inner].kind != TyKind::Func) {  // [conv.ptr]/2 (S92: of an object pointer type only)
         k.ptr = overload::PtrConv::ToVoid;
         return via(types.ptr(S.c, T.inner), k);
       }
@@ -3185,10 +3311,13 @@ struct Sema {
   // from a class derived from it, or one of the user-defined conversions `user` considers, from
   // any other type, another class included ([over.ics.user]; the subset has no conversion
   // functions); otherwise a standard conversion sequence.
-  bool icsValueWith(bool user, TypeId pt, R r, const overload::Binding* ref, bool& viable, overload::Ics& ics) {
-    TypeId src = afterLvalue(r);
+  bool icsValueWith(bool user, TypeId pt, R r0, const overload::Binding* ref, bool& viable, overload::Ics& ics) {
     ics = overload::Ics();
     viable = false;
+    // S92, [over.over]/1: an argument designating an overload set, resolved for the parameter type
+    R r;
+    if (!ovlSelect(pt, r0, r)) return true;
+    TypeId src = afterLvalue(r);
     if (isClass(pt)) {
       bool derived = src != pt && baseSteps(src, pt);
       if (src != pt && !derived) return user ? userByCtor(types[pt].cls, r, ref, viable, ics) : true;
@@ -3218,10 +3347,15 @@ struct Sema {
   // else (/3), nor does an rvalue reference bind to an expression of a reference-related type
   // ([dcl.init.ref]/5.4.4, /5.4.3); otherwise the sequence converts the expression to the
   // referenced type, for a temporary (/2). A bit-field counts as an lvalue of its type (/4).
-  bool icsRefWith(bool user, bool c, TypeId t, R r, bool rv, bool& viable, overload::Ics& ics) {
-    TypeId s = r.ty;
+  bool icsRefWith(bool user, bool c, TypeId t, R r0, bool rv, bool& viable, overload::Ics& ics) {
     ics = overload::Ics();
     viable = false;
+    // S92, [over.over]/1: an argument designating an overload set, resolved for the parameter type
+    R r;
+    if (!ovlSelect(types.ref(c, t, rv), r0, r)) return true;
+    TypeId s = r.ty;
+    // S92, [dcl.init.ref]/5.1, /5.3.1: a function lvalue binds an lvalue or rvalue reference to its type directly
+    bool fnLvalue = types[s].kind == TyKind::Func && r.lvalue;
     overload::Scs d;
     d.src = s;
     bool direct = true;
@@ -3238,7 +3372,7 @@ struct Sema {
     }
     overload::Binding b{c, t, rv, false, false};
     if (direct) {
-      if (rv ? r.lvalue : !r.lvalue && !c) return true;
+      if (!fnLvalue && (rv ? r.lvalue : !r.lvalue && !c)) return true;
       b.toRvalue = !r.lvalue;
       d.hasRef = true;
       d.ref = b;
@@ -3689,13 +3823,14 @@ struct Sema {
     // [expr.throw]/2: the array-to-pointer conversion of the operand (the subset has no
     // function-to-pointer conversion); the type of the exception object, without top-level
     // cv-qualifiers
-    if (types[r.ty].kind == TyKind::Array) r = rvalue(r);
+    if (types[r.ty].kind == TyKind::Array || types[r.ty].kind == TyKind::Func) r = rvalue(r);   // S92: and function-to-pointer
     TypeId ety = r.ty;
     if (types[ety].kind == TyKind::Func) return err("a throw-expression whose operand is a function is not in the reference yet");
     // [except.throw]/3
     if (!complete(ety)) return err("the exception object would have an incomplete type ([except.throw]/3)");
     if (isAbstract(ety)) return err("the exception object would have an abstract class type ([except.throw]/3)");
-    if (types[ety].kind == TyKind::Ptr && !types.isBasic(types[ety].inner, Basic::Void) && !complete(types[ety].inner))
+    if (types[ety].kind == TyKind::Ptr && !types.isBasic(types[ety].inner, Basic::Void) && types[types[ety].inner].kind != TyKind::Func &&
+        !complete(types[ety].inner))
       return err("the exception object would be a pointer to an incomplete type ([except.throw]/3)");
     // [except.throw]/5: copy-initialization of the exception object's class from an lvalue of the
     // class, const, in a context unrelated to it is well-formed; and its destructor is potentially
@@ -3792,6 +3927,8 @@ struct Sema {
   // Standard conversion of an expression to a type, as in copy-initialization
   // ([dcl.init.general]/15, [conv]); for a class only the copy of an object of the class.
   bool convertStd(TypeId to, R r, u32& out) {
+    // S92, [over.over]/1: an argument designating an overload set, resolved for the target type
+    if (!resolveOvl(to, r)) return false;
     R p = rvalue(r);
     // [dcl.init.general]/15: std::nullptr_t becomes bool only in a direct-initialization
     if (types.isBasic(to, Basic::Bool) && types.isBasic(p.ty, Basic::NullptrT))
@@ -4509,6 +4646,17 @@ struct Sema {
     bool rv = types.isRvalueRef(ref);
     TypeId to = types[ref].inner;
     temp = NONE;
+    // S92, [over.over]/1: an overload set resolved for the reference type
+    if (!resolveOvl(ref, r)) return false;
+    // S92, [dcl.init.ref]/5.1, /5.3.1: a reference to a function type binds a function lvalue of that type directly, holding the
+    // pointer to the function; nothing else (bindRefWith in Elab.lean)
+    if (types[to].kind == TyKind::Func) {
+      if (r.lvalue && r.ty == to) {
+        out = r.e;
+        return true;
+      }
+      return err("a reference to a function type binds only a function lvalue of that type ([dcl.init.ref]/5)");
+    }
     if (!refOperand(c, to, rv, r)) return false;
     // reference-compatible ([dcl.init.ref]/4): a pointer to the type converts to a pointer to the
     // referenced type by a qualification conversion ([conv.qual]), the same type with at least the
@@ -4651,6 +4799,10 @@ struct Sema {
     bool lp = isPtr(l.ty), rp = isPtr(r.ty);
     bool lb = types[l.ty].kind == TyKind::Basic, rb = types[r.ty].kind == TyKind::Basic;
     bool plus = op == Str("+"), minus = op == Str("-");
+    // S92, [expr.add]/1, /2: no arithmetic on a pointer to function
+    bool lf = lp && types[types[l.ty].inner].kind == TyKind::Func, rf = rp && types[types[r.ty].inner].kind == TyKind::Func;
+    if ((plus || minus) && (lf || rf))
+      return err("a pointer to function is no pointer to a completely-defined object type, the operand of additive arithmetic ([expr.add]/1, /2)");
     auto ptrAdd = [&](R p, R i, bool sub) {
       Basic ib = basicOf(i.ty);
       Basic pi = promote(t, ib);
@@ -4696,7 +4848,7 @@ struct Sema {
         u32 de = upcast(d.ty, n, d.e);
         return rUp ? ptrCmpNull(l.e, de) : ptrCmpNull(de, r.e);
       }
-      if (types[l.ty].inner != types[r.ty].inner && toVoid && isCmp) return ptrCmpNull(l.e, r.e);
+      if (types[l.ty].inner != types[r.ty].inner && toVoid && isCmp && !lf && !rf) return ptrCmpNull(l.e, r.e);
       // [expr.type]/4.6: similar pointer types have a composite pointer type, cv-combined ([conv.qual]/3)
       if (types[l.ty].inner != types[r.ty].inner && isCmp && overload::similar(types, types[l.ty].inner, types[r.ty].inner))
         return err("the composite pointer type of similar pointer types is not in the reference yet");
@@ -4765,6 +4917,8 @@ struct Sema {
     if (!r.lvalue) return err("the left operand is not an lvalue");
     if (r.c) return err("assignment to a const object");
     if (isArray(r.ty)) return err("an array is not assignable");
+    // S92, [basic.lval]/10: a function lvalue is no modifiable lvalue
+    if (types[r.ty].kind == TyKind::Func) return err("a function lvalue is not a modifiable lvalue ([basic.lval]/10)");
     return true;
   }
 
@@ -4832,6 +4986,41 @@ struct Sema {
   // either way the member is its entity, bound at its point of declaration (dataEntity, anonEntity).
   // It is reached through the base class subobjects the log gives (toBase), with its access checked
   // as designated in `desig`. Mirrors memberAccess in Elab.lean.
+  // S92 (Env.staticFnDesig): `C::f` designating member functions, not called: 0, not member functions; 1, the one static member
+  // function's lvalue in `out`; 2, an error (a non-static one, a set of them, deleted, inaccessible).
+  int staticFnDesig(const MemberFound& mf, ClassId desig, R& out) {
+    if (!mf.method()) return 0;
+    Vec<Cand> ms;
+    bool ok = candidates(mf.decl, foundIds.p + mf.setFrom, mf.setN, mf.f.homesN ? &mf.f.home(0) : (const lookup::HomeRec*)nullptr,
+                         mf.f.homesN, ms);
+    int r = 2;
+    if (!ok) err("the class is incomplete here");
+    else if (ms.n != 1) err("the address of an overload set of member functions is not in the reference yet");
+    else if (!ms[0].m.isStatic)
+      err("a pointer to member function, or a non-static member function named without an object other than to call it, is not in the reference yet");
+    else if (!memberOkIn(ms[0].homesFrom, ms[0].homesN, desig, ClassId{})) err("the member is private or protected");
+    else if (ms[0].m.deleted) err(withReason("the member function is deleted", ms[0].m.delHas, ms[0].m.delFrom, ms[0].m.delN));
+    else if (ms[0].m.retConst) err("a function type with a const-qualified return type is not in the reference yet");
+    else {
+      u32 e = mk(TK::FnAddr);
+      prog.exprs[e].fn = ms[0].m.fn;
+      out = R{e, types.func(ms[0].m.ret, methodParams.p + ms[0].m.paramsFrom, ms[0].m.paramsN, false), true, false, false};
+      r = 1;
+    }
+    free(ms.p);
+    return r;
+  }
+  // S92: whether the member functions `mf` names are all static (the candidates of a call would be).
+  bool allStatic(const MemberFound& mf) {
+    if (!mf.method()) return false;
+    Vec<Cand> ms;
+    bool ok = candidates(mf.decl, foundIds.p + mf.setFrom, mf.setN, mf.f.homesN ? &mf.f.home(0) : (const lookup::HomeRec*)nullptr,
+                         mf.f.homesN, ms);
+    bool all = ok && ms.n > 0;
+    for (u32 i = 0; all && i < ms.n; i++) all = ms[i].m.isStatic;
+    free(ms.p);
+    return all;
+  }
   bool memberAccess(R obj, Str n, R& out, ClassId desig = ClassId{}) {
     if (!isClass(obj.ty)) return err("the operand of '.' or '->' does not have class type");
     ClassId cls = types[obj.ty].cls;
@@ -4848,6 +5037,12 @@ struct Sema {
     bool isStatic;
     if (!staticMember(mf, desig, isStatic, out)) return false;
     if (isStatic) {
+      out.e = bin(TK::Comma, discard(obj), out.e);
+      return true;
+    }
+    // S92, [expr.ref]/7: naming a static member function, an lvalue of its function type, the object expression discarded
+    if (allStatic(mf)) {
+      if (staticFnDesig(mf, desig, out) != 1) return false;
       out.e = bin(TK::Comma, discard(obj), out.e);
       return true;
     }
@@ -4984,7 +5179,7 @@ struct Sema {
       TypeId to = types[ty].inner;
       bool rc = types[ty].c;
       u32 ld = typed(un(TK::Load, e), types.ptr(rc, to));
-      out = R{un(TK::RefGlv, ld), to, true, rc, false};
+      out = R{refDesig(to, ld), to, true, rc, false};
       return true;
     }
     // the qualification is the union of the object's and the member's
@@ -5026,7 +5221,7 @@ struct Sema {
     for (u32 i = 0; i < argsN; i++) {
       R r{};
       u32 a = ast.args[argsFrom + i];
-      if (ast.exprs[a].kind != EKind::Braced && !expr(a, r)) return done(false);
+      if (ast.exprs[a].kind != EKind::Braced && !exprArg(a, r)) return done(false);
       rs.push(r);
     }
     // [over.match.funcs.general]/4: the implicit object parameter of a static member function, and
@@ -5290,6 +5485,15 @@ struct Sema {
     bool found;
     if (!memberLookup(desig, n, mf, found)) return false;
     if (!found) return err(noMember(desig));
+    // S92: a data member of pointer to function or reference to function type, called through
+    if (mf.hasEnt && !mf.ent.method) {
+      const Type& vt = types[mf.ent.ty];
+      if ((vt.kind == TyKind::Ptr || vt.kind == TyKind::Ref) && types[vt.inner].kind == TyKind::Func) {
+        R rf;
+        if (!memberAccess(obj, n, rf, qualified ? desig : ClassId{})) return false;
+        return callThrough(rf, argsFrom, argsN, out);
+      }
+    }
     Vec<Cand> ms;
     if (!candidates(mf.decl, foundIds.p + mf.setFrom, mf.setN, mf.f.homesN ? &mf.f.home(0) : (const lookup::HomeRec*)nullptr,
                     mf.f.homesN, ms)) {
@@ -5439,11 +5643,20 @@ struct Sema {
           out = R{e, v->ty, true, v->c, false};
           // [expr.type]/1: the expression has the referenced type and designates the referent
           if (types[v->ty].kind == TyKind::Ref)
-            out = R{un(TK::RefGlv, typed(un(TK::Load, e), types.ptr(types[v->ty].c, types[v->ty].inner))),
+            out = R{refDesig(types[v->ty].inner, typed(un(TK::Load, e), types.ptr(types[v->ty].c, types[v->ty].inner))),
                     types[v->ty].inner, true, types[v->ty].c, false};
           return true;
         }
-        if (foundFunction(x.ref)) return err("naming a function other than to call it is not in the reference yet");
+        // S92, [expr.prim.id.unqual]/3: a name of a function that is not a member, an lvalue of its function type; of two or
+        // more, with no target, ill-formed ([over.over]/2, /5)
+        if (foundFunction(x.ref)) {
+          Vec<u32> fs;
+          fnsNamed(x.ref, fs);
+          u32 n = fs.n, f0 = n ? fs[0] : NONE;
+          free(fs.p);
+          if (n == 1) return fnDesignator(f0, out);
+          if (n >= 2) return err("the overload set is named with no target type, and more than one function is selected ([over.over]/2, /5)");
+        }
         return err("name was not declared");
       }
       case EKind::Qual: {
@@ -5486,6 +5699,16 @@ struct Sema {
           if (!found) return err(noMember(nn));
           // for a static member it is a pointer to the variable
           if (pm.hasEnt && pm.ent.global) ptrToMember = false;
+          // S92: for a static member function, a pointer to the function ([expr.unary.op]/3)
+          if (pm.method()) {
+            R fr;
+            int k = staticFnDesig(pm, nn, fr);
+            if (k == 2) return false;
+            if (k == 1) {
+              out = addrOfFn(fr);
+              return true;
+            }
+          }
         }
         if (ptrToMember) {
           const VarInfo& v = pm.ent;
@@ -5549,6 +5772,11 @@ struct Sema {
         if (op == Str("*")) {
           r = rvalue(r);
           if (!isPtr(r.ty)) return err("indirection requires a pointer");
+          // S92, [expr.unary.op]/1: through a pointer to function, the function lvalue, the same pointer in the tree
+          if (types[types[r.ty].inner].kind == TyKind::Func) {
+            out = R{r.e, types[r.ty].inner, true, false, false};
+            return true;
+          }
           if (types.isBasic(types[r.ty].inner, Basic::Void)) return err("cannot dereference a pointer to void");
           out = R{un(TK::Deref, r.e), types[r.ty].inner, true, types[r.ty].c, false};
           return true;
@@ -5556,6 +5784,11 @@ struct Sema {
         if (op == Str("&")) {
           if (ptrToMember) {
             out = r;
+            return true;
+          }
+          // S92, [expr.unary.op]/3: of a function lvalue, a pointer to the function
+          if (types[r.ty].kind == TyKind::Func && r.lvalue) {
+            out = addrOfFn(r);
             return true;
           }
           if (r.xv) return err("cannot take the address of an xvalue ([expr.unary.op]/3: the operand of '&' shall be an lvalue)");
@@ -5673,7 +5906,8 @@ struct Sema {
           out.bit = l.bit;
           return true;
         }
-        if (!expr(x.b, r)) return false;
+        // S92: the left side is the target of a right operand designating an overload set ([over.over]/1)
+        if (!(x.op == Str("=") ? exprFor(l.ty, x.b, r) : expr(x.b, r))) return false;
         if (x.op == Str("=")) {
           u32 v;
           if (!convertTo(l.ty, r, v)) return false;
@@ -5723,7 +5957,8 @@ struct Sema {
           }
           if (ta || tb) {
             R o = ta ? b : a;
-            o.e = node(o.lvalue || o.xv, a.e, b.e);
+            // S92: a function lvalue is the pointer in the tree, evaluated as a prvalue
+            o.e = node((o.lvalue || o.xv) && types[o.ty].kind != TyKind::Func, a.e, b.e);
             o.zeroLit = false;
             out = o;
             return true;
@@ -5760,6 +5995,11 @@ struct Sema {
         // [expr.cond]/5: lvalues of the same type give an lvalue, and xvalues of the same non-class type an
         // xvalue ("glvalues of the same value category and the same type", before S43 a prvalue, a bug); /4.1,
         // /4.2: when only one is const, only the other converts to a reference to it
+        // S92, [expr.cond]/5: two function lvalues of one type give a function lvalue, the pointer the operand evaluated gives
+        if (types[a.ty].kind == TyKind::Func && a.lvalue && b.lvalue && a.ty == b.ty) {
+          out = R{node(false, a.e, b.e), a.ty, true, false, false};
+          return true;
+        }
         if (condGlvalue(isClass(a.ty), a, b)) {
           out = R{node(true, a.e, b.e), a.ty, a.lvalue, a.c || b.c, false};
           out.xv = a.xv;
@@ -5976,6 +6216,22 @@ struct Sema {
             fromFound = true;
           }
         }
+        // S92, [over.match.call.general]/2: the address of an overload set as the postfix-expression: with one function and as
+        // many arguments as parameters the call through the pointer, otherwise a stop
+        if (f.kind == EKind::Unary && f.op == Str("&") && ast.exprs[f.a].kind == EKind::Ident) {
+          Vec<u32> fs;
+          fnsNamed(ast.exprs[f.a].ref, fs);
+          u32 n = fs.n, f0 = n ? fs[0] : NONE;
+          free(fs.p);
+          if (n == 1) {
+            if (funs[f0].params.n != x.argsN)
+              return err("a call of the address of a function with default arguments for the missing arguments ([over.match.call.general]/2) is not in the reference yet");
+            R fr;
+            if (!fnDesignator(f0, fr)) return false;
+            return callThrough(addrOfFn(fr), x.argsFrom, x.argsN, out);
+          }
+          if (n >= 2) return err("a call of the address of an overload set ([over.match.call.general]/2) is not in the reference yet");
+        }
         if (mcls.v != NONE) {
           Vec<Cand> ms;
           bool ok = fromFound ? candidates(mcls, mset, msetN, mf.f.homesN ? &mf.f.home(0) : (const lookup::HomeRec*)nullptr, mf.f.homesN, ms)
@@ -6001,10 +6257,26 @@ struct Sema {
           R obj;
           return object(f.a, f.boolean, obj) && accessCall(obj, f.member, x.argsFrom, x.argsN, out, types[f.ty].cls);
         }
-        if (f.kind != EKind::Ident) return err("a call of something other than a named function is not in the reference yet");
+        // S92: any other postfix-expression, of function type or function pointer type ([expr.call]/1)
+        if (f.kind != EKind::Ident) {
+          R rf;
+          if (!expr(x.a, rf)) return false;
+          TypeId pt = rvalue(rf).ty;
+          if (types[pt].kind == TyKind::Ptr && types[types[pt].inner].kind == TyKind::Func) return callThrough(rf, x.argsFrom, x.argsN, out);
+          return err("a call of something other than a named function or a pointer to function is not in the reference yet");
+        }
         if (ambiguousRef(f.ref)) return ambiguousRefErr(f.op);
         VarInfo v;
-        if (bound(f.ref, v)) return err("the called name is not a function");
+        if (bound(f.ref, v)) {
+          // S92: a variable of pointer to function or reference to function type
+          const Type& vt = types[v.ty];
+          if ((vt.kind == TyKind::Ptr || vt.kind == TyKind::Ref) && types[vt.inner].kind == TyKind::Func) {
+            R rf;
+            if (!expr(x.a, rf)) return false;
+            return callThrough(rf, x.argsFrom, x.argsN, out);
+          }
+          return err("the called name is not a function");
+        }
         return callFree(f.ref, f.op, x.argsFrom, x.argsN, out);
       }
       // [expr.typeid]/6, /7: the type-id's type, a reference's referenced type, cv-unqualified
@@ -6083,8 +6355,9 @@ struct Sema {
       }
       case EKind::Cast: {
         R r;
-        // [basic.lval]/9: the result of a cast to a class type is a prvalue of it
-        if (!checkTy(x.ty) || !prvalueOk(x.ty) || !expr(x.a, r)) return false;
+        // [basic.lval]/9: the result of a cast to a class type is a prvalue of it; S92: the type the target of an operand
+        // designating an overload set ([over.over]/1)
+        if (!checkTy(x.ty) || !prvalueOk(x.ty) || !exprFor(x.ty, x.a, r)) return false;
         // [expr.cast]/4, [expr.type.conv]/2: in C-style or functional notation, a conversion that casts away
         // constness is not a static_cast ([expr.static.cast]/1) but one of the other interpretations; one that
         // does not is elaborated as a static_cast is
@@ -6210,6 +6483,8 @@ struct Sema {
                                            : "the class is incomplete here");
         if (!staticMember(mf, desig, found, out)) return false;
         if (found) return true;
+        // S92: static member functions not called, an lvalue of the one function's type (staticFnDesig)
+        if (allStatic(mf)) return staticFnDesig(mf, desig, out) == 1;
         // [expr.prim.id.general]/2: in a member function of X, with C X or a base class of X,
         // `C::m` is (*this).C::m
         if (hasThis && reaches(thisCls, desig)) {
@@ -6240,6 +6515,9 @@ struct Sema {
         // until the end of its initializer ([dcl.array])
         if (incomplete.v != NONE && prog.exprs[r.e].kind == TK::Var && prog.exprs[r.e].obj.var == incomplete)
           return err("sizeof applied to an array whose bound is not known yet");
+        // S92, [expr.sizeof]/1: not to an expression of function type
+        if (types[types[r.ty].kind == TyKind::Ref ? types[r.ty].inner : r.ty].kind == TyKind::Func)
+          return err("sizeof applied to an expression of function type ([expr.sizeof]/1)");
         if (!complete(types[r.ty].kind == TyKind::Ref ? types[r.ty].inner : r.ty))
           return err("sizeof applied to an incomplete type");
         // [expr.sizeof]/1: nor to a glvalue that designates a bit-field
@@ -6278,7 +6556,9 @@ struct Sema {
     CLoc arr;
     u32 idx = 0, bound = 0;
     bool single = false;
+    lookup::FunId fn{};   // S92 (CPtr.fn): `null` false and this set, the pointer to the function; `arr` unused
   };
+  static bool isFnC(const CPtr& p) { return !p.null && p.fn.v != NONE; }
   enum class CK : u8 { Int, Ptr, MemPtr };
   struct CVal {
     CK k = CK::Int;
@@ -6406,7 +6686,7 @@ struct Sema {
     return true;
   }
   static bool ptrTarget(const CPtr& p, CLoc& out) {
-    if (p.null || p.idx >= p.bound) return false;
+    if (p.null || isFnC(p) || p.idx >= p.bound) return false;
     out = p.arr;
     if (!p.single) out.path = out.path.with(p.idx);
     return !out.path.overflow;
@@ -6416,6 +6696,7 @@ struct Sema {
     if (huge) return false;
     out = p;
     if (p.null) return j == 0;
+    if (isFnC(p)) return false;   // S92: no arithmetic on a pointer to function
     long long k = static_cast<long long>(p.idx) + j;
     if (k < 0 || k > static_cast<long long>(p.bound)) return false;
     out.idx = static_cast<u32>(k);
@@ -6433,7 +6714,7 @@ struct Sema {
     return true;
   }
   bool ptrOffset(const CPtr& p, u64& off, u64& size) const {
-    if (p.null) return false;
+    if (p.null || isFnC(p)) return false;
     TypeId rt;
     if (!rootTy(p.arr.root, rt)) return false;
     u64 base = prog.layouts.offsetOf(t, types, rt, p.arr.path.p, p.arr.path.n);
@@ -6467,6 +6748,8 @@ struct Sema {
   PtrOrd cmpPtr(const CPtr& p, const CPtr& q) const {
     if (p.null && q.null) return PtrOrd::Eq;
     if (p.null || q.null) return PtrOrd::Ne;
+    // S92, [expr.eq]/4, [expr.rel]/5: pointers to functions, equal iff to one function
+    if (isFnC(p) || isFnC(q)) return isFnC(p) && isFnC(q) && p.fn == q.fn ? PtrOrd::Eq : PtrOrd::Ne;
     const CRoot& a = p.arr.root;
     const CRoot& b = q.arr.root;
     // S54: two string literal objects of one evaluation of a string-literal are one; of two, [expr.const.core]/2's bullet on
@@ -6652,6 +6935,12 @@ struct Sema {
     switch (x.kind) {
       case TK::NullPtr:
         out = CPtr{};
+        return true;
+      // S92: the pointer to a function, a constant ([expr.const.const]/2)
+      case TK::FnAddr:
+        out = CPtr{};
+        out.null = false;
+        out.fn = x.fn;
         return true;
       case TK::Zero:
         if (types[static_cast<TypeId>(x.value)].kind != TyKind::Ptr) return false;
@@ -9870,7 +10159,7 @@ struct Sema {
   }
   // a constant pointer value constexpr-representable at namespace scope ([expr.const.init]/2, /3): null, or to or
   // past an object with static storage duration (staticPtr in constInit)
-  static bool staticPtr(const CPtr& p) { return p.null || p.arr.root.isStatic; }
+  static bool staticPtr(const CPtr& p) { return p.null || isFnC(p) || p.arr.root.isStatic; }   // S92: [expr.const.init]/2
   bool constInit(u32 e, u32 fuel) const {
     if (fuel == 0) return false;
     const TExpr& x = prog.exprs[e];
@@ -9936,7 +10225,7 @@ struct Sema {
   u32 placeOf(const TExpr& x) const { return x.kind == TK::NewArray ? prog.newArrs[static_cast<u32>(x.value)].place : NONE; }
   void kidsOf(u32 e, Vec<u32>& out) const {
     const TExpr& x = prog.exprs[e];
-    if (x.kind == TK::Call || x.kind == TK::MCall || x.kind == TK::Ctor || x.kind == TK::Inherit || x.kind == TK::AllocCall)
+    if (hasArgList(x.kind))
       for (u32 i = 0; i < x.argsN; i++) out.push(prog.args[x.argsFrom + i]);
     if (x.kind == TK::Build)
       for (u32 i = 0; i < x.argsN; i++) out.push(prog.inits[x.argsFrom + i].e);
@@ -10135,6 +10424,8 @@ struct Sema {
     switch (x.kind) {
       // [expr.const.core]/2: the invocation of a function (callWhy, S51), a virtual call by its possible targets
       case TK::Call: case TK::Ctor: case TK::Inherit: return callWhy(x.fn, false);
+      // S92: a call through a pointer, whose function the machine's constant mode finds and checks
+      case TK::CallPtr: return NotConst::ConstexprCall;
       case TK::MCall: return callWhy(x.fn, x.vcall != 0);
       // S61: an explicit destructor call and a pseudo-destructor call are the machine's constant mode's
       case TK::DtorCall: case TK::PseudoDtor: return NotConst::ConstexprCall;
@@ -10316,7 +10607,7 @@ struct Sema {
     // for automatic storage duration, every pointer value constant evaluation finds that does not point into a temporary
     // created within the evaluation ([expr.const.init]/2, /3; S50, before only `&x` forms)
     CPtr p;
-    if (automatic && constPtr(e, p) && (p.null || p.arr.root.k != RootK::Temp)) return true;
+    if (automatic && constPtr(e, p) && (p.null || isFnC(p) || p.arr.root.k != RootK::Temp)) return true;
     const TExpr& x = prog.exprs[e];
     switch (x.kind) {
       case TK::Addr: case TK::Decay: return automatic && autoAddr(x.a, fuel - 1);
@@ -10685,6 +10976,7 @@ struct Sema {
     } else {
       r.k = ConstScalar::K::Ptr;
       r.null = c.p.null;
+      r.fn = c.p.fn;
       r.root = c.p.arr.root.k == RootK::Str ? ConstScalar::Root::Str
                : c.p.arr.root.k == RootK::TypeInfo ? ConstScalar::Root::TypeInfo : ConstScalar::Root::Obj;
       r.obj = c.p.arr.root.obj;
@@ -10716,6 +11008,7 @@ struct Sema {
     } else {
       r.k = CK::Ptr;
       r.p.null = c.null;
+      r.p.fn = c.fn;
       r.p.arr.root.k = c.root == ConstScalar::Root::Str ? RootK::Str : c.root == ConstScalar::Root::TypeInfo ? RootK::TypeInfo : RootK::Obj;
       r.p.arr.root.obj = c.obj;
       r.p.arr.root.isStatic = c.isStatic;
@@ -11300,7 +11593,7 @@ struct Sema {
   }
   // CVal.automatic in Elab.lean: a value pointing to or past an object with automatic storage duration, which
   // constant evaluation does not keep (MODEL.md 9.2 [I]).
-  static bool automaticVal(const CVal& v) { return v.k == CK::Ptr && !v.p.null && !v.p.arr.root.isStatic; }
+  static bool automaticVal(const CVal& v) { return v.k == CK::Ptr && !v.p.null && !isFnC(v.p) && !v.p.arr.root.isStatic; }
   // The values of `vals` as the Const of `obj` (a variable, or the temporary `temp`), of type `ty`.
   void keepConst(lookup::VarId id, lookup::TempId temp, TypeId ty, const Vec<CellVal>& vals) {
     Const k{id, 0, false, ty, constCells.n, vals.n};
@@ -11551,6 +11844,12 @@ struct Sema {
       out = mk(TK::NullPtr);
       return true;
     }
+    // S92: a pointer to a function
+    if (isFnC(v.p)) {
+      out = mk(TK::FnAddr);
+      prog.exprs[out].fn = v.p.fn;
+      return true;
+    }
     // the address of a type_info object, as a polymorphic typeid's constant evaluation gives it (S50)
     if (v.p.arr.root.k == RootK::TypeInfo && v.p.arr.path.n == 0 && v.p.single && v.p.idx == 0) {
       u32 ti = mk(TK::TypeInfo);
@@ -11634,7 +11933,7 @@ struct Sema {
     if ((x.kind == TK::Call || x.kind == TK::MCall || x.kind == TK::Ctor || x.kind == TK::Inherited || x.kind == TK::Inherit) &&
         implFun(x.fn) && !(typeInfoEq.v != NONE && x.fn == typeInfoEq))
       return true;
-    if (x.kind == TK::Call || x.kind == TK::MCall || x.kind == TK::Ctor || x.kind == TK::Inherit || x.kind == TK::AllocCall)
+    if (hasArgList(x.kind))
       for (u32 i = 0; i < x.argsN; i++)
         if (callsImpl(prog.args[x.argsFrom + i], fuel - 1)) return true;
     if (x.kind == TK::Build || x.kind == TK::PlacementNew || x.kind == TK::NewObj || x.kind == TK::NewArray)
@@ -11654,7 +11953,7 @@ struct Sema {
     if (e == NONE || fuel == 0) return false;
     const TExpr& x = prog.exprs[e];
     if (x.kind == TK::DynCastRef) return true;
-    if (x.kind == TK::Call || x.kind == TK::MCall || x.kind == TK::Ctor || x.kind == TK::Inherit || x.kind == TK::AllocCall)
+    if (hasArgList(x.kind))
       for (u32 i = 0; i < x.argsN; i++)
         if (refCasts(prog.args[x.argsFrom + i], fuel - 1)) return true;
     if (x.kind == TK::Build || x.kind == TK::PlacementNew || x.kind == TK::NewObj || x.kind == TK::NewArray)
@@ -11709,7 +12008,7 @@ struct Sema {
       u.dyn = true;
       u.star |= x.flag;
     }
-    if (x.kind == TK::Call || x.kind == TK::MCall || x.kind == TK::Ctor || x.kind == TK::Inherit || x.kind == TK::AllocCall)
+    if (hasArgList(x.kind))
       for (u32 i = 0; i < x.argsN; i++) typeidUses(prog.args[x.argsFrom + i], u, fuel - 1);
     if (x.kind == TK::Build || x.kind == TK::PlacementNew || x.kind == TK::NewObj || x.kind == TK::NewArray)
       for (u32 i = 0; i < x.argsN; i++) typeidUses(prog.inits[x.argsFrom + i].e, u, fuel - 1);
@@ -14149,7 +14448,7 @@ struct Sema {
   bool initScalar(TypeId ty, const Path& path, u32 e, bool direct, Vec<TInit>& out) {
     R r;
     u32 v;
-    if (!expr(e, r)) return false;
+    if (!exprFor(ty, e, r)) return false;   // S92, [over.over]/1
     // [dcl.init.list]/3: an enumeration with a fixed underlying type is direct-list-initialized
     // from one integer that converts to that type without narrowing
     const EnumInfo* en = enumOf(ty);
@@ -14270,7 +14569,7 @@ struct Sema {
     for (u32 i = 0; i < m; i++) {
       R r{};
       u32 a = ast.args[argsFrom + i];
-      if (ast.exprs[a].kind != EKind::Braced && !expr(a, r)) {
+      if (ast.exprs[a].kind != EKind::Braced && !exprArg(a, r)) {
         if (rf.n == 0) {
           diag.ok = true;
           err("the called function was not declared");
@@ -15396,8 +15695,42 @@ struct Sema {
     // [expr.call]/7: a parameter is destroyed in the context of the calling function ([class.dtor]/14)
     if (isClass(pt) && !dtorCheck(pt)) return false;
     R r;
-    if (!expr(a, r)) return false;
+    // S92: the parameter is the target of an argument designating an overload set ([over.over]/1)
+    if (!exprFor(pt, a, r)) return false;
     return ref ? bindRef(pt, r, RefUse::Argument, out, unused) : convertTo(pt, r, out) && paramValue(pt, out);
+  }
+  // S92 (callThrough in Elab.lean), [expr.call]/1, /7: a call whose postfix-expression `rf` is a function lvalue or a prvalue of
+  // function pointer type: the arguments copy-initialize the parameters of its function type, as many as there are.
+  bool callThrough(R rf, u32 argsFrom, u32 m, R& out) {
+    R p = rvalue(rf);
+    if (types[p.ty].kind != TyKind::Ptr || types[types[p.ty].inner].kind != TyKind::Func)
+      return err("the postfix-expression of a call has neither function type nor function pointer type ([expr.call]/1)");
+    TypeId ft = types[p.ty].inner;
+    const Type F = types[ft];
+    if (m != F.psN) return err("a call through a pointer to function with another number of arguments than parameters ([expr.call]/7, [dcl.fct.default]/3)");
+    TypeId ret = F.inner;
+    if (isClass(ret) && !complete(ret)) return err("the call returns an incomplete class type");
+    for (u32 k = 0; k < F.psN; k++)
+      if (isAbstract(types.param(ft, k))) return err("a call with a parameter of abstract class type");
+    if (isAbstract(ret)) return err("a prvalue of abstract class type");
+    Vec<u32> vs;
+    for (u32 k = 0; k < m; k++) {
+      u32 v;
+      if (!arg(types.param(ft, k), ast.args[argsFrom + k], v)) {
+        free(vs.p);
+        return false;
+      }
+      vs.push(v);
+    }
+    u32 e = mk(TK::CallPtr);
+    prog.exprs[e].a = p.e;
+    prog.exprs[e].value = ft;
+    prog.exprs[e].argsFrom = prog.args.n;
+    prog.exprs[e].argsN = vs.n;
+    for (u32 k = 0; k < vs.n; k++) prog.args.push(vs[k]);
+    free(vs.p);
+    out = callResult(types, ret, false, e, types[ret].kind == TyKind::Ref ? un(TK::RefGlv, e) : NONE);
+    return true;
   }
 
   // Initialize the object at `path` from clause `i` on, in a list in which braces may be
@@ -15946,10 +16279,11 @@ struct Sema {
     bool good;
     if (!in.isList) {
       R r;
-      good = expr(in.e, r) && bind(r, false);
+      // S92: the reference is the target of an initializer designating an overload set ([over.over]/1)
+      good = exprFor(ty, in.e, r) && bind(r, false);
     } else if (singleExpr(in)) {
       R r;
-      if (!expr(ast.inits[kids(in)[0]].e, r)) return false;
+      if (!(d.paren ? exprFor(ty, ast.inits[kids(in)[0]].e, r) : expr(ast.inits[kids(in)[0]].e, r))) return false;
       // [dcl.init.list]/3.9: from the one element if the referenced type is reference-related to its type, otherwise
       // /3.10 (before S43 always from the element, `const S& r{1};` for an aggregate `S` called ill-formed, a bug)
       good = d.paren || refRelated(to, r.ty) ? bind(r, !d.paren) : listPr();
@@ -15977,7 +16311,8 @@ struct Sema {
     if (!in.isList && !isArray(ty)) {
       R r;
       u32 v;
-      if (!expr(in.e, r) || !convertTo(ty, r, v)) return false;
+      // S92: the object is the target of an initializer designating an overload set ([over.over]/1)
+      if (!exprFor(ty, in.e, r) || !convertTo(ty, r, v)) return false;
       out.push(at(Path(), v));
       return true;
     }
@@ -16071,7 +16406,7 @@ struct Sema {
     if (!singleExpr(in)) return err("a scalar is initialized from one expression");
     R r;
     u32 v;
-    if (!expr(ast.inits[kids(in)[0]].e, r) || !convertDirect(ty, r, v)) return false;
+    if (!exprFor(ty, ast.inits[kids(in)[0]].e, r) || !convertDirect(ty, r, v)) return false;   // S92, [over.over]/1
     out.push(at(Path(), v));
     return true;
   }
@@ -17339,7 +17674,8 @@ struct Sema {
             if (bindsTemp(retTy, v)) return err("a return statement binds a reference to a temporary");
           }
         } else {
-          if (!expr(x.e, r)) return false;
+          // S92: the return value is the target of an operand designating an overload set ([over.over]/1)
+          if (!exprFor(retTy, x.e, r)) return false;
           moveEligible(rx, r);
           if (!ref && !dtorCheck(retTy)) return false;   // [stmt.return]/3
           if (ref ? !bindRef(retTy, r, RefUse::Returned, v, unused) : !convertTo(retTy, r, v)) return false;
@@ -17454,7 +17790,8 @@ struct Sema {
           good = err(isRef ? "the exception-declaration of a handler denotes a reference to an incomplete type ([except.handle]/1)"
                            : "the exception-declaration of a handler denotes an incomplete type ([except.handle]/1)");
         if (good && isAbstract(t)) good = err("the exception-declaration of a handler denotes an abstract class type ([except.handle]/1)");
-        if (good && types[t].kind == TyKind::Ptr && !types.isBasic(types[t].inner, Basic::Void) && !complete(types[t].inner))
+        if (good && types[t].kind == TyKind::Ptr && !types.isBasic(types[t].inner, Basic::Void) &&
+            types[types[t].inner].kind != TyKind::Func && !complete(types[t].inner))   // S92: a pointer to function is none
           good = err("the exception-declaration of a handler denotes a pointer to an incomplete type ([except.handle]/1)");
         // its variable, a block variable of the handler's block scope: one that a declaration names, or
         // an unnamed object ([except.handle]/15, MODEL.md 3)
@@ -18164,7 +18501,7 @@ struct Sema {
       case TK::Comma: return odrUses(x.a, id, 2, fuel - 1) || odrUses(x.b, id, mode, fuel - 1);
       default: break;
     }
-    if (x.kind == TK::Call || x.kind == TK::MCall || x.kind == TK::Ctor || x.kind == TK::Inherit || x.kind == TK::AllocCall)
+    if (hasArgList(x.kind))
       for (u32 i = 0; i < x.argsN; i++)
         if (odrUses(prog.args[x.argsFrom + i], id, 0, fuel - 1)) return true;
     if (x.kind == TK::Build || x.kind == TK::PlacementNew || x.kind == TK::NewObj || x.kind == TK::NewArray)
@@ -18311,7 +18648,7 @@ struct Sema {
       case TK::PtrCmp: case TK::MemPtrCmp:
       // [expr.call]/8: indeterminately sequenced initializations of the parameters (S67: also of an allocation or
       // deallocation function's called by its operator-function-id)
-      case TK::Call: case TK::MCall: case TK::Ctor: case TK::AllocCall:
+      case TK::Call: case TK::MCall: case TK::Ctor: case TK::AllocCall: case TK::CallPtr:
       // [class.inhctor.init]/1: a single function call
       case TK::Inherit:
       // [over.match.oper]/2: the operands of an operator function called in operator notation, unsequenced
@@ -18331,7 +18668,7 @@ struct Sema {
     if ((x.kind == TK::NewObj || x.kind == TK::NewArray) && x.seq == Seq::Unset &&
         (x.a != NONE) + (x.kind == TK::NewArray && x.b != NONE) + (x.c != NONE) + (placeOf(x) != NONE) >= 2)
       x.seq = o;
-    if (x.kind == TK::Call || x.kind == TK::MCall || x.kind == TK::Ctor || x.kind == TK::Inherit || x.kind == TK::AllocCall)
+    if (hasArgList(x.kind))
       for (u32 i = 0; i < x.argsN; i++) seqExpr(prog.args[x.argsFrom + i], o, fuel - 1);
     if (x.kind == TK::Build || x.kind == TK::PlacementNew || x.kind == TK::NewObj || x.kind == TK::NewArray)
       for (u32 i = 0; i < x.argsN; i++) seqExpr(prog.inits[x.argsFrom + i].e, o, fuel - 1);
@@ -18431,6 +18768,12 @@ struct Sema {
       out.push(x.fn);
     } else if (x.kind == TK::DtorCall) {
       out.push(x.fn);
+    } else if (x.kind == TK::FnAddr) {
+      // S92: a function named other than to call it is odr-used ([basic.def.odr]/4, /8)
+      out.push(x.fn);
+    } else if (x.kind == TK::CallPtr) {
+      // S92: the destructors of the parameters of its function type ([expr.call]/7)
+      for (u32 k = 0; k < types[TypeId(x.value)].psN; k++) dtorOfTy(types.param(TypeId(x.value), k), out);
     }
     Vec<u32> ks;
     kidsOf(e, ks);

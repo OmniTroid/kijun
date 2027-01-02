@@ -280,8 +280,14 @@ def rvalueRule (a b : Scs) : Bool :=
   | some x, some y => !x.implicitObject && !y.implicitObject && x.rvalueRef && x.toRvalue && !y.rvalueRef
   | _, _ => false
 
-/-- /3.2.4 compares bindings to an lvalue of function type, which the subset has none of. -/
-def functionRule (_ _ : Scs) : Bool := false
+/-- /3.2.4 (S92): both include reference bindings, `a` binds an lvalue reference to an lvalue of function type and `b` an
+rvalue reference to one (the bound type a function type, an lvalue, [dcl.init.ref]/5.1, /5.3.1). -/
+def functionRule (a b : Scs) : Bool :=
+  match a.ref, b.ref with
+  | some x, some y =>
+    (match x.ty, y.ty with | .func .., .func .. => true | _, _ => false) &&
+      !x.rvalueRef && !x.toRvalue && y.rvalueRef && !y.toRvalue
+  | _, _ => false
 
 /-- /3.2.5: the sequences differ only in their qualification conversion and yield similar types
 `T1` and `T2`, not the same, with `const T2` reference-compatible with `T1` ([dcl.init.ref]/4: a

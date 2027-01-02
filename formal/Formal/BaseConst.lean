@@ -81,6 +81,7 @@ theorem upcast_target (consts : Consts) (L : Layouts) (cls : Lookup.ClassId) (n 
     consts.upcast L cls n p = consts.ptrTo L { loc with path := upcastPath L rt cls loc.path n } := by
   cases p with
   | null => simp [CPtr.target] at hp
+  | fn _ => simp [CPtr.target] at hp
   | elem a i m s =>
     simp [Consts.upcast, hp, hrt, hcls]
 
@@ -93,6 +94,7 @@ theorem upcast_other_type (consts : Consts) (L : Layouts) (cls : Lookup.ClassId)
     (hcls : L.typeAt rt loc.path ≠ .classT cls) : consts.upcast L cls n p = none := by
   cases p with
   | null => simp [CPtr.target] at hp
+  | fn _ => simp [CPtr.target] at hp
   | elem a i m s =>
     simp [Consts.upcast, hp, hrt, hcls]
 
@@ -101,6 +103,7 @@ theorem downcast_not_suffix (consts : Consts) (L : Layouts) (cls : Lookup.ClassI
     consts.downcast L cls n p = none := by
   cases p with
   | null => simp [CPtr.target] at hp
+  | fn _ => simp [CPtr.target] at hp
   | elem a i m s =>
     cases hr : consts.rootTy loc.root <;> simp [Consts.downcast, hp, hr, h]
 
