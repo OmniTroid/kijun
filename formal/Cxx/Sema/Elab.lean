@@ -10347,16 +10347,18 @@ def copyCtorDef (senv : MemberInfo → ClassId → Env) (info : ClassInfo) (abst
   let (env, pid) := env.declareVar (.param c.fn 0)
   let pc := match c.params with | [Ty.ref k _ _] => k | _ => true
   let src : TExpr := .refGlv (.load (.ptr pc cty) (.var (.var pid) false))
-  let rec copyElem (cenv : Env) (fuel : Nat) (t : Ty) (x : TExpr) (path : List Nat) : Except Err Inits :=
+  -- `sc`: the subobject of the parameter's object is const, for a parameter `const X&` or a const member
+  -- ([basic.type.qualifier]/1), so that its overload resolution is for a const glvalue
+  let rec copyElem (cenv : Env) (fuel : Nat) (t : Ty) (sc : Bool) (x : TExpr) (path : List Nat) : Except Err Inits :=
     match fuel with
     | 0 => err env "objects nested too deeply"
     | fuel + 1 =>
       match t with
       | .ref c rt _ => pure [(path, .load (.ptr c rt) x)]
-      | .classT m => do pure [(path, ← copyFrom cenv m { e := x, ty := t, cat := .lvalue, const := pc } true)]
+      | .classT m => do pure [(path, ← copyFrom cenv m { e := x, ty := t, cat := .lvalue, const := sc } true)]
       | .array _ et n => (List.range n).flatMapM fun i => do
           -- [except.ctor]/3: each element, once copied, is known to be initialized
-          pure ((← copyElem cenv fuel et (.deref (.index et false (.decay t x) (.intLit .long (Int.ofNat i)))) (path ++ [i])) ++
+          pure ((← copyElem cenv fuel et sc (.deref (.index et false (.decay t x) (.intLit .long (Int.ofNat i)))) (path ++ [i])) ++
             env.doneAt (path ++ [i]) et)
       -- S72: an unsigned char member is initialized by the value ([basic.indet]/2)
       | t => pure [(path, carryIf env.target t (.load t x))]
@@ -10364,7 +10366,7 @@ def copyCtorDef (senv : MemberInfo → ClassId → Env) (info : ClassInfo) (abst
   -- one, without its virtual base class subobjects
   let parts ← info.members.zipIdx.mapM fun (m, k) =>
     if m.virt then pure [] else do
-    let is ← copyElem (senv m (match scalarOf m.ty with | .classT id => id | _ => info.id)) 100 m.ty (.member info.id k src) [k]
+    let is ← copyElem (senv m (match scalarOf m.ty with | .classT id => id | _ => info.id)) 100 m.ty (pc || m.const) (.member info.id k src) [k]
     -- [except.ctor]/3: each subobject, once copied, is known to be initialized
     pure ((match m.baseCls.bind env.cls? with
       | some bci => if m.base then asBaseInits bci [k] is else is
@@ -10376,7 +10378,7 @@ def copyCtorDef (senv : MemberInfo → ClassId → Env) (info : ClassInfo) (abst
     let some vci := env.cls? v | err env "internal: a virtual base class"
     let some p := env.view.virtualPath? info.id v | err env "internal: the path to a virtual base class"
     let is ← copyElem (senv { name := "", ty := .classT v, const := false, access := .pub, base := true } v) 100
-      (.classT v) (env.toBase info.id p src) (info.vbasePath v)
+      (.classT v) pc (env.toBase info.id p src) (info.vbasePath v)
     pure (asBaseInits vci (info.vbasePath v) is ++ env.doneAt (info.vbasePath v) (.classT v) false)
   let vinits := if layout.dynamic && !vinit.isEmpty then
       ([], TExpr.setDynamic info.id .started (info.owners ++ info.vowners)) :: vparts
@@ -10823,7 +10825,8 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
   let copyOkFor (pc : Bool) : Except Err Bool := do
     let oks ← pcs.mapM fun m => match scalarOf m.ty with
       | .classT id => do
-        match copyFrom (senv m id) id { e := .intLit .int 0, ty := .classT id, cat := .lvalue, const := pc } true with
+        -- the subobject of the source: a const member is const whatever the parameter ([basic.type.qualifier]/1)
+        match copyFrom (senv m id) id { e := .intLit .int 0, ty := .classT id, cat := .lvalue, const := pc || m.const } true with
         | .ok _ => pure true
         | .error e => if isNotYet e then .error e else pure false
       | _ => pure true

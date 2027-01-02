@@ -6093,7 +6093,9 @@ Constructors (`selectCtor`, `copyFrom`, `classArgs`, `ctorInitsOf` and `elabClas
 - **[D]** A copy constructor that is implicit or defaulted is trivial, and copies
   the cells, when every member's is ([class.copy.ctor]/11); otherwise it copies
   member by member from its parameter, `X&` or `const X&`, calling the members' copy constructors
-  for lvalues of that constness (/15), and each such function is a definition of its own (before
+  for lvalues of that constness, or const for a const member or an array of const elements (/15,
+  [basic.type.qualifier]/1; before S91 the member's own const was ignored, so `S(S&)` copied a `const M`
+  member by `M(M&)` and was not deleted, /10), and each such function is a definition of its own (before
   S8 the defaulted ones of a class shared one, which copied from a const object). It is deleted
   when a member cannot be copied from an lvalue of its type, const for a parameter `const X&`
   (/10), and when it is defaulted with `const X&` where the implicit one would take `X&`

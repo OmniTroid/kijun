@@ -8636,7 +8636,9 @@ struct Sema {
         subBase = mk.base ? mid : ClassId{};
         subDerived = d.id;
         Diag dd;
-        bool ok = attempt([&] { return copyFrom(mid, R{intLit(Basic::Int, 0), types.classT(mid), true, pc, false}, true, v); }, dd);
+        // the subobject of the source: a const member is const whatever the parameter ([basic.type.qualifier]/1)
+        bool sc = pc || mk.c || arrayConst(mk.ty);
+        bool ok = attempt([&] { return copyFrom(mid, R{intLit(Basic::Int, 0), types.classT(mid), true, sc, false}, true, v); }, dd);
         access.n = savedAccess;
         subBase = sb;
         subDerived = sd;
@@ -9557,7 +9559,8 @@ struct Sema {
       subBase = mem(c, k).base ? types[mem(c, k).ty].cls : ClassId{};
       subDerived = d.id;
       u32 from = inits.n;
-      good = copyElem(mem(c, k).ty, m, Path().with(k), inits, pc);
+      // the subobject of the parameter's object is const for `const X&` or a const member ([basic.type.qualifier]/1)
+      good = copyElem(mem(c, k).ty, m, Path().with(k), inits, pc || mem(c, k).c);
       if (good && mem(c, k).base) asBaseInits(*clsOf(mem(c, k).ty), Path().with(k), inits, from);
       // [except.ctor]/3: each subobject, once copied, is known to be initialized
       if (good) memberDone(c, Path(), k, inits);
