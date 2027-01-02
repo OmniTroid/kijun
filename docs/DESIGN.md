@@ -1691,7 +1691,10 @@ Where the work actually stands, and what was deliberately done out of order:
   assignment operators defaulted with the `&` ref-qualifier, the texts of deleted-function-bodies in diagnostics and
   [dcl.fct.def.delete]/4's redefinitions (S89), and rvalue references: the type, reference collapsing, declarators and
   type-ids, binding ([dcl.init.ref]/5), xvalues of calls and of the casts to them, move-eligible local rvalue references and
-  [over.ics.rank]/3.2.3, with user-declared move constructors and move assignment operators stopping (S90), and so is
+  [over.ics.rank]/3.2.3 (S90), and move constructors and move assignment operators, user-declared, defaulted in the class
+  and outside it and deleted, with the implicit move constructor (declared by [class.copy.ctor]/8, deleted by /10 and then
+  ignored by overload resolution, trivial by /12, memberwise from xvalues by /15), /6's and [class.copy.assign]/2's deleted
+  implicit copy members, and the implicit move assignment operator keyed by `X&&` (S91), and so is
   overloading of functions, member functions,
   constructors and assignment operators (S3, S4); templates are not.
 - Step 1 is built for what the subset uses (S6):

@@ -754,15 +754,16 @@ theorem ctorCands_sublist (ci : Elab.ClassInfo) (n : Nat) (ctx : Elab.InitCtx) :
   List.filter_sublist
 
 /-- Without inherited constructors the candidates are S28's: those with `n` parameters, the explicit ones
-not in a copy-initialization. -/
+not in a copy-initialization; S91: and without a defaulted move constructor defined as deleted, which
+[over.match.funcs.general]/9 excludes (none before S91). -/
 theorem ctorCands_no_inherited (ci : Elab.ClassInfo) (n : Nat) (ctx : Elab.InitCtx)
-    (h : ∀ c ∈ ci.ctors, c.inh = none) :
+    (h : ∀ c ∈ ci.ctors, c.inh = none) (hm : ∀ c ∈ ci.ctors, c.move = false) :
     Elab.ctorCands ci n ctx = ci.ctors.zipIdx.filter fun (c, _) => c.params.length == n && (ctx != .copy || !c.explicit) := by
   unfold Elab.ctorCands
   apply List.filter_congr
   intro x hx
   have hc : x.1 ∈ ci.ctors := (List.mem_zipIdx hx).2.2 ▸ List.getElem_mem _
-  simp [h x.1 hc]
+  simp [h x.1 hc, hm x.1 hc]
 
 /-- Without a class for any candidate (no inherited constructor among them), the choice among constructors is
 S28's, by the conversion sequences alone (`Overload.betterCtor` is then `betterFunction`). -/
@@ -788,10 +789,11 @@ theorem chooseCtorOf_none (viable : List (Nat × List Overload.Ics)) :
 /-! ### Using-declarators naming `operator=` (S30) -/
 
 /-- Without a using-declarator naming `operator=` in the class, the candidates of an assignment are S29's: the
-class's own assignment operators, a defaulted move assignment operator defined as deleted excepted, each a
-direct member of the class with its declared access, at its place in `ClassInfo.assigns`. -/
+class's own assignment operators, a defaulted move assignment operator defined as deleted excepted (S91: defaulted, so a
+deleted one the program declares stays), each a direct member of the class with its declared access, at its place in
+`ClassInfo.assigns`. -/
 theorem assignCands_none (ci : Elab.ClassInfo) (h : ci.usingAssigns = []) :
-    Elab.assignCands ci = (ci.assigns.zipIdx.filter fun (a, _) => !(a.move && a.deleted)).map
+    Elab.assignCands ci = (ci.assigns.zipIdx.filter fun (a, _) => !(a.move && a.defaulted && a.deleted)).map
       fun (a, k) => (({ a := a, cls := ci.id, access := a.access } : Elab.AssignCand), k) := by
   unfold Elab.assignCands Elab.ClassInfo.assignSet
   rw [h, List.append_nil, List.zipIdx_map, List.filter_map]

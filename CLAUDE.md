@@ -179,7 +179,8 @@ DESIGN.md, build order).
   of the dynamic type opaque (S85, below); and special member functions defaulted outside their class, with deleted functions that are
   not members (S86, below); and a union's padding after its active member changes and after its aggregate initialization (S87, below); and a union's padding
   after its copy (S88, below); and [basic.def.odr]/12 by odr-use, with defaulted assignment operators with the `&` ref-qualifier
-  (S89, below); and rvalue references, with xvalues and the casts to them (S90, below).
+  (S89, below); and rvalue references, with xvalues and the casts to them (S90, below); and move constructors and move
+  assignment operators, with the implicit move constructor (S91, below).
   `tests/run/run.py` checks each
   program's result against its expectation and against binaries built by the
   compilers.
@@ -2848,11 +2849,59 @@ DESIGN.md, build order).
   `static-cast-rvalue-reference-bit-field` (Clang binds the bit-field itself). docs/UNCLEAR.md: new, [dcl.init.ref]/5.3, /5.4 with
   [class.bit]/3 (CWG3139); rechecked 2027-01-02 (revision 121c, issues up to CWG3270, no change, compilers unchanged): CWG3024,
   [expr.add]/6 (CWG1701), [expr.assign]/2 (P1839), the partly reused and ended-storage entries, S89's two entries, CWG1634 (MODEL.md).
-- Next: first move constructors and move assignment operators (user-declared, defaulted and deleted), with the implicit move
-  constructor ([class.copy.ctor]/8, /10, [class.copy.assign]/4; MODEL.md 14's [I] removed, lifting `later-move-ctor.cpp`,
-  `later-rvalue-ref-move-*.cpp`, `later-rvalue-ref-member-implicit-move*.cpp`), and the `&&`-qualified defaulted assignment
-  operators (the catalogue's `defaulted-assignment-rvalue-ref-qualifier`); `std::move` and forwarding references need templates;
-  then the rest of object representations: pointer arithmetic through `char*` and
+- Move constructors and move assignment operators, with the implicit move constructor (S91, MODEL.md 3 and 14, DESIGN.md step 5).
+  Probes first (Clang 21.1.8, GCC 16.2.0, both tools, 57 programs) found one bug of earlier steps, fixed in its own commit
+  (`f73d0e9`, both tools, since S8): the memberwise copy ignored a const member's constness, so `struct M { M() {} M(M&) {} };
+  struct S { const M m; S() {} }; S b = a;` ran where /7, /10 delete `S(S&)` (copyOkFor, copyCtorDef's copyElem; C++
+  copyOkFor, synthCopyCtor). Step 2 (`95ba36b`, its own commit): the implicitly declared move assignment operator's parameter
+  is `X&&` (`AssignInfo.param`), the schema's `Fun.method` loses `move:Bool` (MODEL.md 3's [D], options considered; make
+  generate), so every log's method keys change in that key only (` move=false` gone, `params=[rref(classN)]` for the implicit
+  move assignment operator), checked line by line. Then: a move constructor is a `CtorInfo` with `move` (one parameter `X&&`
+  or `const X&&`, `moveCtorParams`; C++ `isMoveParams`), a move assignment operator an `AssignInfo` with `move`
+  (`moveAssignParam`); `CtorInfo.defaulted`, `AssignInfo.defaulted` (implicitly declared or defaulted on the first declaration)
+  give [over.match.funcs.general]/9's exclusion of a defaulted move constructor or move assignment operator defined as deleted
+  (`ctorCands`, `assignCands`; C++ `ctorCand`). Both may be defaulted in the class and outside it ([dcl.fct.def.default]/1, /5;
+  `ClassInfo.outMoveDeleted`, `outMoveAssignDeleted`), with the implicitly declared one's type only (/2: `S(const S&&) =
+  default` ill-formed with the rule in the message; catalogue `defaulted-move-const-parameter`, Clang and GCC accept it in the
+  class, 3 probes), deleted with their texts. [class.copy.ctor]/6, [class.copy.assign]/2: a class that declares a move
+  constructor or move assignment operator has its implicit copy constructor and copy assignment operator defined as deleted,
+  the message naming the rule (`implicitCopyCtorDeleted`, `implicitCopyAssignDeleted`; C++ `kCopyCtorMoveDeleted`,
+  `kCopyAssignMoveDeleted` in `withReason`). The implicit move constructor ([class.copy.ctor]/8, /9; `implicitMoveDeclared`,
+  also /4's rule for the move assignment operator, now suppressed by a user-declared move constructor): a function of the table
+  after the implicit copy constructor (MODEL.md 3's [D]: logs gain `ctor cls=K params=[rref(classK)]` and the parameter
+  variables of its definitions, IDs shifting, nothing else, checked over the snapshot), deleted by /10 (`moveOk`: no usable
+  candidate from an xvalue, a deleted defaulted move constructor being none so the copy constructor may be selected; a
+  destructor; a variant member's non-trivial selection, `selectedCtor`; not by an rvalue reference member), trivial by /12
+  (`ClassInfo.trivialMove`, then `inlined`: a copy of the cells, a union's object representation with S88's padding), else
+  defined memberwise from xvalues (`copyCtorDef` with `c.move`, C++ `synthCopyCtor` with `mv`), virtual bases once, odr-used
+  through S89's closure unchanged. S90's stop in `copyFrom` and `ClassInfo.rvRefMember` are gone; MODEL.md 14's [I] that an
+  xvalue is copied by the copy constructor is replaced by these [D]s. [D] (docs/UNCLEAR.md's new [class.copy.ctor]/10,
+  [class.union.anon]/1 entry, candidate Core issue) an anonymous union member's members are the class's variant members
+  ([class.mem.general]/4), so the class's move constructor and move assignment operator are deleted where the anonymous union's
+  own are, not rescued by the fallback to its copy constructor (Clang and GCC agree). Other properties: `Env.literal` ignores
+  move constructors ([basic.types.general]/9), implicit-lifetime counts a trivial non-deleted move constructor ([class.prop]/8;
+  `implicit-object-trivial-move-only.cpp`), `Env.nontrivialCtors` a non-trivial one; aggregates, POD for layout and vacuous
+  initialization needed nothing. `selectCtor`'s explanation of a call no constructor is viable for leaves out defaulted move
+  constructors, so earlier messages stay. Bug found during the work and fixed before commit: S30 to S90 bound the implicit
+  move assignment operator's `X&&` as a reference to const, which for a user-declared one made `a = S()`'s temporary a const
+  object (`move-assign-modifies-source.cpp`); the parameter's type decides now. The machine and constant evaluation needed
+  nothing: constexpr move constructors and move assignment operators run in the constant mode, where `return s;` now moves.
+  Behaviour: the snapshot of both tools on every earlier program and probe is unchanged but the logs (as above) and the seven
+  `later-` programs lifted (`later-move-ctor.cpp`, now `move-ctor.cpp`, exit 1; `later-rvalue-ref-move-assign.cpp`,
+  `-move-ctor-const`, `-move-ctor-defaulted`, `-move-ctor-deleted`, `-member-implicit-move`, `-member-implicit-move-return`,
+  renamed without `later-`, exit 0). Tests: 26 run and the 7 lifted (`move-ctor-*.cpp`, `move-assign-*.cpp`, `implicit-move-*.cpp`,
+  `constexpr-move-ctor.cpp`, `move-param-return.cpp`, `implicit-object-trivial-move-only.cpp`; Clang and GCC agree at -O0 and
+  -O2), 14 ill-, 1 ub-, and 3 with the bug fix. `Formal/MoveSpecial.lean` (`copyCtorParams_iff`, `moveCtorParams_iff`,
+  `moveAssignParam_iff`, `copy_move_disjoint`, `implicitMoveDeclared_old` against `S90.implicitMoveAssignDeclared`,
+  `implicitMoveDeclared_user`, `ctorCands_excluded`, `ctorCands_user_deleted`, `assignCands_excluded`, `mapM_ok_mem`,
+  `chooseCtorOf_best_mem`, `chooseCtor_best_cand`, `chooseCtor_not_excluded`, `copyFrom_inlined`,
+  `compareScs_rvalue_class_better`, `betterFunction_move_copy`); `Formal/Binding.lean`'s `ctorCands_no_inherited`,
+  `assignCands_none`, `Formal/ConstexprFn.lean`'s `literal_mono` (for classes without move constructors) and
+  `Formal/Entities.lean`'s `same_symm` restated; `constInit_mono`, `Formal/Angelic.lean`, `typeAccess_s79` and every other
+  proof hold. docs/UNCLEAR.md: new, the anonymous union entry (`tests/unclear/class-copy-ctor-10-anonymous-union.{1,...,4}.cpp`);
+  rechecked 2027-01-02 (revision 121c, issues up to CWG3270, no change, compilers unchanged): CWG3024, [expr.add]/6 (CWG1701),
+  [expr.assign]/2 (P1839), CWG3139, the partly reused and ended-storage entries, S89's two entries, CWG1634 (MODEL.md).
+- Next: first the rest of object representations (waiting on the draft): pointer arithmetic through `char*` and
   `unsigned char*` into an object's representation if the draft settles
   [expr.add]/6 (CWG1701; `later-repr-arithmetic-into-int.cpp`, and with it the bytes of a union beyond its active member and a padding
   byte after byte 0, which only arithmetic reaches), modifications through `char` and `unsigned char` of another type if P1839 lands
@@ -2869,7 +2918,10 @@ DESIGN.md, build order).
   (`later-repr-read-record-*.cpp`, `later-repr-read-padding-folded-polymorphic.cpp`); and, if another stop needs it, a reason on each
   not-known padding range (S84 gave one to the wide bit-field's; S87's old member's bytes beyond the new one have the generic message,
   `later-union-pad-old-member-beyond-new.cpp`, the ended-storage question); the address of a deleted
-  function with pointers to functions; then
+  function with pointers to functions; then move-eligible operands of throw-expressions ([expr.prim.id.unqual]/15 with its
+  try-block condition, which needs the variable's block depth; S54's found, not fixed: `throw s;` for a local `s` copies by the
+  copy constructor today, where the draft moves), with the anonymous union's implicit special members if a Core issue settles
+  docs/UNCLEAR.md's entry; then
   what of S70's stops S76 leaves: an object the maximal array would end beyond its first element and unions among the objects a creation ends
   (`later-operator-new-non-allocating-beyond-first-element.cpp`, `-union-member`), if a sound rule appears; a past-the-end argument beyond
   the complete object (`later-operator-new-non-allocating-past-end-beyond-object.cpp`); then S69's (a region beyond the complete object,
@@ -2916,8 +2968,7 @@ DESIGN.md, build order).
   destruction.
   Then S54's found, not fixed: [basic.def.odr]/10 for `&x` of a local in a local enumeration's enumerator and a local
   class's bit-field width or static_assert (an odr-use where `x` is not odr-usable: ill-formed, Clang diagnoses it, GCC and
-  the subset accept it), and move-eligible operands of throw-expressions ([expr.prim.id.unqual]/15 with its try-block
-  condition, which needs the variable's block depth).
+  the subset accept it).
   After those, what S50 leaves: the
   dynamic types it reads as constexpr-unknown (a pointer operand `dynamic_cast<void*>(&d)` and objects reached through
   usable pointers and references, `dynUnknownVia`) if the draft settles them, and the dangling results of CWG1634 if it

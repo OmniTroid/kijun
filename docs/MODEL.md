@@ -596,9 +596,16 @@ that it declares get theirs at their points of declaration ([basic.scope.pdecl]/
 reaches them among its members (`Env.declareMethod`; C++ `declareMethod`), constructors, destructors
 and assignment operators included; the parser records each one's place among the data members and
 nested definitions (`MethodDef.place`), since a constructor or destructor has no event. Those it
-declares implicitly get theirs at its completion: the default constructor, the copy constructor, the
-copy and move assignment operators and the destructor ([class.default.ctor]/1, [class.copy.ctor]/6,
-[class.copy.assign]/2, /4, [class.dtor]/2). **[D]** (S21) The table is therefore in the order of the
+declares implicitly get theirs at its completion: the default constructor, the copy constructor, the move
+constructor (S91), the copy and move assignment operators and the destructor ([class.default.ctor]/1, [class.copy.ctor]/6,
+[class.copy.assign]/2, /4, [class.dtor]/2). **[D]** (S91) The implicitly declared move constructor ([class.copy.ctor]/8) is
+declared right after the implicitly declared copy constructor, the constructors together (default, copy, move), then the
+copy and move assignment operators and the destructor ([special]/1 declares them all "at the closing }" in no order);
+considered: after the destructor, which would shift no ID within the class, but every later class's IDs shift anyway. The
+table of functions of every program with a class that gets one gains the entry `ctor cls=K params=[rref(classK)]`, the
+parameter variable of each implicit or defaulted move constructor that has a definition (`var N param fn=M index=0`), and
+the IDs after them shift; checked over the snapshot of both tools, nothing else in the logs changed.
+**[D]** (S21) The table is therefore in the order of the
 member-specification, the functions of a nested class, declared and implicit, where that class is.
 Until S20 a class decided its declared functions' IDs at its closing brace, after the functions of
 the classes nested in it; a member function's record now carries its `FunId` from its point of
@@ -3083,9 +3090,10 @@ pointer into the destination's member active before designates the new object wh
 (/13: "If the source and destination of the assignment are not the same object"): the copy onto itself writes the cells and the states
 the object has, so nothing changes. The constant mode runs the same steps, so the folded form carries a copied union's bytes
 (`foldedPads`); Clang's constant evaluator gives the byte 0 (catalogue `constexpr-union-copy-padding`). The implicit move
-(`static_cast<U&&>(u)`) copies the object representation too ([class.copy.ctor]/16 is about both), which the copy by the copy
-constructor or copy assignment gives (since S90 it runs, section 14's [I] on the implicit move constructor; before, it stopped
-on the rvalue reference).
+(`static_cast<U&&>(u)`) copies the object representation too ([class.copy.ctor]/16 is about both): a union's implicit move
+constructor and move assignment operator are trivial or deleted (S60's variant rules for the move, S91), a trivial one copying
+the cells as the copy does, S88's padding carried (since S90 it ran by the copy constructor; since S91 by the move constructor;
+before S90, it stopped on the rvalue reference).
 
 **[I]** (S82, docs/UNCLEAR.md's [class.bit]/1, [basic.types.general]/2 entry on the extra bits after a store) The extra bits of a
 bit-field wider than its type are padding bits of the bit-field object ([class.bit]/1, [basic.types.general]/2): no leaf holds them
@@ -3403,7 +3411,7 @@ automatic storage duration with temporaries without saying which; CWG1634). `Not
 `Env.constStop` stop, naming the case; `constInit` never accepts it (`CRoot.static` is false for such a root, so
 `staticPtr` fails, `Formal/ClassTemp.lean`'s `constInit_addr_temp`), and no value pointing into one is kept. Clang and GCC
 reject the constexpr variable and initialize the other dynamically (`later-constexpr-class-temporary-dangling-order.cpp`).
-Rechecked 2027-01-01 (S88): CWG1634 still open (CWG list revision 121c, issues up to CWG3270), the [I] unchanged. Rechecked again 2027-01-01 (S89) and 2027-01-02 (S90): the same.
+Rechecked 2027-01-01 (S88): CWG1634 still open (CWG list revision 121c, issues up to CWG3270), the [I] unchanged. Rechecked again 2027-01-01 (S89) and 2027-01-02 (S90, S91): the same.
 
 Potentially-constant references ([expr.const.init]/6: "it has reference ... type"): a reference declared with an
 initializer is classified as a constexpr variable's initialization is (`Env.potentialRef` with `constexprVerdict`):
@@ -5069,9 +5077,10 @@ Error = ill-formed(message) | not in the reference yet(message)
     their calls' constant evaluation stopping, `later-constexpr-fn-*.cpp`, `later-constexpr-constructor.cpp`);
     `consteval` stops ("an immediate function is not in the reference yet", `later-consteval.cpp`; before S51 "'consteval'
     is not in the reference yet");
-  - move constructors and move assignment operators ([class.copy.ctor]/2, [class.copy.assign]/3; since S90, when rvalue
-    references entered the subset, section 14; before S90 every rvalue reference stopped, "an rvalue reference is not in the
-    reference yet"), and the implicit move constructor of a class with a non-static data member of rvalue reference type;
+  - (until S91) move constructors and move assignment operators ([class.copy.ctor]/2, [class.copy.assign]/3; since S90, when
+    rvalue references entered the subset, section 14; before S90 every rvalue reference stopped, "an rvalue reference is not in
+    the reference yet"), and the implicit move constructor of a class with a non-static data member of rvalue reference type;
+    since S91 they are in the subset (section 14);
   - noexcept-specifiers ("a noexcept-specifier is not in the reference yet", since S23; before, "'noexcept'
     after a function declarator") and the noexcept operator ("the noexcept operator", `later-noexcept-operator.cpp`),
     function-try-blocks ("a function-try-block", `later-function-try-block*.cpp`; before S23 `int f() try {`
@@ -5119,7 +5128,8 @@ search for `operator=` finds them, with /11's hiding by the class's assignment o
 declared ones included, /12's implicit object parameter, the conversion of the object to the operator's class,
 access through the using-declarator, /8 and /14 after the hiding, and `using B::operator=;` at namespace or
 block scope ill-formed by /7 (sections 2.1, 3, 7 and 11). Out of the subset there: default arguments of
-constructors, the ellipsis, move constructors and move assignment operators (rvalue references until S90), templates
+constructors, the ellipsis, move constructors and move assignment operators (rvalue references until S90; since S91 in the
+subset, section 14), templates
 and dependent using-declarators, and `operator=` named explicitly.
 
 - **[D]** (S24, a fix) [dcl.link]/2: the declaration of a linkage-specification of the form
@@ -6746,24 +6756,57 @@ Assignment operators (`AssignInfo`, `selectAssign` and the assignment operators 
   and no built-in candidate is viable for a left operand of class type (/4: the subset has no
   conversion functions), which is the note of [over.assign]/1. An assignment operator may take any
   parameter type.
-- **[I]** (rechecked in S90, when programs began to write xvalues of class type) No move constructor or move
-  assignment operator can be declared: a user-declared one ([class.copy.ctor]/2, [class.copy.assign]/3), defaulted or
-  deleted or not, stops ("a move constructor ([class.copy.ctor]/2) is not in the reference yet", "a move assignment
-  operator ([class.copy.assign]/3) ...", `later-move-ctor.cpp`, `later-rvalue-ref-move-*.cpp`), since it changes the
-  implicit declarations ([class.copy.ctor]/8, [class.copy.assign]/4). The implicitly declared move assignment operator
-  is modelled with its parameter `X&&` binding only an rvalue of X or a temporary converted from another type. The
-  implicit move constructor is not modelled: an xvalue is copied by the copy constructor. Without user-declared move
-  members anywhere, the implicit move constructor, where declared, performs the memberwise initializations the implicit
-  copy constructor performs, each subobject's overload resolution on an xvalue selecting the copy constructor its class
-  has (a user-provided one, a deleted one, or `M(M&)`, not viable, which deletes the move constructor too, whose
-  deletion makes overload resolution fall back to the copy constructor, [over.match.funcs.general]/9); and where it is
-  not declared (a user-declared copy constructor, copy assignment operator or destructor) the draft itself selects the
-  copy constructor. S90 found the one case where the outcomes differ: a non-static data member of rvalue reference type
-  deletes the defaulted copy constructor ([class.copy.ctor]/10's last bullet, now applied: `S b = a;` ill-formed,
-  `ill-rvalue-ref-member-copy.cpp`) but not the move constructor; a copy from an xvalue of such a class, or of a class
-  with such a subobject (`ClassInfo.rvRefMember`, C++ the same), stops in `copyFrom` ("the implicit move constructor of a
-  class whose copy constructor is deleted for a non-static data member of rvalue reference type ...",
-  `later-rvalue-ref-member-implicit-move*.cpp`) where the [I] would have called it ill-formed.
+- **[D]** (S91, replacing S90's [I] that no move constructor or move assignment operator could be declared and that an xvalue
+  was copied by the copy constructor) Move constructors and move assignment operators. A constructor whose one parameter is
+  `X&&` or `const X&&` is a move constructor ([class.copy.ctor]/2; `CtorInfo.move`, recognized by `moveCtorParams`, C++
+  `isMoveParams`; the subset's constructors have no default arguments and no `volatile`), an assignment operator whose
+  parameter is one of those a move assignment operator ([class.copy.assign]/3; `AssignInfo.move`, `moveAssignParam`). Both
+  may be defaulted, in the class or after their first declaration ([dcl.fct.def.default]/1; the latter user-provided, /5,
+  implicitly defined where defaulted and ill-formed if that definition is deleted, `ClassInfo.outMoveDeleted`,
+  `outMoveAssignDeleted`), with the type of the implicitly declared one only ([dcl.fct.def.default]/2: `S(const S&&) =
+  default` and `S& operator=(const S&&) = default` ill-formed with the rule in the message; catalogue
+  `defaulted-move-const-parameter`: Clang and GCC accept them in the class, defined as deleted), deleted with their texts
+  (S89). A class that declares a move constructor or move assignment operator has its implicitly declared copy constructor
+  and copy assignment operator defined as deleted (/6, [class.copy.assign]/2; the message names the rule,
+  `implicitCopyCtorDeleted`, `implicitCopyAssignDeleted`, appended as a deleted function's text).
+- **[D]** (S91) The implicit move constructor ([class.copy.ctor]/8, /9): `X(X&&)`, declared as defaulted exactly where the
+  class declares no copy constructor, move constructor, copy or move assignment operator or destructor
+  (`implicitMoveDeclared`, which is also [class.copy.assign]/4's rule for the implicit move assignment operator, since S91
+  suppressed by a user-declared move constructor too), a function of the table after the implicit copy constructor (section
+  3). Deleted by /10 (`moveOk`, C++ the loop `moveCtorDeleted`): a potentially constructed subobject of class type M for which
+  overload resolution from an xvalue of M (const for a const member) finds no usable candidate, a defaulted move constructor
+  of M defined as deleted being none ([over.match.funcs.general]/9), so M's copy constructor may be selected; a subobject's
+  deleted or inaccessible destructor; in a union, a variant member whose selected constructor is not trivial
+  (`selectedCtor`); not by a non-static data member of rvalue reference type (/10's last bullet is the copy constructor's).
+  Trivial by /12 (`ClassInfo.trivialMove`: no virtual functions or virtual base classes, the constructor selected to move each
+  base class subobject and member trivial), then performed without a definition, as a copy of the cells (`CtorInfo.inlined`;
+  a union's copies its object representation, S88's padding carried, /16); otherwise defined memberwise by `copyCtorDef` with
+  each subobject initialized from an xvalue of the parameter's (/15, C++ `synthCopyCtor` with `mv`), virtual base class
+  subobjects once by the most derived class, and implicitly defined where odr-used (S89's closure reads the definitions
+  generically). constexpr as the implicit copy constructor is (/13; `Env.literal` counts neither, [basic.types.general]/9).
+  [over.match.funcs.general]/9 in `ctorCands` (C++ `ctorCand`: a move constructor that is `defaulted`, implicitly declared or
+  defaulted on its first declaration, and deleted is no candidate) and in `assignCands` (the same test for move assignment
+  operators, where S30 tested the implicitly declared one). With S90's stop gone, `copyFrom` of an xvalue selects the move
+  constructor by [over.ics.rank]/3.2.3 (`Formal/MoveSpecial.lean`'s `betterFunction_move_copy`); `ClassInfo.rvRefMember` is
+  gone. Without user-declared move members anywhere (every program before S91), the implicit move constructor performs the
+  memberwise initializations the copy constructor did, each member's overload resolution selecting its class's copy or move
+  constructor with the same outcome, so no earlier outcome changed; only the logs (section 3's [D]).
+- **[D]** (S91) A class's defaulted move constructor and move assignment operator with an anonymous union member (docs/UNCLEAR.md's
+  [class.copy.ctor]/10, [class.copy.assign]/7, [class.union.anon]/1 entry): the subset gives an anonymous union the implicit
+  declarations of any union, though /6, /8 and [class.copy.assign]/2, /4 give it none (nothing but its enclosing class's
+  memberwise functions can call them), and its members are the class's direct and variant members ([class.mem.general]/4,
+  [class.union.general]/2), so the class's move constructor (move assignment operator) is deleted exactly where the anonymous
+  union's own is, not made usable by overload resolution's fallback to the union's copy constructor (`moveOk`, `memberAssign`;
+  C++ the same): `S { int&& r; union { M m; int i; }; }` with a non-trivial `M(M&&)` has no usable constructor for an xvalue,
+  as Clang and GCC say (`ill-implicit-move-anonymous-union-rvalue-member.cpp`, `ill-implicit-move-assign-anonymous-union.cpp`).
+- **[D]** (S91) The message of a call no constructor is viable for explains the only candidate's failed conversion (`selectCtor`,
+  since the first commits); a move constructor that is not user-provided does not count, so the implicit one beside the copy
+  constructor keeps the earlier messages ("cannot convert int to class").
+- **[D]** (S91) The implicitly declared move assignment operator takes `X&&` (section 3's [D] on its key), and every move
+  assignment operator's parameter binds as its type says: S30 to S90 bound the implicit one's as a reference to const
+  (`Arg.ofR`'s `rv`), which for a user-declared `S& operator=(S&& o)` would have made the temporary of `a = S()` a const object
+  and `o.v = 9` undefined (found by S91's probes before the code was committed; `move-assign-modifies-source.cpp`); no earlier
+  program could tell (the implicit operator reads its source only).
 - **[D]** [basic.indet]/2: an erroneous value of `unsigned char` produced by the
   right operand of a simple assignment to an `unsigned char` lvalue replaces its
   value, without erroneous behavior, where the right operand is a read of an
@@ -8576,7 +8619,7 @@ and the `define` event's bases in `formal/Cxx/Sema/Lookup.lean`; `Sub` and the r
   destruction invokes no user-provided destructor has constant destruction, no check needed; one whose destruction
   invokes a user-provided constexpr destructor stops, its constant evaluation not in the reference yet (`Consts.cxDtors`,
   section 9.2). `Env.literal` (C++ `literal`) counts a user-provided constructor declared `constexpr` that is not a copy
-  constructor (the subset has no move constructor) and such a destructor; S40's "user-provided ones never" holds for
+  or move constructor ([basic.types.general]/9; S91: the move constructor, before outside the subset) and such a destructor; S40's "user-provided ones never" holds for
   those not declared `constexpr`, and every class literal before stays literal (`Formal/ConstexprFn.lean`'s
   `literal_mono`), so `constexpr S s(1);` with a constexpr constructor passes the check and stops at its call.
 - **[I]** (S40) [dcl.constexpr]/6's "shall be initialized" is read with [expr.const.init]/5: a constexpr

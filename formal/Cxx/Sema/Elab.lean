@@ -1483,6 +1483,13 @@ structure CtorInfo where
   access : Access := .pub
   /-- A copy constructor, [class.copy.ctor]/1. -/
   copy : Bool := false
+  /-- S91: a move constructor, [class.copy.ctor]/2 (the subset's constructors have no default arguments: one parameter
+  `X&&` or `const X&&`). -/
+  move : Bool := false
+  /-- S91: defaulted and not user-provided: implicitly declared or explicitly defaulted on its first declaration
+  ([dcl.fct.def.default]/5), so that a move constructor of this kind defined as deleted is no candidate
+  ([over.match.funcs.general]/9, [class.copy.ctor]/10's note). -/
+  defaulted : Bool := false
   /-- User-provided ([dcl.fct.def.default]/5). -/
   user : Bool := false
   /-- A constructor of a base class that the class inherits ([namespace.udecl]/13: treated as one of the
@@ -1513,8 +1520,11 @@ structure AssignInfo where
   deleteText : Option String := none
   /-- A copy assignment operator ([class.copy.assign]/1). -/
   copy : Bool := false
-  /-- A move assignment operator: the implicitly declared one `X& operator=(X&&)` (/4, /5). -/
+  /-- A move assignment operator ([class.copy.assign]/3: one parameter `X&&` or `const X&&`; S91, before only the implicitly
+  declared one, `X& operator=(X&&)`, /4, /5). -/
   move : Bool := false
+  /-- S91: defaulted and not user-provided (`CtorInfo.defaulted`), for [over.match.funcs.general]/9. -/
+  defaulted : Bool := false
   /-- User-provided ([dcl.fct.def.default]/5). -/
   user : Bool := false
   /-- The function it is ([basic.link]/8). -/
@@ -1558,11 +1568,6 @@ structure ClassInfo where
   do; whether a destructor does (`dtorBlocked`). An inherited constructor initializes the parts but those
   as such a constructor would ([class.inhctor.init]/1, `inheritInits`). -/
   defaultBlocked : List Nat := []
-  /-- S90: the class has a non-static data member of rvalue reference type, or a subobject of a class that has, so that
-  its defaulted copy constructor is deleted ([class.copy.ctor]/10's last bullet, or its first for the subobject) while
-  the implicit move constructor, which is not modelled (MODEL.md 14's [I]), may not be: a copy from an xvalue stops
-  (`copyFrom`). -/
-  rvRefMember : Bool := false
   defaultBlockedV : List ClassId := []
   dtorBlocked : Bool := false
   /-- [class.dtor]/13, /14: a user-provided destructor's definition calls the destructor of a subobject that is deleted or
@@ -1584,12 +1589,19 @@ structure ClassInfo where
   copyConst : Bool := true
   assignConst : Bool := true
   outAssignDeleted : Bool × Bool := (false, false)
+  /-- S91: the same for its move constructor ([class.copy.ctor]/10) and move assignment operator ([class.copy.assign]/7),
+  each taking `X&&`. -/
+  outMoveDeleted : Bool := false
+  outMoveAssignDeleted : Bool := false
   /-- It has a user-declared constructor ([dcl.init.aggr]/1), and a user-provided default
   constructor, so value-initialization does not zero it ([dcl.init.general]/9). -/
   userCtors : Bool := false
   userDefault : Bool := false
   /-- Its copy constructor copies the cells: trivial ([class.copy.ctor]/11). -/
   trivialCopy : Bool := true
+  /-- S91: a defaulted move constructor of the class would be trivial ([class.copy.ctor]/12): no virtual functions or virtual
+  base classes, and the constructor overload resolution selects to move each subobject trivial. -/
+  trivialMove : Bool := true
   /-- It has a user-provided destructor, and its destructor is trivial ([class.dtor]/8). -/
   userDtor : Bool := false
   /-- Its destructor is declared `constexpr` ([dcl.constexpr]/2; S51). -/
@@ -2245,6 +2257,14 @@ def withReason (msg : String) : Option String → String
   | some t => s!"{msg}: {t}"
   | none => msg
 
+/-- S91: why an implicitly declared copy constructor or copy assignment operator is deleted where the class declares a move
+constructor or move assignment operator ([class.copy.ctor]/6, [class.copy.assign]/2), appended as a deleted function's text
+(`withReason`). -/
+def implicitCopyCtorDeleted : String :=
+  "the implicitly declared copy constructor of a class that declares a move constructor or move assignment operator is defined as deleted ([class.copy.ctor]/6)"
+def implicitCopyAssignDeleted : String :=
+  "the implicitly declared copy assignment operator of a class that declares a move constructor or move assignment operator is defined as deleted ([class.copy.assign]/2)"
+
 /-- S86: [dcl.fct.def.delete]/2: a call that selects a deleted function that is not a member is ill-formed (in an unevaluated operand
 too, its note); one that selects another is not affected, whatever else the overload set holds. -/
 def Env.selectedOk (env : Env) (sig : FunSig) (n : String) : Except Err Unit :=
@@ -2426,11 +2446,12 @@ user-provided or it has at least one trivial eligible constructor and a trivial,
 deleted is one, as Clang 21's and GCC 16's `__builtin_is_implicit_lifetime` say, against [ub:intro.object.implicit.pointer]'s
 example; docs/UNCLEAR.md). The trivial eligible constructors ([special]/6: not deleted) of the subset: its default
 constructor (`trivialDefault`, [class.default.ctor]/3) or its copy constructor ([class.copy.ctor]/11, `trivialCopy`, not
-deleted, not inherited); a trivial move constructor eligible where the copy constructor is not needs an rvalue reference,
-outside the subset. -/
+deleted, not inherited), or (S91) a trivial move constructor that is not deleted (implicitly declared or defaulted, trivial by
+[class.copy.ctor]/12: `inlined` and not deleted). -/
 def ClassInfo.implicitLifetime (ci : ClassInfo) : Bool :=
   (ci.aggregate && !ci.userDtor) ||
-  ((ci.trivialDefault || (ci.trivialCopy && ci.ctors.any fun c => c.copy && !c.deleted && c.inh.isNone)) &&
+  ((ci.trivialDefault || (ci.trivialCopy && ci.ctors.any fun c => c.copy && !c.deleted && c.inh.isNone) ||
+      ci.ctors.any fun c => c.move && c.inlined && !c.deleted && c.inh.isNone) &&
     ci.trivialDtor && !ci.dtorDeleted)
 
 /-- The result of the search for `operator=` in the scope of the complete class `ci` ([over.match.oper]/3,
@@ -3714,7 +3735,9 @@ but not, for one argument, one whose first parameter is a reference to a class r
 to the class constructed ([over.match.funcs.general]/9, `Inherited.exclSingle`). -/
 def ctorCands (ci : ClassInfo) (n : Nat) (ctx : InitCtx) : List (CtorInfo × Nat) :=
   ci.ctors.zipIdx.filter fun (c, _) => c.params.length == n && (ctx != .copy || !c.explicit) &&
-    !(n == 1 && (c.inh.map (·.exclSingle)).getD false)
+    !(n == 1 && (c.inh.map (·.exclSingle)).getD false) &&
+    -- S91: a defaulted move constructor defined as deleted is excluded in all contexts ([over.match.funcs.general]/9)
+    !(c.move && c.defaulted && c.deleted)
 
 /-- [over.match.best.general]/3 among viable constructors: as `choose`, with the tie-breaker between a
 constructor of a class and one of its base class (`Overload.betterCtor`), which only inherited
@@ -3795,11 +3818,7 @@ def copyFrom (env : Env) (id : ClassId) (r : R) (direct : Bool) : Except Err TEx
       | .ambiguous => err env "the choice of constructor is ambiguous"                 -- [over.match.best.general]/3
       | .best k =>
         let some c := ci.ctors[k]? | err env "internal: the selected constructor"
-        -- S90: from an xvalue of a class whose copy constructor an rvalue reference member deletes, the draft's overload
-        -- resolution may select the implicit move constructor, which is not modelled (`ClassInfo.rvRefMember`)
-        if c.deleted && c.copy && r.cat != .lvalue && ci.rvRefMember then
-          err env "the implicit move constructor of a class whose copy constructor is deleted for a non-static data member of rvalue reference type ([class.copy.ctor]/8, /10) is not in the reference yet"
-        else if c.deleted then err env (withReason "the selected constructor is deleted" c.deleteText)               -- [dcl.fct.def.delete]/2
+        if c.deleted then err env (withReason "the selected constructor is deleted" c.deleteText)               -- [dcl.fct.def.delete]/2
         else if !env.ctorAccessOk ci c then err env (ctorAccessMessage c)
         else match c.params with
           | [pt] =>
@@ -3807,6 +3826,14 @@ def copyFrom (env : Env) (id : ClassId) (r : R) (direct : Bool) : Except Err TEx
             else if c.inlined then do pure (.load (.classT id) (← env.asBase (.classT id) r).e)
             else do pure (.ctor id c.fn [← copyArg env pt r] .unset)
           | _ => err env "internal: a copy by a constructor"
+
+/-- S91: the constructor overload resolution selects to initialize an object of class `ci` from the glvalue `r` of the class,
+in a direct-initialization ([over.match.ctor]/1), as `copyFrom` selects it, if one is best: for [class.copy.ctor]/10's and
+/12's "the constructor selected to copy/move" a subobject. -/
+def selectedCtor (env : Env) (ci : ClassInfo) (r : R) : Except Err (Option CtorInfo) := do
+  match ← chooseCtor ci 1 .direct (fun pt _ => icsArg env pt r) with
+  | .best k => pure ci.ctors[k]?
+  | _ => pure none
 
 
 /-- [conv.mem]/2: the pointer to member `e` of class `b` converted to a pointer to member of the class
@@ -4206,14 +4233,16 @@ def bindsTemp (env : Env) (ty : Ty) (v : TExpr) : Bool :=
 
 /-- The constructor of class `ci` that overload resolution selects (`chooseCtor`), which must be
 usable ([over.match.general]/4), and its arguments, converted by `conv`. Without a viable
-constructor, the conversion of the arguments of the only candidate says why it is not viable. -/
+constructor, the conversion of the arguments of the only candidate says why it is not viable; S91: a move constructor
+that is not user-provided does not count (the implicitly declared one beside the copy constructor fails for the reason the
+copy constructor does, and the message stays the one it was before the implicit move constructor was modelled). -/
 def selectCtor (env : Env) (ci : ClassInfo) (n : Nat) (ctx : InitCtx)
     (ics : Ty → Nat → Except Err (Option Overload.Ics)) (conv : Ty → Nat → Except Err TExpr) :
     Except Err (CtorInfo × List TExpr) := do
   match ← chooseCtor ci n ctx ics with
   | .ambiguous => err env "the choice of constructor is ambiguous"                          -- [over.match.best.general]/3
   | .none =>
-    match ctorCands ci n ctx with
+    match (ctorCands ci n ctx).filter (fun (c, _) => !(c.move && c.defaulted)) with
     | [(c, _)] => do
       let _ ← c.params.zipIdx.mapM fun (pt, i) => conv pt i
       err env "no constructor of the class can be called with these arguments"
@@ -4426,7 +4455,8 @@ def Arg.ofR (env : Env) (r : R) : Arg :=
   { ics := fun pt rv => match pt with
       | .ref c t rv' => icsRef env c t r (rv || rv')
       | _ => icsValue env pt r
-    -- `rv` (the implicit move assignment operator's parameter, S30) binds as a reference to const did before S90
+    -- `rv` (the implicit move assignment operator's parameter, S30) bound as a reference to const did before S90; since S91
+    -- every caller passes false, the parameter's type deciding
     conv := fun pt rv => match pt with
       | .ref c t rv' => do pure (← bindRef env (c || rv) t rv' r .argument).1
       | _ => do env.paramValue pt (← convertTo env pt r) }
@@ -4440,7 +4470,7 @@ def usingSubobjectAmbiguous (n : String) : String :=
 result of the search for `operator=` in its scope without a defaulted move assignment operator defined as
 deleted ([over.match.funcs.general]/9). -/
 def assignCands (ci : ClassInfo) : List (AssignCand × Nat) :=
-  ci.assignSet.zipIdx.filter fun (c, _) => !(c.a.move && c.a.deleted)
+  ci.assignSet.zipIdx.filter fun (c, _) => !(c.a.move && c.a.defaulted && c.a.deleted)
 
 /-- Overload resolution for `x = y` with `x` of class type, which is `x.operator=(y)`
 ([over.match.oper]/2, /3; [over.assign]/1, note): the member candidates are the result of the search for
@@ -4467,7 +4497,9 @@ def selectAssign (env : Env) (ci : ClassInfo) (obj : R) (arg : Arg) : Except Err
   let tried ← cands.mapM fun (c, k) => do
     match icsObject env ci.id c.a.const c.a.refQual obj with
     | none => pure none
-    | some o => do pure ((← arg.ics (pt c) c.a.move).map fun s => (k, [o, s]))
+    -- S91: the parameter's own type decides its binding (`X&&` for a move assignment operator); before S91 the implicitly
+    -- declared one's `X&&` bound as a reference to const did (`rv`), which made a prvalue's temporary a const object
+    | some o => do pure ((← arg.ics (pt c) false).map fun s => (k, [o, s]))
   match choose (tried.filterMap id) with
   | .none => pure (.error "no assignment operator of the class can assign this operand")    -- [over.match.viable]
   | .ambiguous => pure (.error "the assignment is ambiguous")                               -- [over.match.best.general]/3
@@ -4481,7 +4513,7 @@ def selectAssign (env : Env) (ci : ClassInfo) (obj : R) (arg : Arg) : Except Err
     if !env.specialOk ci.id c.access then
       return .error (if c.via then "the selected assignment operator is named through a using-declarator that is not accessible here ([class.access.general]/4, [namespace.udecl]/16)"
         else "the selected assignment operator is private or protected")
-    let v ← match arg.conv (pt c) a.move with
+    let v ← match arg.conv (pt c) false with
       | .ok v => pure v
       | .error e => if isNotYet e then .error e else return .error e
     let oe := if obj.cat == .prvalue then tempOf obj.const xt obj.e else obj.e
@@ -6011,7 +6043,8 @@ def Env.dtorPlans (env : Env) : List DtorPlan :=
 /-- [class.cdtor]/1: the classes complete so far of objects with a non-trivial constructor (`Program.nontrivialCtors`, for
 the machine's messages; S55: the snapshot's too). -/
 def Env.nontrivialCtors (env : Env) : List ClassId :=
-  (env.classes.filter fun ci => ci.ctors.any (fun c => c.user || c.inh.isSome) || !ci.trivialDefault || !ci.trivialCopy).map (·.id)
+  (env.classes.filter fun ci => ci.ctors.any (fun c => c.user || c.inh.isSome || (c.move && !c.inlined && !c.deleted)) ||
+    !ci.trivialDefault || !ci.trivialCopy).map (·.id)
 
 /-- [class.virtual]/2: the tables of final overriders of the polymorphic classes complete so far, for the machine's virtual
 calls ([expr.call]/2; `Program.vtables`): for each virtual function of each base class subobject, its final overrider, how far
@@ -9085,8 +9118,9 @@ def Env.literal (env : Env) : Nat → Ty → Bool
     | .classT id => match env.cls? id with
       | none => false
       | some ci =>
+        -- [basic.types.general]/9: a constexpr constructor that is not a copy or move constructor (S91: the move)
         let constexprCtor (c : CtorInfo) : Bool :=
-          !c.deleted && !c.copy && match c.inh with
+          !c.deleted && !c.copy && !c.move && match c.inh with
             | none => !c.user || c.constexpr
             | some h => (env.cls? h.origin).any fun b => b.ctors.any fun c' => c'.fn == c.fn && (!c'.user || c'.constexpr) && c'.inh.isNone
         -- an aggregate union type: no variant members, or one of non-volatile literal type
@@ -10244,7 +10278,7 @@ def inheritedOf (env : Env) (d : ClassDef) (info : ClassInfo) (own : List CtorIn
         | _ =>
           let n := ((env.cls? origin).map (·.name)).getD ""
           .error s!"the constructor of '{n}' is inherited from several base class subobjects of that class ([class.inhctor.init]/2)"
-      { c with inlined := false, user := false, copy := false,
+      { c with inlined := false, user := false, copy := false, move := false, defaulted := false,
                inh := some { origin := origin, ways := ways, subs := subs, exclSingle := exclSingle, tie := tie, plan := plan } }
 
 /-- [namespace.udecl]/2, /13: the constructors the class `info` of the definition `d` inherits, at its
@@ -10332,6 +10366,28 @@ def Env.variantCopyNontrivial (env : Env) (isUnion : Bool) (ms : List MemberInfo
     | .classT id => !(((env.cls? id).map (·.trivialCopy)).getD true)
     | _ => false
 
+/-- S91, [class.copy.ctor]/1: the parameter-type-list of a copy constructor of the class type `cty` (the subset's
+constructors have no default arguments): one parameter `X&` or `const X&`. -/
+def copyCtorParams (cty : Ty) : List Ty → Bool
+  | [.ref _ t false] => t == cty
+  | _ => false
+
+/-- S91, [class.copy.ctor]/2: that of a move constructor: one parameter `X&&` or `const X&&`. -/
+def moveCtorParams (cty : Ty) : List Ty → Bool
+  | [.ref _ t true] => t == cty
+  | _ => false
+
+/-- S91, [class.copy.assign]/3: the parameter of a move assignment operator, `X&&` or `const X&&`. -/
+def moveAssignParam (cty : Ty) : Ty → Bool
+  | .ref _ t true => t == cty
+  | _ => false
+
+/-- S91, [class.copy.ctor]/8, [class.copy.assign]/4: the move constructor, and the move assignment operator, are implicitly
+declared exactly where the class declares none of a copy constructor, a move constructor, a copy assignment operator, a move
+assignment operator and a destructor (the two paragraphs list the same five). -/
+def implicitMoveDeclared (userCopy userMove userCopyAssign userMoveAssign userDtor : Bool) : Bool :=
+  !(userCopy || userMove || userCopyAssign || userMoveAssign || userDtor)
+
 /-- A copy constructor that is not trivial and not deleted, implicitly declared or defaulted, copies member by member
 ([class.copy.ctor]/15): the definition of `c` of the complete class `info`, whose subobjects are copied in the contexts `senv`
 gives; S86: out of `elabClass`, for a copy constructor defaulted outside its class too ([dcl.fct.def.default]/5: implicitly
@@ -10342,9 +10398,11 @@ def copyCtorDef (senv : MemberInfo → ClassId → Env) (info : ClassInfo) (abst
   let vinit := info.vinit
   let layout := info.layout
   -- the parameter, `X&` or `const X&`, names the object copied from ([class.copy.ctor]/15): a
-  -- variable no event declares, keyed by its function and position
+  -- variable no event declares, keyed by its function and position; S91: for the move constructor, `X&&`, each
+  -- subobject is initialized from an xvalue ("an xvalue referring to the parameter")
   let (env, pid) := env.declareVar (.param c.fn 0)
   let pc := match c.params with | [Ty.ref k _ _] => k | _ => true
+  let mv := c.move
   let src : TExpr := .refGlv (.load (.ptr pc cty) (.var (.var pid) false))
   -- `sc`: the subobject of the parameter's object is const, for a parameter `const X&` or a const member
   -- ([basic.type.qualifier]/1), so that its overload resolution is for a const glvalue
@@ -10354,7 +10412,7 @@ def copyCtorDef (senv : MemberInfo → ClassId → Env) (info : ClassInfo) (abst
     | fuel + 1 =>
       match t with
       | .ref c rt _ => pure [(path, .load (.ptr c rt) x)]
-      | .classT m => do pure [(path, ← copyFrom cenv m { e := x, ty := t, cat := .lvalue, const := sc } true)]
+      | .classT m => do pure [(path, ← copyFrom cenv m { e := x, ty := t, cat := if mv then .xvalue else .lvalue, const := sc } true)]
       | .array _ et n => (List.range n).flatMapM fun i => do
           -- [except.ctor]/3: each element, once copied, is known to be initialized
           pure ((← copyElem cenv fuel et sc (.deref (.index et false (.decay t x) (.intLit .long (Int.ofNat i)))) (path ++ [i])) ++
@@ -10384,7 +10442,7 @@ def copyCtorDef (senv : MemberInfo → ClassId → Env) (info : ClassInfo) (abst
     else vparts
   let vinits := if vinit.isEmpty then vinits else startSteps [] vparts ++ vinits
   let inits := withStates info [] parts
-  let tf : TFun := { fn := c.fn, ret := .basic .void, params := [(pid, .ref pc cty false)],
+  let tf : TFun := { fn := c.fn, ret := .basic .void, params := [(pid, .ref pc cty mv)],
                      body := [], line := line, inits := inits, vinits := vinits, finish := finishSteps }
   pure { env with methods := tf :: env.methods, defined := tf.fn :: env.defined }
 
@@ -10438,7 +10496,7 @@ def assignDef (acc : List ClassId) (info : ClassInfo) (line : Nat) (env : Env) (
     let some p := env.view.virtualPath? info.id v | err env "internal: the path to a virtual base class"
     let aenv := { env with access := info.id :: acc, this? := some (info.id, false), subobject := some (v, info.id) }
     pure (asSub (some v) (← elemAssign aenv 100 (.classT v) (env.toBase info.id p self) (env.toBase info.id p src) false pc))
-  let tf : TFun := { fn := a.fn, ret := .ref false cty false, params := [(pid, .ref pc cty false)],
+  let tf : TFun := { fn := a.fn, ret := .ref false cty false, params := [(pid, .ref pc cty a.move)],
                      body := es.map (TStmt.expr line ·) ++ [.ret line (some .thisPtr)], line := line,
                      vbody := ves.map (TStmt.expr line ·) }
   pure { env with methods := tf :: env.methods, defined := tf.fn :: env.defined }
@@ -10696,9 +10754,9 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
   let trivialDtor := !userDtor && !dtorVirtual && env.membersTrivialDtor d.isUnion d.members
   -- constructors ([class.ctor]): those the class declares, each identified by its position
   let cty : Ty := .classT d.id
-  let isCopyParams (ps : List Ty) : Bool := match ps with
-    | [.ref _ t false] => t == cty
-    | _ => false
+  let isCopyParams := copyCtorParams cty
+  -- S91, [class.copy.ctor]/2: `X&&` or `const X&&` (the subset has no volatile and no default arguments of constructors)
+  let isMoveParams := moveCtorParams cty
   let userDefs := d.methods.filter (·.ctor)
   let rec checkC (seen : List (List Ty)) : List MethodDef → Except Err Unit
     | [] => pure ()
@@ -10709,15 +10767,16 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
       if ps.any (· == .basic .void) then return ← err env "a parameter cannot have type void"
       -- [class.mem.general]/8: a member is not declared twice
       if seen.contains ps then return ← err env "a constructor is declared twice"
-      -- S90, [class.copy.ctor]/2: a user-declared move constructor changes the implicit declarations (/8, [class.copy.assign]/4),
-      -- and the implicit move constructor is not modelled (MODEL.md 14's [I]: an xvalue is copied by the copy constructor)
-      if (match ps with | [.ref _ t true] => t == cty | _ => false) then
-        return ← err env "a move constructor ([class.copy.ctor]/2) is not in the reference yet"
       -- [class.copy.ctor]/5: a constructor whose only parameter is of its class type
       if ps == [cty] then return ← err env "a constructor cannot take its own class by value"
-      -- [dcl.fct.def.default]/1: only a default or copy constructor is defaulted here
-      if m.defaulted && !ps.isEmpty && !isCopyParams ps then
-        return ← err env "only a default or copy constructor can be defaulted"
+      -- [dcl.fct.def.default]/1: only a special member function is defaulted: of the constructors, a default, copy or move
+      -- constructor (S91: the move constructor, [class.copy.ctor]/2)
+      if m.defaulted && !ps.isEmpty && !isCopyParams ps && !isMoveParams ps then
+        return ← err env "only a default, copy or move constructor can be defaulted ([dcl.fct.def.default]/1)"
+      -- S91, [dcl.fct.def.default]/2: a defaulted move constructor has the type of the implicitly declared one, `X(X&&)`
+      -- (/9); none of /2's differences is about a move constructor's parameter
+      if m.defaulted && isMoveParams ps && ps != [.ref false cty true] then
+        return ← err env s!"a defaulted move constructor takes 'const {d.name}&&', where the implicitly declared one would take '{d.name}&&' ([dcl.fct.def.default]/2)"
       checkC (ps :: seen) ms
   checkC [] userDefs
   let userCtors := !userDefs.isEmpty
@@ -10834,9 +10893,40 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
   let membersCopyOk ← copyOkFor true
   -- S90, /10: "for the copy constructor, a non-static data member of rvalue reference type"
   let rvMember := ms.any fun m => !m.base && match m.ty with | .ref _ _ true => true | _ => false
-  let rvRefMember := rvMember || pcs.any fun m => match scalarOf m.ty with
-    | .classT id => ((env.cls? id).map (·.rvRefMember)).getD false
-    | _ => false
+  -- S91, /10 for a defaulted move constructor: each potentially constructed subobject of class type M has a usable
+  -- candidate for its move, from an xvalue of M (const for a const member; "an xvalue referring to the parameter", /15),
+  -- a defaulted move constructor of M defined as deleted being no candidate, so M's copy constructor may be selected
+  -- ([over.match.funcs.general]/9); no deleted or inaccessible destructor; and, in the case of a variant member, the
+  -- selected constructor trivial. A non-static data member of rvalue reference type does not delete it (/10's last
+  -- bullet is for the copy constructor).
+  let xvalueOf (m : MemberInfo) (id : ClassId) : R := { e := .intLit .int 0, ty := .classT id, cat := .xvalue, const := m.const }
+  let moveOk : Except Err Bool := do
+    let oks ← pcs.mapM fun m => match scalarOf m.ty with
+      | .classT id =>
+        -- an anonymous union member's members are direct members of the class ([class.mem.general]/4), and its variant
+        -- members ([class.union.general]/2): they are moved as the anonymous union's own move constructor moves them, whose
+        -- /10 is theirs; it is deleted exactly where one of them deletes the class's (not by the fallback to the union's
+        -- copy constructor that [over.match.funcs.general]/9 gives overload resolution)
+        if m.anon then pure (((env.cls? id).bind fun u => u.ctors.find? (·.move)).any (!·.deleted)) else do
+        match copyFrom (senv m id) id (xvalueOf m id) true with
+        | .ok _ => pure true
+        | .error e => if isNotYet e then .error e else pure false
+      | _ => pure true
+    let variantOk ← if !d.isUnion then pure true else (ms.filter (!·.anon)).allM fun m => match scalarOf m.ty with
+      | .classT id => match env.cls? id with
+        | some mci => do pure ((← selectedCtor (senv m id) mci (xvalueOf m id)).any fun c => c.inlined && !c.deleted)
+        | none => pure true
+      | _ => pure true
+    pure (oks.all id && !copyDtorUnusable && variantOk)
+  let moveCtorDeleted := !(← moveOk)
+  -- /12: trivial if, with no virtual functions or virtual base classes, the constructor selected to move each direct base
+  -- class subobject and each non-static data member of class type (or array thereof) is trivial (a direct member of the
+  -- base class: an inherited constructor is no candidate for one argument, [over.match.funcs.general]/9)
+  let membersMoveTrivial ← ms.allM fun m => match scalarOf m.ty with
+    | .classT id => match env.cls? id with
+      | some mci => do pure ((← selectedCtor (senv m id) mci (xvalueOf m id)).all (·.inlined))
+      | none => pure true
+    | _ => pure true
   -- /7: the implicitly declared copy constructor takes `const X&` if each potentially constructed
   -- subobject of a class type M (or array thereof) has a copy constructor whose first parameter is
   -- of type `const M&`, else `X&`
@@ -10861,6 +10951,9 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
       (!·) <$> copyOkFor false else pure false
   -- [class.copy.ctor]/12: and no virtual functions or virtual base classes
   let trivialCopy := !poly && vinit.isEmpty && membersTrivial && (userCopy.map (·.defaulted)).getD true
+  -- S91: the user-declared move constructor, if any; /12, as for the copy constructor
+  let userMove := userDefs.find? fun m => isMoveParams (m.params.map (·.ty))
+  let trivialMove := !poly && vinit.isEmpty && membersMoveTrivial && (userMove.map (·.defaulted)).getD true
   -- assignment operators ([over.assign], [class.copy.assign]): those the class declares
   let asgDefs := d.methods.filter (·.name == "operator=")
   let isCopyParam (t : Ty) : Bool := match t with
@@ -10879,10 +10972,6 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
         | .array .. | .func .. => return ← err env "a function cannot return an array or a function"   -- [dcl.fct]/11
         | _ => pure ()
         if p.ty == .basic .void then return ← err env "a parameter cannot have type void"
-        -- S90, [class.copy.assign]/3: a user-declared move assignment operator changes the implicit declarations (/4,
-        -- [class.copy.ctor]/8)
-        if (match p.ty with | .ref _ t true => t == cty | _ => false) then
-          return ← err env "a move assignment operator ([class.copy.assign]/3) is not in the reference yet"
         -- [basic.scope.scope]/3, /4, [class.mem.general]/8, as for the other member functions
         if seen.any fun (t, c, rq) => t == p.ty && c == m.const && (rq == m.refQual || rq.isNone || m.refQual.isNone) then
           return ← err env "an assignment operator is declared twice"
@@ -10890,14 +10979,21 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
         if m.defaulted && m.refQual == some true then
           return ← err env "a defaulted assignment operator has the ref-qualifier '&&', which the implicitly declared one does not have ([dcl.fct.def.default]/2: it may have '&')"
         -- [dcl.fct.def.default]/2: a defaulted copy assignment operator has the type of the
-        -- implicit one, `X& (const X&)`, but for a parameter `X&`
-        if m.defaulted && !(m.ret == .ref false cty false && !m.const && (p.ty == .ref true cty false || p.ty == .ref false cty false)) then
+        -- implicit one, `X& (const X&)`, but for a parameter `X&`; S91: a defaulted move assignment operator `X& (X&&)` (/5)
+        if m.defaulted && !(m.ret == .ref false cty false && !m.const &&
+            (p.ty == .ref true cty false || p.ty == .ref false cty false || p.ty == .ref false cty true)) then
           return ← err env "a defaulted assignment operator does not have the type of the implicitly declared one"
         checkA ((p.ty, m.const, m.refQual) :: seen) ms
       -- [over.assign]/1: a non-static member function with exactly one non-object parameter
       | _ => err env "an assignment operator takes exactly one parameter"
   checkA [] asgDefs
   let userCopyAssign := asgDefs.any fun m => match m.params with | [p] => isCopyParam p.ty | _ => false
+  -- S91, [class.copy.assign]/3: a move assignment operator takes `X&&` or `const X&&`
+  let isMoveParam := moveAssignParam cty
+  let userMoveAssign := asgDefs.any fun m => match m.params with | [p] => isMoveParam p.ty | _ => false
+  -- [class.copy.ctor]/6, [class.copy.assign]/2: a class that declares a move constructor or move assignment operator has its
+  -- implicitly declared copy constructor and copy assignment operator defined as deleted
+  let declaresMove := userMove.isSome || userMoveAssign
   -- [class.copy.assign]/2: the implicitly declared copy assignment operator takes `const X&` if
   -- each member of class type M (or array thereof) has a copy assignment operator taking
   -- `const M&` or `M`, else `X&`
@@ -10918,7 +11014,9 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
     | t => match scalarOf t with
       | .classT mid => match env.cls? mid with
         | none => pure none
-        | some mci => do
+        -- S91: an anonymous union member's members are direct members of the class ([class.mem.general]/4), variant
+        -- members: moved as the anonymous union's own move assignment operator moves them, whose /7 is theirs
+        | some mci => if move && m.anon then pure ((mci.assigns.find? (·.move)).bind fun a => if a.deleted then none else some a.inlined) else do
           let mt : Ty := .classT mid
           let objR : R := { e := .intLit .int 0, ty := mt, cat := .lvalue, const := mc }
           let argR : R := { e := .intLit .int 0, ty := mt, cat := if move then .xvalue else .lvalue,
@@ -10949,24 +11047,31 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
   let outAssignN ← if !constForm then pure copyDel else if declaresAssign false then (·.1) <$> defaultedOp false false else pure false
   let userAssigns ← (withFn.filter (·.1.name == "operator=")).mapM fun (m, f) => do
     let pt := (m.params.head?.map (·.ty)).getD cty
-    if m.defaulted then do
+    if m.defaulted && isMoveParam pt then do
+      -- S91: a defaulted move assignment operator ([class.copy.assign]/7, /9), its type `X& (X&&)` (checked above)
+      let (del, triv) ← defaultedOp true false
+      pure ({ param := pt, ret := m.ret, retConst := m.retConst, refQual := m.refQual, access := m.access, move := true,
+              defaulted := true, deleted := del, fn := f, inlined := triv, constexpr := m.constexpr, declared := true } : AssignInfo)
+    else if m.defaulted then do
       -- [dcl.fct.def.default]/2: `const X&` where the implicit one takes `X&` defines it as deleted
       let pc := pt == .ref true cty false
       let (del, triv) ← defaultedOp false pc
       -- S89: with its `&` ref-qualifier, which its implicit object parameter has ([over.match.funcs.general]/5)
       pure ({ param := pt, ret := m.ret, retConst := m.retConst, refQual := m.refQual, access := m.access, copy := true,
-              deleted := del || (pc && !constForm), fn := f, inlined := triv, constexpr := m.constexpr, declared := true } : AssignInfo)
+              defaulted := true, deleted := del || (pc && !constForm), fn := f, inlined := triv, constexpr := m.constexpr,
+              declared := true } : AssignInfo)
     else pure { param := pt, ret := m.ret, retConst := m.retConst, const := m.const, refQual := m.refQual, access := m.access, deleted := m.deleted,
                 deleteText := m.deleteText, declared := true,
-                copy := isCopyParam pt, user := !m.deleted, fn := f, inlined := m.deleted, constexpr := m.constexpr }
-  -- /2: implicitly declared if the class declares no copy assignment operator; /4: the move
-  -- assignment operator if it declares no copy constructor, copy assignment operator or
-  -- destructor (nor move constructor or move assignment operator, which need `X&&`)
+                copy := isCopyParam pt, move := isMoveParam pt, user := !m.deleted, fn := f, inlined := m.deleted, constexpr := m.constexpr }
+  -- /2: implicitly declared if the class declares no copy assignment operator, defined as deleted if it declares a move
+  -- constructor or move assignment operator; /4: the move assignment operator if it declares no copy constructor, move
+  -- constructor (S91), copy or move assignment operator or destructor
   let implicitCopyA : List AssignInfo := if userCopyAssign then [] else
-    [{ param := .ref constForm cty false, ret := .ref false cty false, copy := true, deleted := copyDel, inlined := copyTriv }]
+    [{ param := .ref constForm cty false, ret := .ref false cty false, copy := true, defaulted := true, deleted := copyDel || declaresMove,
+       deleteText := if declaresMove then some implicitCopyAssignDeleted else none, inlined := copyTriv }]
   let implicitMoveA : List AssignInfo :=
-    if (userDefs.any fun m => isCopyParams (m.params.map (·.ty))) || userCopyAssign || !dtorDefs.isEmpty then []
-    else [{ param := .ref false cty true, ret := .ref false cty false, move := true, deleted := moveDel, inlined := moveTriv }]
+    if !implicitMoveDeclared userCopy.isSome userMove.isSome userCopyAssign userMoveAssign !dtorDefs.isEmpty then []
+    else [{ param := .ref false cty true, ret := .ref false cty false, move := true, defaulted := true, deleted := moveDel, inlined := moveTriv }]
   -- a defaulted copy constructor taking `const X&` where the implicit one takes `X&` is deleted
   -- ([dcl.fct.def.default]/2); otherwise as /10 says for its parameter
   let copyDeleted (pc : Bool) : Except Err Bool :=
@@ -10974,22 +11079,32 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
   let userInfos : List CtorInfo ← (withFn.filter (·.1.ctor)).mapM fun (m, f) => do
     let ps := m.params.map (·.ty)
     let del ← if !m.defaulted then pure false else if ps.isEmpty then pure implicitDefaultDeleted
+      else if isMoveParams ps then pure moveCtorDeleted
       else copyDeleted (match ps with | [Ty.ref c _ _] => c | _ => true)
-    pure { params := ps, explicit := m.explicit, access := m.access, copy := isCopyParams ps,
-           deleted := m.deleted || del, deleteText := m.deleteText, declared := true,
-           fn := f, inlined := if m.defaulted then ps.isEmpty || trivialCopy else m.deleted
+    pure { params := ps, explicit := m.explicit, access := m.access, copy := isCopyParams ps, move := isMoveParams ps,
+           defaulted := m.defaulted, deleted := m.deleted || del, deleteText := m.deleteText, declared := true,
+           fn := f, inlined := if m.defaulted then ps.isEmpty || (if isMoveParams ps then trivialMove else trivialCopy) else m.deleted
            user := !m.defaulted && !m.deleted, constexpr := m.constexpr }
-  -- [class.default.ctor]/1, [class.copy.ctor]/6, /7: the implicitly declared ones
-  let implicitDefault : List CtorInfo := if userCtors then [] else [{ params := [], deleted := implicitDefaultDeleted }]
+  -- [class.default.ctor]/1, [class.copy.ctor]/6, /7: the implicitly declared ones; /6: the copy constructor defined as
+  -- deleted if the class declares a move constructor or move assignment operator (S91)
+  let implicitDefault : List CtorInfo := if userCtors then [] else [{ params := [], defaulted := true, deleted := implicitDefaultDeleted }]
   let implicitCopy : List CtorInfo ← if userCopy.isSome then pure [] else do
-    pure [{ params := [.ref copyConst cty false], copy := true, inlined := trivialCopy, deleted := ← copyDeleted copyConst }]
+    pure [{ params := [.ref copyConst cty false], copy := true, defaulted := true, inlined := trivialCopy,
+            deleted := declaresMove || (← copyDeleted copyConst),
+            deleteText := if declaresMove then some implicitCopyCtorDeleted else none }]
+  -- S91, /8, /9: the move constructor `X(X&&)`, implicitly declared as defaulted if the class declares no copy or move
+  -- constructor, copy or move assignment operator or destructor; deleted by /10 (`moveCtorDeleted`), trivial by /12
+  let implicitMove : List CtorInfo :=
+    if !implicitMoveDeclared userCopy.isSome userMove.isSome userCopyAssign userMoveAssign !dtorDefs.isEmpty then []
+    else [{ params := [.ref false cty true], move := true, defaulted := true, inlined := trivialMove, deleted := moveCtorDeleted }]
   -- [basic.link]/8: the implicitly declared ones are functions of the table too, after those the
-  -- class declares: the default and copy constructors, the copy and move assignment operators and
-  -- the destructor
+  -- class declares: the default, copy and move constructors (S91: the move constructor after the copy constructor,
+  -- MODEL.md 3), the copy and move assignment operators and the destructor
   let declareAll {α : Type} (env : Env) (xs : List α) (key : α → Lookup.Fun) (set : α → Lookup.FunId → α) : Env × List α :=
     xs.foldl (fun (acc : Env × List α) x => let (e, f) := acc.1.declareFun (key x); (e, acc.2 ++ [set x f])) (env, [])
   let (env, implicitDefault) := declareAll env implicitDefault (fun c => .ctor d.id c.params) fun c f => { c with fn := f }
   let (env, implicitCopy) := declareAll env implicitCopy (fun c => .ctor d.id c.params) fun c f => { c with fn := f }
+  let (env, implicitMove) := declareAll env implicitMove (fun c => .ctor d.id c.params) fun c f => { c with fn := f }
   let akey (a : AssignInfo) : Lookup.Fun := .method d.id "operator=" [a.param] false none false
   let (env, implicitCopyA) := declareAll env implicitCopyA akey fun a f => { a with fn := f }
   let (env, implicitMoveA) := declareAll env implicitMoveA akey fun a f => { a with fn := f }
@@ -10999,7 +11114,7 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
   let assigns := userAssigns ++ implicitCopyA ++ implicitMoveA
   -- [namespace.udecl]/1, /8, /11, /14: the assignment operators its using-declarators name, not its own
   let usingAssigns ← checkAssignUsings env d.id (namedAssigns env d.id assigns d.assignUsings)
-  let ctors := userInfos ++ implicitDefault ++ implicitCopy
+  let ctors := userInfos ++ implicitDefault ++ implicitCopy ++ implicitMove
   let defaultCtor? := ctors.find? (·.params.isEmpty)
   let defaultDeleted := match defaultCtor? with
     | some c => c.deleted
@@ -11062,7 +11177,9 @@ def elabClass (fuel : Nat) (env : Env) (d : ClassDef) : Except Err Env :=
       outDefaultDeleted := implicitDefaultDeleted
       outDtorDeleted := subDtorUnusable || env.unionDtorDeleted d.isUnion ms
       outCopyDeleted := (rvMember || !membersCopyOk, rvMember || outCopyN)
-      rvRefMember := rvRefMember
+      outMoveDeleted := moveCtorDeleted
+      outMoveAssignDeleted := moveDel
+      trivialMove := trivialMove
       copyConst := copyConst
       assignConst := constForm
       outAssignDeleted := (outAssignC, outAssignN)
@@ -12198,10 +12315,16 @@ def elabMethod (fuel : Nat) (env : Env) (cls : ClassId) (m : MethodDef) (body : 
       else if m.ctor then
         match m.params.map (·.ty) with
         | [] => if ci.outDefaultDeleted then return ← err env (asDeleted "default constructor" "[class.default.ctor]/2")
-        | [Ty.ref pc t false] =>
+        | [Ty.ref pc t rv] =>
           if t != cty then return ← err env notSpecial
-          if pc && !ci.copyConst then return ← err env (constMismatch "copy constructor")
-          if (if pc then ci.outCopyDeleted.1 else ci.outCopyDeleted.2) then return ← err env (asDeleted "copy constructor" "[class.copy.ctor]/10")
+          if rv then
+            -- S91: a move constructor ([class.copy.ctor]/2): `X(X&&)` (/9, [dcl.fct.def.default]/2), deleted by /10
+            if pc then
+              return ← err env s!"a defaulted move constructor takes 'const {ci.name}&&', where the implicitly declared one would take '{ci.name}&&' ([dcl.fct.def.default]/2)"
+            if ci.outMoveDeleted then return ← err env (asDeleted "move constructor" "[class.copy.ctor]/10")
+          else
+            if pc && !ci.copyConst then return ← err env (constMismatch "copy constructor")
+            if (if pc then ci.outCopyDeleted.1 else ci.outCopyDeleted.2) then return ← err env (asDeleted "copy constructor" "[class.copy.ctor]/10")
           let some c := ci.ctors.find? (·.fn == key) | return ← err env "internal: the copy constructor defaulted outside its class"
           -- in the context of the class, which copies its base class subobject ([class.access.base]/5)
           let senv (mi : MemberInfo) (mid : ClassId) : Env :=
@@ -12212,16 +12335,21 @@ def elabMethod (fuel : Nat) (env : Env) (cls : ClassId) (m : MethodDef) (body : 
       else if m.name == "operator=" then
         match m.params.map (·.ty) with
         | [p] =>
-          if !(p == cty || p == .ref true cty false || p == .ref false cty false) then return ← err env notSpecial
+          if !(p == cty || p == .ref true cty false || p == .ref false cty false || p == .ref true cty true || p == .ref false cty true) then
+            return ← err env notSpecial
           -- [dcl.fct.def.default]/2: it may have the `&` ref-qualifier, not `&&` (S89)
           if m.refQual == some true then
             return ← err env "a defaulted assignment operator has the ref-qualifier '&&', which the implicitly declared one does not have ([dcl.fct.def.default]/2: it may have '&')"
-          if !(m.ret == .ref false cty false && !m.const && (p == .ref true cty false || p == .ref false cty false)) then
+          -- S91: a move assignment operator `X& (X&&)` ([class.copy.assign]/5)
+          if !(m.ret == .ref false cty false && !m.const && (p == .ref true cty false || p == .ref false cty false || p == .ref false cty true)) then
             return ← err env "a defaulted assignment operator does not have the type of the implicitly declared one ([dcl.fct.def.default]/2)"
           let pc := p == .ref true cty false
-          if pc && !ci.assignConst then return ← err env (constMismatch "copy assignment operator")
-          if (if pc then ci.outAssignDeleted.1 else ci.outAssignDeleted.2) then
-            return ← err env (asDeleted "copy assignment operator" "[class.copy.assign]/7")
+          if p == .ref false cty true then
+            if ci.outMoveAssignDeleted then return ← err env (asDeleted "move assignment operator" "[class.copy.assign]/7")
+          else
+            if pc && !ci.assignConst then return ← err env (constMismatch "copy assignment operator")
+            if (if pc then ci.outAssignDeleted.1 else ci.outAssignDeleted.2) then
+              return ← err env (asDeleted "copy assignment operator" "[class.copy.assign]/7")
           let some a := ci.assigns.find? (·.fn == key) | return ← err env "internal: the assignment operator defaulted outside its class"
           let env' ← assignDef (cenv.access.drop 1) ci m.line env a
           return { env' with nsHere := outerNs }

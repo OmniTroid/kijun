@@ -1259,6 +1259,11 @@ def catalogue : List Entry := [
     behavior := "Clang 21 and GCC 16 accept both without a diagnostic."
     switch := none
     clang := .has probed, gcc := .has probed, msvc := .unknown },
+  { id := "defaulted-move-const-parameter", kind := .extension, rules := ["[dcl.fct.def.default]/2", "[class.copy.ctor]/9", "[class.copy.assign]/5"]
+    standard := "An explicitly defaulted special member function differs from the implicitly declared one only as /2 lists; none of its differences is a move constructor's or move assignment operator's `const X&&` parameter, so `S(const S&&) = default;` (probes 1 and 2, used and unused) and `S& operator=(const S&&) = default;` (probe 3) in the class are ill-formed (S91)."
+    behavior := "Clang 21 and GCC 16 accept all three in the class without a diagnostic and treat the function as defined as deleted (probes 1 and 3 run, the copy constructor or copy assignment operator selected); both reject the move constructor defaulted after its first declaration (tests/run/ill-move-ctor-defaulted-outside-const.cpp)."
+    switch := none
+    clang := .has probed, gcc := .has probed, msvc := .unknown },
   { id := "unevaluated-string-numeric-escape", kind := .extension, rules := ["[lex.string.uneval]/2", "[dcl.pre]/12"]
     standard := "An unevaluated-string that contains a numeric-escape-sequence or a conditional-escape-sequence is ill-formed; a static_assert-message that is a string-literal without an encoding-prefix is one: `static_assert(true, \"\\x41\");` (probe 1) and `static_assert(true, \"\\101\");` (probe 2) are ill-formed; so is the unevaluated-string of a deleted-function-body ([dcl.fct.def.general]/1), `S() = delete(\"\\x41\");` (probe 3, S86)."
     behavior := "GCC 16 accepts them; Clang rejects them."

@@ -831,6 +831,9 @@ struct CtorInfo {
   bool copy;                 // a copy constructor, [class.copy.ctor]/1
   bool user;                 // user-provided ([dcl.fct.def.default]/5)
   lookup::FunId fn = {};     // the function it is ([basic.link]/8)
+  // S91: a move constructor ([class.copy.ctor]/2), and defaulted and not user-provided (implicitly declared or explicitly
+  // defaulted on its first declaration), for [over.match.funcs.general]/9 (CtorInfo.move, .defaulted)
+  bool move = false, defaulted = false;
   // Performed without a definition, where it is used: a deleted one, or one implicitly declared
   // or defaulted on its first declaration that is a default constructor, which initializes the
   // members as dmiInits says, or a trivial copy constructor, which copies the cells
@@ -867,7 +870,7 @@ struct AssignInfo {
   Access access;
   bool deleted;
   bool copy;       // a copy assignment operator ([class.copy.assign]/1)
-  bool move;       // a move assignment operator: the implicitly declared one `X& operator=(X&&)` (/4, /5)
+  bool move;       // a move assignment operator ([class.copy.assign]/3; S91, before only the implicitly declared one, /4, /5)
   bool user;       // user-provided ([dcl.fct.def.default]/5)
   int rq = -1;     // the ref-qualifier of the member function, as MethodInfo::rq
   lookup::FunId fn = {};   // the function it is ([basic.link]/8)
@@ -880,6 +883,7 @@ struct AssignInfo {
   bool delHas = false;
   u32 delFrom = 0, delN = 0;
   bool declared = false;   // S89: declared in the member-specification (CtorInfo.declared)
+  bool defaulted = false;  // S91: defaulted and not user-provided (AssignInfo.defaulted), for [over.match.funcs.general]/9
 };
 // A declaration the search for `operator=` in the scope of a class finds ([over.match.oper]/3,
 // [class.member.lookup]; AssignCand in Elab.lean): an assignment operator (an index in Sema::assignInfos),
@@ -917,10 +921,10 @@ struct ClassInfo {
   // declared copy constructor's and copy assignment operator's parameters refer to const
   bool outDefaultDeleted = false, outDtorDeleted = false, outCopyDeletedC = false, outCopyDeletedN = false;
   bool copyConst = true, assignConst = true, outAssignDeletedC = false, outAssignDeletedN = false;
-  // S90 (ClassInfo.rvRefMember): a non-static data member of rvalue reference type, of the class or of a subobject's class,
-  // so that the defaulted copy constructor is deleted ([class.copy.ctor]/10) while the implicit move constructor, not
-  // modelled, may not be: a copy from an xvalue stops (copyFrom)
-  bool rvRefMember = false;
+  // S91: a defaulted definition outside the class of its move constructor and of its move assignment operator would be
+  // deleted (ClassInfo.outMoveDeleted, .outMoveAssignDeleted); a defaulted move constructor would be trivial
+  // ([class.copy.ctor]/12, ClassInfo.trivialMove)
+  bool outMoveDeleted = false, outMoveAssignDeleted = false, trivialMove = true;
   // It has a user-declared constructor ([dcl.init.aggr]/1), and a user-provided default
   // constructor, so value-initialization does not zero it ([dcl.init.general]/9).
   bool userCtors = false, userDefault = false;
@@ -1295,9 +1299,17 @@ struct Sema {
   // S89 (withReason in Elab.lean): the message of a selected or potentially invoked deleted function, with the text of its
   // deleted-function-body's unevaluated-string after it ([dcl.fct.def.delete]/2's recommended practice)
   char delBuf[900];
+  // S91: `from` kCopyCtorMoveDeleted or kCopyAssignMoveDeleted is why an implicitly declared copy constructor or copy
+  // assignment operator is deleted ([class.copy.ctor]/6, [class.copy.assign]/2; implicitCopyCtorDeleted,
+  // implicitCopyAssignDeleted in Elab.lean)
+  static constexpr u32 kCopyCtorMoveDeleted = 0xfffffff0u, kCopyAssignMoveDeleted = 0xfffffff1u;
   const char* withReason(const char* msg, bool has, u32 from, u32 n) {
     if (!has) return msg;
-    snprintf(delBuf, sizeof delBuf, "%s: %.*s", msg, (int)n, ast.text.p + from);
+    if (from == kCopyCtorMoveDeleted)
+      snprintf(delBuf, sizeof delBuf, "%s: the implicitly declared copy constructor of a class that declares a move constructor or move assignment operator is defined as deleted ([class.copy.ctor]/6)", msg);
+    else if (from == kCopyAssignMoveDeleted)
+      snprintf(delBuf, sizeof delBuf, "%s: the implicitly declared copy assignment operator of a class that declares a move constructor or move assignment operator is defined as deleted ([class.copy.assign]/2)", msg);
+    else snprintf(delBuf, sizeof delBuf, "%s: %.*s", msg, (int)n, ast.text.p + from);
     return delBuf;
   }
 
@@ -3243,8 +3255,10 @@ struct Sema {
   // ([over.match.viable]/2). Mirrors ctorCands.
   // The constructors the class inherits are among them ([namespace.udecl]/13), but not, for one argument, one
   // excluded by [over.match.funcs.general]/9 (CtorInfo::exclSingle).
+  // S91: a defaulted move constructor defined as deleted is excluded in all contexts ([over.match.funcs.general]/9).
   bool ctorCand(const CtorInfo& c, u32 n, Ctx ctx) const {
-    return c.paramsN == n && (ctx != Ctx::Copy || !c.explicit_) && !(n == 1 && c.inh && c.exclSingle);
+    return c.paramsN == n && (ctx != Ctx::Copy || !c.explicit_) && !(n == 1 && c.inh && c.exclSingle) &&
+           !(c.move && c.defaulted && c.deleted);
   }
 
   // [over.match.ctor], [over.match.copy], [over.match.list] (its second phase: the subset has no
@@ -3384,10 +3398,6 @@ struct Sema {
     if (ch.kind == Choice::None) return err("no constructor of the class can copy this object");
     if (ch.kind == Choice::Ambiguous) return err("the choice of constructor is ambiguous");  // [over.match.best.general]/3
     const CtorInfo c = ctorAt(ci, ch.k);
-    // S90: from an xvalue of a class whose copy constructor an rvalue reference member deletes, the draft's overload
-    // resolution may select the implicit move constructor, which is not modelled (ClassInfo::rvRefMember)
-    if (c.deleted && c.copy && !r.lvalue && ci.rvRefMember)
-      return err("the implicit move constructor of a class whose copy constructor is deleted for a non-static data member of rvalue reference type ([class.copy.ctor]/8, /10) is not in the reference yet");
     if (c.deleted) return err(withReason("the selected constructor is deleted", c.delHas, c.delFrom, c.delN));  // [dcl.fct.def.delete]/2
     if (!ctorAccessOk(ci, c)) return err(ctorAccessMessage(c));
     if (c.paramsN != 1) return err("internal: a copy by a constructor");
@@ -3403,6 +3413,17 @@ struct Sema {
     u32 a;
     if (!copyArg(ctorParam(c, 0), r, a)) return false;
     out = ctorCall(cls, c.fn, &a, 1);
+    return true;
+  }
+  // S91: the constructor overload resolution selects to initialize an object of class `ci` from the glvalue `r` of the
+  // class, in a direct-initialization, as copyFrom selects it, if one is best (`found`; selectedCtor in Elab.lean): for
+  // [class.copy.ctor]/10's and /12's "the constructor selected to copy/move" a subobject. False to pass on an error.
+  bool selectedCtor(const ClassInfo& ci, R r, bool& found, CtorInfo& out) {
+    Choice ch;
+    if (!chooseCtor(ci, 1, Ctx::Direct, [&](TypeId pt, u32, bool& v, overload::Ics& s) { return icsArg(pt, r, v, s); }, ch))
+      return false;
+    found = ch.kind == Choice::Best;
+    if (found) out = ctorAt(ci, ch.k);
     return true;
   }
   // The initialization of an object of class `ci` by the inherited constructor `c` with the arguments `vs`
@@ -3815,9 +3836,10 @@ struct Sema {
     if (!chooseCtor(ci, n, ctx, ics, ch)) return false;
     if (ch.kind == Choice::Ambiguous) return err("the choice of constructor is ambiguous");  // [over.match.best.general]/3
     if (ch.kind == Choice::None) {
+      // S91: a move constructor that is not user-provided does not count (selectCtor in Elab.lean)
       u32 only = NONE, count = 0;
       for (u32 k = 0; k < ci.cN; k++)
-        if (ctorCand(ctorAt(ci, k), n, ctx)) {
+        if (ctorCand(ctorAt(ci, k), n, ctx) && !(ctorAt(ci, k).move && ctorAt(ci, k).defaulted)) {
           only = k;
           count++;
         }
@@ -4109,12 +4131,13 @@ struct Sema {
     for (u32 k = 0, n = assignSetN(ci); k < n; k++) {
       const AssignCand c = assignAt(ci, k);
       const AssignInfo a = assignInfos[c.a];
-      if (a.move && a.deleted) continue;
+      if (a.move && a.defaulted && a.deleted) continue;
       overload::Ics o;
       if (!icsObject(ci.id, a.c, a.rq, obj, o)) continue;
       bool ok = false;
       overload::Ics s;
-      if (!arg.ics(pt(c), a.move, ok, s)) {
+      // S91: the parameter's own type decides its binding (selectAssign in Elab.lean)
+      if (!arg.ics(pt(c), false, ok, s)) {
         free(ks.p);
         free(icss.p);
         return false;
@@ -4152,7 +4175,7 @@ struct Sema {
     }
     u32 v;
     Diag d;
-    if (!attempt([&] { return arg.conv(pt(c), a.move, v); }, d)) {
+    if (!attempt([&] { return arg.conv(pt(c), false, v); }, d)) {
       if (isNotYet(d.msg)) {
         diag = d;
         return false;
@@ -8247,6 +8270,12 @@ struct Sema {
       TypeId pt = ast.params[m.paramsFrom].ty;
       return types[pt].kind == TyKind::Ref && types[pt].inner == cty && !types.isRvalueRef(pt);
     };
+    // S91, [class.copy.ctor]/2: `X&&` or `const X&&`
+    auto isMoveParams = [&](const MethodDef& m) {
+      if (m.paramsN != 1) return false;
+      TypeId pt = ast.params[m.paramsFrom].ty;
+      return types.isRvalueRef(pt) && types[pt].inner == cty;
+    };
     u32 nUser = 0;
     for (u32 k = 0; k < d.methodsN; k++) {
       const MethodDef& m = ast.methods[d.methodsFrom + k];
@@ -8265,14 +8294,18 @@ struct Sema {
         for (u32 i = 0; same && i < m.paramsN; i++) same = ast.params[o.paramsFrom + i].ty == ast.params[m.paramsFrom + i].ty;
         if (same) return err("a constructor is declared twice");
       }
-      // S90, [class.copy.ctor]/2: a user-declared move constructor changes the implicit declarations (/8,
-      // [class.copy.assign]/4), and the implicit move constructor is not modelled (MODEL.md 14's [I])
-      if (m.paramsN == 1 && types.isRvalueRef(ast.params[m.paramsFrom].ty) && types[ast.params[m.paramsFrom].ty].inner == cty)
-        return err("a move constructor ([class.copy.ctor]/2) is not in the reference yet");
       // [class.copy.ctor]/5: a constructor whose only parameter is of its class type
       if (m.paramsN == 1 && ast.params[m.paramsFrom].ty == cty) return err("a constructor cannot take its own class by value");
-      // [dcl.fct.def.default]/1: only a default or copy constructor is defaulted here
-      if (m.defaulted && m.paramsN != 0 && !isCopyParams(m)) return err("only a default or copy constructor can be defaulted");
+      // [dcl.fct.def.default]/1: only a special member function is defaulted: a default, copy or move constructor (S91)
+      if (m.defaulted && m.paramsN != 0 && !isCopyParams(m) && !isMoveParams(m))
+        return err("only a default, copy or move constructor can be defaulted ([dcl.fct.def.default]/1)");
+      // S91, [dcl.fct.def.default]/2: a defaulted move constructor has the type `X(X&&)` of the implicitly declared one
+      if (m.defaulted && isMoveParams(m) && types[ast.params[m.paramsFrom].ty].c) {
+        char msg[400];
+        snprintf(msg, sizeof msg, "a defaulted move constructor takes 'const %.*s&&', where the implicitly declared one would take '%.*s&&' ([dcl.fct.def.default]/2)",
+                 (int)d.name.n, d.name.p, (int)d.name.n, d.name.p);
+        return err(msg);
+      }
       nUser++;
     }
     // [class.dtor]/4: one destructor; /2: else one implicitly declared
@@ -8412,7 +8445,7 @@ struct Sema {
       return pt == cty || (types[pt].kind == TyKind::Ref && types[pt].inner == cty && !types.isRvalueRef(pt));
     };
     u32 nAssign = 0;
-    bool userCopyAssign = false;
+    bool userCopyAssign = false, userMoveAssign = false;
     for (u32 k = 0; k < d.methodsN; k++) {
       const MethodDef& m = ast.methods[d.methodsFrom + k];
       if (!(m.name == Str("operator="))) continue;
@@ -8424,10 +8457,6 @@ struct Sema {
       TyKind rk = types[m.ret].kind;
       if (rk == TyKind::Array || rk == TyKind::Func) return err("a function cannot return an array or a function");   // [dcl.fct]/11
       if (types.isBasic(pt, Basic::Void)) return err("a parameter cannot have type void");
-      // S90, [class.copy.assign]/3: a user-declared move assignment operator changes the implicit declarations (/4,
-      // [class.copy.ctor]/8)
-      if (types.isRvalueRef(pt) && types[pt].inner == cty)
-        return err("a move assignment operator ([class.copy.assign]/3) is not in the reference yet");
       // [basic.scope.scope]/3, /4, [class.mem.general]/8, as for the other member functions
       for (u32 j = 0; j < k; j++) {
         const MethodDef& o = ast.methods[d.methodsFrom + j];
@@ -8439,10 +8468,12 @@ struct Sema {
       if (m.defaulted && m.rq == 1)
         return err("a defaulted assignment operator has the ref-qualifier '&&', which the implicitly declared one does not have ([dcl.fct.def.default]/2: it may have '&')");
       // [dcl.fct.def.default]/2: a defaulted copy assignment operator has the type of the implicit
-      // one, `X& (const X&)`, but for a parameter `X&`
-      if (m.defaulted && !(m.ret == types.ref(false, cty) && !m.c && (pt == types.ref(true, cty) || pt == types.ref(false, cty))))
+      // one, `X& (const X&)`, but for a parameter `X&`; S91: a defaulted move assignment operator `X& (X&&)` (/5)
+      if (m.defaulted && !(m.ret == types.ref(false, cty) && !m.c &&
+                           (pt == types.ref(true, cty) || pt == types.ref(false, cty) || pt == types.ref(false, cty, true))))
         return err("a defaulted assignment operator does not have the type of the implicitly declared one");
       if (isCopyParam(pt)) userCopyAssign = true;
+      if (types.isRvalueRef(pt) && types[pt].inner == cty) userMoveAssign = true;   // S91, [class.copy.assign]/3
       nAssign++;
     }
     line = d.line;
@@ -8655,10 +8686,66 @@ struct Sema {
     // S90, /10: "for the copy constructor, a non-static data member of rvalue reference type"
     bool rvMember = false;
     for (u32 k = 0; k < ms.n; k++) if (!ms[k].base && types.isRvalueRef(ms[k].ty)) rvMember = true;
-    ci.rvRefMember = rvMember;
+    // S91, /10 for a defaulted move constructor (moveOk in Elab.lean): each potentially constructed subobject of class type
+    // M has a usable candidate for its move from an xvalue of M (const for a const member), a defaulted move constructor of
+    // M defined as deleted being no candidate ([over.match.funcs.general]/9); no deleted or inaccessible destructor; in the
+    // case of a variant member, the selected constructor trivial. Not deleted by an rvalue reference member.
+    bool moveCtorDeleted = copyDtorUnusable;
     for (u32 k = 0; k < ms.n + pcsVN; k++) {
-      if (k < ms.n && ms[k].virt) continue;
-      if (const ClassInfo* mc = clsOf(scalarOf(k < ms.n ? ms[k].ty : vbaseDecl(k - ms.n).ty)); mc && mc->rvRefMember) ci.rvRefMember = true;
+      MemberDecl mk = k < ms.n ? ms[k] : vbaseDecl(k - ms.n);
+      if (k < ms.n && mk.virt) continue;
+      const ClassInfo* mc = clsOf(scalarOf(mk.ty));
+      if (!mc) continue;
+      // an anonymous union member's members are direct members of the class ([class.mem.general]/4), and its variant
+      // members: moved as the anonymous union's own move constructor moves them, whose /10 is theirs (moveOk)
+      if (mk.anon) {
+        bool has = false;
+        for (u32 i = 0; i < mc->cN; i++)
+          if (ctorAt(*mc, i).move && !ctorAt(*mc, i).deleted) has = true;
+        if (!has) moveCtorDeleted = true;
+        continue;
+      }
+      ClassId mid = mc->id, sb = subBase, sd = subDerived;
+      u32 savedAccess = access.n, v;
+      access.push(d.id);
+      subBase = mk.base ? mid : ClassId{};
+      subDerived = d.id;
+      Diag dd;
+      R xr{intLit(Basic::Int, 0), types.classT(mid), false, mk.c || arrayConst(mk.ty), false, true};
+      bool ok = attempt([&] { return copyFrom(mid, xr, true, v); }, dd);
+      bool sel = true, found = false;
+      CtorInfo chosen{};
+      if (ok && d.isUnion && !mk.anon) sel = selectedCtor(*mc, xr, found, chosen);
+      access.n = savedAccess;
+      subBase = sb;
+      subDerived = sd;
+      if (!ok && isNotYet(dd.msg)) {
+        diag = dd;
+        return false;
+      }
+      if (!sel) return false;
+      if (!ok) moveCtorDeleted = true;
+      if (ok && d.isUnion && !mk.anon && !(found && chosen.inlined && !chosen.deleted)) moveCtorDeleted = true;
+    }
+    // /12: the constructor selected to move each direct base class subobject and non-static data member of class type
+    // trivial (membersMoveTrivial in Elab.lean)
+    bool membersMoveTrivial = true;
+    for (u32 k = 0; k < ms.n; k++) {
+      const ClassInfo* mc = clsOf(scalarOf(ms[k].ty));
+      if (!mc) continue;
+      ClassId mid = mc->id, sb = subBase, sd = subDerived;
+      u32 savedAccess = access.n;
+      access.push(d.id);
+      subBase = ms[k].base ? mid : ClassId{};
+      subDerived = d.id;
+      bool found = false;
+      CtorInfo chosen{};
+      bool sel = selectedCtor(*mc, R{intLit(Basic::Int, 0), types.classT(mid), false, ms[k].c || arrayConst(ms[k].ty), false, true}, found, chosen);
+      access.n = savedAccess;
+      subBase = sb;
+      subDerived = sd;
+      if (!sel) return false;
+      if (found && !chosen.inlined) membersMoveTrivial = false;
     }
     // /7: the implicitly declared copy constructor takes `const X&` if each potentially constructed
     // subobject of a class type M (or array thereof) has a copy constructor whose first parameter is
@@ -8728,20 +8815,32 @@ struct Sema {
     }
     // [class.copy.ctor]/12: and no virtual functions or virtual base classes
     ci.trivialCopy = !poly && vinitN == 0 && membersTrivial && (!userCopy || userCopy->defaulted);
+    // S91: the user-declared move constructor, if any; /12 as for the copy constructor; /6, [class.copy.assign]/2
+    const MethodDef* userMove = nullptr;
+    for (u32 k = 0; k < d.methodsN && !userMove; k++) {
+      const MethodDef& m = ast.methods[d.methodsFrom + k];
+      if (m.ctor && isMoveParams(m)) userMove = &m;
+    }
+    ci.trivialMove = !poly && vinitN == 0 && membersMoveTrivial && (!userMove || userMove->defaulted);
+    ci.outMoveDeleted = moveCtorDeleted;
+    bool declaresMove = userMove || userMoveAssign;
     ci.cFrom = ctorInfos.n;
     for (u32 k = 0; k < d.methodsN; k++) {
       const MethodDef& m = ast.methods[d.methodsFrom + k];
       if (!m.ctor) continue;
       CtorInfo c{methodParams.n, m.paramsN, m.explicit_, m.deleted, m.access, isCopyParams(m), !m.defaulted && !m.deleted,
                  classFns[fnsFrom + k]};
+      c.move = isMoveParams(m);
+      c.defaulted = m.defaulted;
       c.isConstexpr = m.isConstexpr;
       c.delHas = m.delHas; c.delFrom = m.delFrom; c.delN = m.delN;
       c.declared = true;
       for (u32 i = 0; i < m.paramsN; i++) methodParams.push(ast.params[m.paramsFrom + i].ty);
       if (m.defaulted) {
-        c.inlined = m.paramsN == 0 || ci.trivialCopy;
+        c.inlined = m.paramsN == 0 || (c.move ? ci.trivialMove : ci.trivialCopy);
         c.deleted = implicitDefaultDeleted;
-        if (m.paramsN != 0) {
+        if (c.move) c.deleted = moveCtorDeleted;
+        else if (m.paramsN != 0) {
           TypeId pt = ast.params[m.paramsFrom].ty;
           if (!copyDeleted(types[pt].kind == TyKind::Ref ? types[pt].c : true, c.deleted)) return false;
         }
@@ -8750,19 +8849,39 @@ struct Sema {
       }
       ctorInfos.push(c);
     }
-    // [class.default.ctor]/1, [class.copy.ctor]/6: the implicitly declared ones
-    u32 implicitDefault = NONE, implicitCopy = NONE;   // in ctorInfos
+    // [class.default.ctor]/1, [class.copy.ctor]/6: the implicitly declared ones; /6: the copy constructor defined as
+    // deleted if the class declares a move constructor or move assignment operator (S91)
+    u32 implicitDefault = NONE, implicitCopy = NONE, implicitMove = NONE;   // in ctorInfos
     if (!ci.userCtors) {
       implicitDefault = ctorInfos.n;
-      ctorInfos.push(CtorInfo{methodParams.n, 0, false, implicitDefaultDeleted, Access::Public, false, false});
+      CtorInfo c{methodParams.n, 0, false, implicitDefaultDeleted, Access::Public, false, false};
+      c.defaulted = true;
+      ctorInfos.push(c);
     }
     if (!userCopy) {
       CtorInfo c{methodParams.n, 1, false, false, Access::Public, true, false};
       if (!copyDeleted(copyConst, c.deleted)) return false;
+      c.defaulted = true;
+      if (declaresMove) {
+        c.deleted = true;
+        c.delHas = true;
+        c.delFrom = kCopyCtorMoveDeleted;
+      }
       c.inlined = ci.trivialCopy;
       implicitCopy = ctorInfos.n;
       ctorInfos.push(c);
       methodParams.push(types.ref(copyConst, cty));
+    }
+    // S91, /8, /9: the move constructor `X(X&&)`, implicitly declared as defaulted if the class declares no copy or move
+    // constructor, copy or move assignment operator or destructor; deleted by /10, trivial by /12
+    if (!userCopy && !userMove && !userCopyAssign && !userMoveAssign && nDtor == 0) {
+      CtorInfo c{methodParams.n, 1, false, moveCtorDeleted, Access::Public, false, false};
+      c.move = true;
+      c.defaulted = true;
+      c.inlined = ci.trivialMove;
+      implicitMove = ctorInfos.n;
+      ctorInfos.push(c);
+      methodParams.push(types.ref(false, cty, true));
     }
     ci.cN = ctorInfos.n - ci.cFrom;
     // [class.copy.assign]/2: the implicitly declared copy assignment operator takes `const X&` if
@@ -8818,7 +8937,13 @@ struct Sema {
       a.delHas = m.delHas; a.delFrom = m.delFrom; a.delN = m.delN;
       a.declared = true;
       a.isConstexpr = m.isConstexpr;
-      if (m.defaulted) {
+      a.move = types.isRvalueRef(pt) && types[pt].inner == cty;   // S91, [class.copy.assign]/3
+      if (m.defaulted && a.move) {
+        // S91: a defaulted move assignment operator ([class.copy.assign]/7, /9), its type `X& (X&&)` (checked above)
+        a.defaulted = true;
+        a.deleted = moveDel;
+        a.inlined = moveTriv;
+      } else if (m.defaulted) {
         // [dcl.fct.def.default]/2: `const X&` where the implicit one takes `X&` defines it as deleted
         bool pc = pt == types.ref(true, cty), del, triv;
         if (!defaultedAssign(d.id, d.isUnion, ms, false, pc, del, triv)) {
@@ -8826,30 +8951,47 @@ struct Sema {
           return false;
         }
         a.copy = true;
+        a.defaulted = true;
         a.deleted = del || (pc && !constForm);
         a.inlined = triv && !poly && vinitN == 0;
       }
       assignInfos.push(a);
     }
     access.n--;
-    // /2: implicitly declared if the class declares no copy assignment operator; /4: the move
-    // assignment operator if it declares no copy constructor, copy assignment operator or
-    // destructor (nor move constructor or move assignment operator, which need `X&&`)
+    // /2: implicitly declared if the class declares no copy assignment operator, defined as deleted if it declares a move
+    // constructor or move assignment operator; /4: the move assignment operator if it declares no copy constructor, move
+    // constructor (S91), copy or move assignment operator or destructor
     u32 implicitA = assignInfos.n;   // the implicitly declared ones, in assignInfos from here
-    if (!userCopyAssign)
-      assignInfos.push(AssignInfo{types.ref(constForm, cty), types.ref(false, cty), false, Access::Public, copyDel, true,
-                                  false, false, -1, lookup::FunId{}, copyTriv});
-    if (!userCopy && !userCopyAssign && nDtor == 0)
-      assignInfos.push(AssignInfo{types.ref(false, cty, true), types.ref(false, cty), false, Access::Public, moveDel, false, true, false, -1,
-                                  lookup::FunId{}, moveTriv});
+    if (!userCopyAssign) {
+      AssignInfo a{types.ref(constForm, cty), types.ref(false, cty), false, Access::Public, copyDel || declaresMove, true,
+                   false, false, -1, lookup::FunId{}, copyTriv};
+      a.defaulted = true;
+      if (declaresMove) {
+        a.delHas = true;
+        a.delFrom = kCopyAssignMoveDeleted;
+      }
+      assignInfos.push(a);
+    }
+    if (!userCopy && !userMove && !userCopyAssign && !userMoveAssign && nDtor == 0) {
+      AssignInfo a{types.ref(false, cty, true), types.ref(false, cty), false, Access::Public, moveDel, false, true, false, -1,
+                   lookup::FunId{}, moveTriv};
+      a.defaulted = true;
+      assignInfos.push(a);
+    }
+    ci.outMoveAssignDeleted = moveDel;
     ci.aN = assignInfos.n - ci.aFrom;
     // [basic.link]/8: the implicitly declared ones are functions of the table too, after those the
-    // class declares: the default and copy constructors, the copy and move assignment operators and
+    // class declares: the default, copy and move constructors, the copy and move assignment operators and
     // the destructor
     if (implicitDefault != NONE) ctorInfos[implicitDefault].fn = declareFun(lookup::Fun::mkCtor(d.id, paramsOf(nullptr, 0)));
     if (implicitCopy != NONE) {
       TypeId p = types.ref(copyConst, cty);
       ctorInfos[implicitCopy].fn = declareFun(lookup::Fun::mkCtor(d.id, paramsOf(&p, 1)));
+    }
+    // S91: the move constructor after the copy constructor (MODEL.md 3)
+    if (implicitMove != NONE) {
+      TypeId p = types.ref(false, cty, true);
+      ctorInfos[implicitMove].fn = declareFun(lookup::Fun::mkCtor(d.id, paramsOf(&p, 1)));
     }
     for (u32 i = implicitA; i < assignInfos.n; i++) {
       AssignInfo& a = assignInfos[i];
@@ -9500,12 +9642,15 @@ struct Sema {
     // for the machine's implicit object creation (ClassInfo.implicitLifetime in Elab.lean, ClassLayout.implicitLifetime)
     {
       const ClassInfo& ic = *classById(d.id);
-      bool copyOk = false;
+      // S91: or a trivial move constructor that is not deleted
+      bool copyOk = false, moveOk = false;
       for (u32 k = 0; k < ic.cN; k++) {
         const CtorInfo& x = ctorAt(ic, k);
         if (x.copy && !x.deleted && !x.inh) copyOk = true;
+        if (x.move && x.inlined && !x.deleted && !x.inh) moveOk = true;
       }
-      bool il = (ic.aggregate && !ic.userDtor) || ((ic.trivialDefault || (ic.trivialCopy && copyOk)) && ic.trivialDtor && !ic.dtorDeleted);
+      bool il = (ic.aggregate && !ic.userDtor) ||
+                ((ic.trivialDefault || (ic.trivialCopy && copyOk) || moveOk) && ic.trivialDtor && !ic.dtorDeleted);
       for (u32 i = 0; i < L.classes.n; i++)
         if (L.classes[i].id == d.id) {
           L.classes[i].implicitLifetime = il;
@@ -9517,7 +9662,7 @@ struct Sema {
     const ClassInfo c = *classById(d.id);
     for (u32 k = 0; k < c.cN; k++) {
       const CtorInfo& x = ctorAt(c, k);
-      if (!x.user && !x.inlined && !x.deleted && !x.inh && !synthCopyCtor(d, c, x.fn, types[ctorParam(x, 0)].c)) return false;
+      if (!x.user && !x.inlined && !x.deleted && !x.inh && !synthCopyCtor(d, c, x.fn, types[ctorParam(x, 0)].c, x.move)) return false;
     }
     // a copy or move assignment operator that is not trivial and not deleted, implicitly declared
     // or defaulted, assigns member by member: a definition of its own
@@ -9530,8 +9675,9 @@ struct Sema {
     return true;
   }
   // The implicit or defaulted copy constructor that copies member by member ([class.copy.ctor]/15).
-  // Its parameter, `X&` or `const X&` (`pc`), names the object copied from.
-  bool synthCopyCtor(const ClassDef& d, const ClassInfo& c, lookup::FunId fn, bool pc) {
+  // Its parameter, `X&` or `const X&` (`pc`), names the object copied from; S91: for the move constructor (`mv`), `X&&`,
+  // each subobject is initialized from an xvalue (copyCtorDef in Elab.lean).
+  bool synthCopyCtor(const ClassDef& d, const ClassInfo& c, lookup::FunId fn, bool pc, bool mv = false) {
     TypeId cty = types.classT(d.id);
     // the parameter: a variable no event declares, keyed by its function and position
     lookup::VarId pid = declareVar(lookup::VarKey::mkParam(fn, 0));
@@ -9556,7 +9702,7 @@ struct Sema {
       subDerived = d.id;
       u32 from = inits.n;
       // the subobject of the parameter's object is const for `const X&` or a const member ([basic.type.qualifier]/1)
-      good = copyElem(mem(c, k).ty, m, Path().with(k), inits, pc || mem(c, k).c);
+      good = copyElem(mem(c, k).ty, m, Path().with(k), inits, pc || mem(c, k).c, mv);
       if (good && mem(c, k).base) asBaseInits(*clsOf(mem(c, k).ty), Path().with(k), inits, from);
       // [except.ctor]/3: each subobject, once copied, is known to be initialized
       if (good) memberDone(c, Path(), k, inits);
@@ -9580,7 +9726,7 @@ struct Sema {
       subDerived = d.id;
       u32 from = vinits.n;
       Path vp = Path().with(vbaseIndex(c, v));
-      good = copyElem(types.classT(v), toBase(d.id, p, src), vp, vinits, pc);
+      good = copyElem(types.classT(v), toBase(d.id, p, src), vp, vinits, pc, mv);
       if (good) asBaseInits(*classById(v), vp, vinits, from);
       if (good) doneAt(vp, types.classT(v), false, vinits);
     }
@@ -9591,7 +9737,7 @@ struct Sema {
     subDerived = sd;
     if (good) {
       TFun tf{fn, types.basic(Basic::Void), prog.params.n, 1, 0, 0};
-      prog.params.push(TParam{pid, types.ref(pc, cty)});
+      prog.params.push(TParam{pid, types.ref(pc, cty, mv)});
       tf.initFrom = prog.inits.n;
       tf.initN = inits.n;
       for (u32 i = 0; i < inits.n; i++) prog.inits.push(inits[i]);
@@ -11019,8 +11165,9 @@ struct Sema {
     const ClassInfo* ci = classById(types[ty].cls);
     if (!ci) return false;
     // a user-provided one when declared `constexpr` (S51)
+    // [basic.types.general]/9: not a copy or move constructor (S91: the move)
     auto constexprCtor = [&](const CtorInfo& c) {
-      if (c.deleted || c.copy) return false;
+      if (c.deleted || c.copy || c.move) return false;
       if (!c.inh) return !c.user || c.isConstexpr;
       const ClassInfo* b = classById(c.origin);
       if (!b) return false;
@@ -12223,6 +12370,16 @@ struct Sema {
         continue;
       }
       const ClassInfo mci = *found;
+      // S91: an anonymous union member's members are direct members of the class ([class.mem.general]/4), variant members:
+      // moved as the anonymous union's own move assignment operator moves them, whose /7 is theirs
+      if (move && m.anon) {
+        const AssignInfo* um = nullptr;
+        for (u32 i = 0; i < mci.aN && !um; i++)
+          if (assignInfos[mci.aFrom + i].move) um = &assignInfos[mci.aFrom + i];
+        if (!um || um->deleted) del = true, triv = false;
+        else if (!um->inlined) triv = false;
+        continue;
+      }
       R objR{intLit(Basic::Int, 0), st, true, mc, false};
       R argR{intLit(Basic::Int, 0), st, !move, mc || (pc && !move), false, move};
       const char* bad;
@@ -12357,7 +12514,7 @@ struct Sema {
       tf.vbodyFrom = prog.lists.n;
       tf.vbodyN = vbody.n;
       for (u32 i = 0; i < vbody.n; i++) prog.lists.push(vbody[i]);
-      prog.params.push(TParam{pid, types.ref(pc, cty)});
+      prog.params.push(TParam{pid, types.ref(pc, cty, a.move)});
       prog.funs.push(tf);
       defined.push(a.fn);
       free(body.p);
@@ -12367,15 +12524,16 @@ struct Sema {
     free(ves.p);
     return good;
   }
-  // The copy of the subobject `x` (a glvalue of type `t`) into the subobject at `path`.
-  bool copyElem(TypeId t, u32 x, const Path& path, Vec<TInit>& out, bool pc) {
+  // The copy of the subobject `x` (a glvalue of type `t`, const if `pc`; an xvalue if `mv`, for the move constructor,
+  // [class.copy.ctor]/15) into the subobject at `path`.
+  bool copyElem(TypeId t, u32 x, const Path& path, Vec<TInit>& out, bool pc, bool mv = false) {
     if (types[t].kind == TyKind::Ref) {
       out.push(at(path, typed(un(TK::Load, x), types.ptr(types[t].c, types[t].inner))));
       return true;
     }
     if (isClass(t)) {
       u32 v;
-      if (!copyFrom(types[t].cls, R{x, t, true, pc, false}, true, v)) return false;
+      if (!copyFrom(types[t].cls, R{x, t, !mv, pc, false, mv}, true, v)) return false;
       out.push(at(path, v));
       return true;
     }
@@ -12384,7 +12542,7 @@ struct Sema {
       for (u32 i = 0; i < types[t].bound; i++) {
         u32 ix = bin(TK::Index, typed(un(TK::Decay, x), t), intLit(Basic::Long, i));
         prog.exprs[ix].basic2 = Basic::Long;
-        if (!copyElem(et, un(TK::Deref, ix), path.with(i), out, pc)) return false;
+        if (!copyElem(et, un(TK::Deref, ix), path.with(i), out, pc, mv)) return false;
         // [except.ctor]/3: each element, once copied, is known to be initialized
         doneAt(path.with(i), et, true, out);
       }
@@ -12596,16 +12754,26 @@ struct Sema {
           if (ci.outDefaultDeleted) return asDeleted("default constructor", "[class.default.ctor]/2");
         } else if (paramsN == 1 && types[ast.params[paramsFrom].ty].kind == TyKind::Ref &&
                    types[ast.params[paramsFrom].ty].inner == cty) {
-          bool pc = types[ast.params[paramsFrom].ty].c;
-          if (pc && !ci.copyConst) return constMismatch("copy constructor");
-          if (pc ? ci.outCopyDeletedC : ci.outCopyDeletedN) return asDeleted("copy constructor", "[class.copy.ctor]/10");
+          bool pc = types[ast.params[paramsFrom].ty].c, mv = types.isRvalueRef(ast.params[paramsFrom].ty);
+          if (mv) {
+            // S91: a move constructor ([class.copy.ctor]/2): `X(X&&)` (/9, [dcl.fct.def.default]/2), deleted by /10
+            if (pc) {
+              snprintf(msg, sizeof msg, "a defaulted move constructor takes 'const %.*s&&', where the implicitly declared one would take '%.*s&&' ([dcl.fct.def.default]/2)",
+                       (int)ci.name.n, ci.name.p, (int)ci.name.n, ci.name.p);
+              return err(msg);
+            }
+            if (ci.outMoveDeleted) return asDeleted("move constructor", "[class.copy.ctor]/10");
+          } else {
+            if (pc && !ci.copyConst) return constMismatch("copy constructor");
+            if (pc ? ci.outCopyDeletedC : ci.outCopyDeletedN) return asDeleted("copy constructor", "[class.copy.ctor]/10");
+          }
           const ClassDef* cd = nullptr;
           for (u32 i = 0; i < ast.classes.n && !cd; i++)
             if (ast.classes[i].id == cls) cd = &ast.classes[i];
           if (!cd) return err("internal: the copy constructor defaulted outside its class");
           u32 savedAccess = access.n, savedScope = scope;
           pushInClass(cls);
-          bool ok = synthCopyCtor(*cd, ci, fn, pc);
+          bool ok = synthCopyCtor(*cd, ci, fn, pc, mv);
           access.n = savedAccess;
           scope = savedScope;
           return ok;
@@ -12615,15 +12783,22 @@ struct Sema {
       } else if (name == Str("operator=")) {
         if (paramsN != 1) return notSpecial();
         TypeId p = ast.params[paramsFrom].ty;
-        if (!(p == cty || p == types.ref(true, cty) || p == types.ref(false, cty))) return notSpecial();
+        if (!(p == cty || p == types.ref(true, cty) || p == types.ref(false, cty) || p == types.ref(true, cty, true) ||
+              p == types.ref(false, cty, true)))
+          return notSpecial();
         // [dcl.fct.def.default]/2: it may have the `&` ref-qualifier, not `&&` (S89)
         if (rq == 1)
           return err("a defaulted assignment operator has the ref-qualifier '&&', which the implicitly declared one does not have ([dcl.fct.def.default]/2: it may have '&')");
-        if (!(ret == types.ref(false, cty) && !c && (p == types.ref(true, cty) || p == types.ref(false, cty))))
+        // S91: a move assignment operator `X& (X&&)` ([class.copy.assign]/5)
+        if (!(ret == types.ref(false, cty) && !c && (p == types.ref(true, cty) || p == types.ref(false, cty) || p == types.ref(false, cty, true))))
           return err("a defaulted assignment operator does not have the type of the implicitly declared one ([dcl.fct.def.default]/2)");
         bool pc = p == types.ref(true, cty);
-        if (pc && !ci.assignConst) return constMismatch("copy assignment operator");
-        if (pc ? ci.outAssignDeletedC : ci.outAssignDeletedN) return asDeleted("copy assignment operator", "[class.copy.assign]/7");
+        if (p == types.ref(false, cty, true)) {
+          if (ci.outMoveAssignDeleted) return asDeleted("move assignment operator", "[class.copy.assign]/7");
+        } else {
+          if (pc && !ci.assignConst) return constMismatch("copy assignment operator");
+          if (pc ? ci.outAssignDeletedC : ci.outAssignDeletedN) return asDeleted("copy assignment operator", "[class.copy.assign]/7");
+        }
         const ClassDef* cd = nullptr;
         for (u32 i = 0; i < ast.classes.n && !cd; i++)
           if (ast.classes[i].id == cls) cd = &ast.classes[i];
@@ -13723,6 +13898,8 @@ struct Sema {
       n.inlined = false;
       n.user = false;
       n.copy = false;
+      n.move = false;
+      n.defaulted = false;
       // every way it was inherited, each once
       n.waysFrom = wayData.n;
       n.waysN = 0;
@@ -18017,7 +18194,10 @@ struct Sema {
   // what the machine's constant mode reads in the snapshot at each later point, and the program at the end
   void dtorPlanOf(const ClassInfo& ci) {
     bool user = false;
-    for (u32 k = 0; k < ci.cN; k++) user |= ctorAt(ci, k).user || ctorAt(ci, k).inh;
+    for (u32 k = 0; k < ci.cN; k++) {
+      const CtorInfo& c = ctorAt(ci, k);
+      user |= c.user || c.inh || (c.move && !c.inlined && !c.deleted);   // S91: a non-trivial move constructor
+    }
     if (user || !ci.trivialDefault || !ci.trivialCopy) prog.nontrivialCtors.push(ci.id);
     if (ci.trivialDtor) return;
     DtorInfo d{ci.id, ci.userDtor ? ci.dtor : lookup::FunId{}};

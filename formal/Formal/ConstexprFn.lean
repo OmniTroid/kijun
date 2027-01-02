@@ -18,7 +18,8 @@ without evaluating a body (S51; [dcl.constexpr]/1, /2, /5, [basic.types.general]
   virtual and no definition of which has ended before the point (`Env.defined`); `callWhy_defined`: a defined one is
   `constexprCall`, which stops, never ill-formed (`constexprCall_stops`).
 - `literal_mono`: every type literal by S50's rule (`S50.literal`, copied from `3ca274e`) is literal by today's: the
-  rule only adds user-provided constructors and destructors declared `constexpr` ([basic.types.general]/9).
+  rule only adds user-provided constructors and destructors declared `constexpr` ([basic.types.general]/9); S91: where no
+  class has a move constructor (every class of the programs before S91), today's rule excluding move constructors too.
 - `redeclared_constexpr`: a redeclaration keeps the first declaration's `constexpr`, which [dcl.constexpr]/1 requires of
   every declaration (checked where they meet, `Elab.elabDecl1`, `Elab.elabMethod`). -/
 namespace Cxx
@@ -128,25 +129,26 @@ end S50
 
 namespace Elab
 
-theorem literal_mono (env : Env) : ∀ fuel ty, S50.literal env fuel ty = true → env.literal fuel ty = true
+theorem literal_mono (env : Env) (hmv : ∀ ci ∈ env.classes, ∀ c ∈ ci.ctors, c.move = false) :
+    ∀ fuel ty, S50.literal env fuel ty = true → env.literal fuel ty = true
   | 0, _, h => by simp [S50.literal] at h
   | fuel + 1, ty, h => by
-    have ih := literal_mono env fuel
+    have ih := literal_mono env hmv fuel
     -- each part of S50's rule implies today's
-    have ctorOk : ∀ c : CtorInfo,
+    have ctorOk : ∀ c : CtorInfo, c.move = false →
         (!c.deleted && !c.copy && match c.inh with
           | none => !c.user
           | some h => (env.cls? h.origin).any fun b => b.ctors.any fun c' => c'.fn == c.fn && !c'.user && c'.inh.isNone) = true →
-        (!c.deleted && !c.copy && match c.inh with
+        (!c.deleted && !c.copy && !c.move && match c.inh with
           | none => !c.user || c.constexpr
           | some h => (env.cls? h.origin).any fun b => b.ctors.any fun c' =>
               c'.fn == c.fn && (!c'.user || c'.constexpr) && c'.inh.isNone) = true := by
-      intro c hc
+      intro c hmc hc
       cases hi : c.inh with
       | none => simp_all
       | some hh =>
-        simp only [hi, Bool.and_eq_true, Option.any_eq_true, List.any_eq_true, beq_iff_eq, Bool.not_eq_true',
-          Bool.or_eq_true] at hc ⊢
+        simp only [hi, hmc, Bool.and_eq_true, Option.any_eq_true, List.any_eq_true, beq_iff_eq, Bool.not_eq_true',
+          Bool.or_eq_true, Bool.not_false, and_true] at hc ⊢
         obtain ⟨⟨h1, h2⟩, b, hb, c', hc', ⟨⟨h3, h4⟩, h5⟩⟩ := hc
         exact ⟨⟨h1, h2⟩, b, hb, c', hc', ⟨⟨h3, Or.inl h4⟩, h5⟩⟩
     have unionOk : ∀ u : ClassInfo, (u.members.isEmpty || u.members.any (S50.literal env fuel ·.ty)) = true →
@@ -171,14 +173,19 @@ theorem literal_mono (env : Env) : ∀ fuel ty, S50.literal env fuel ty = true �
         have anyCtor : ci.ctors.any (fun c => !c.deleted && !c.copy && match c.inh with
             | none => !c.user
             | some h => (env.cls? h.origin).any fun b => b.ctors.any fun c' => c'.fn == c.fn && !c'.user && c'.inh.isNone) = true →
-            ci.ctors.any (fun c => !c.deleted && !c.copy && match c.inh with
+            ci.ctors.any (fun c => !c.deleted && !c.copy && !c.move && match c.inh with
             | none => !c.user || c.constexpr
             | some h => (env.cls? h.origin).any fun b => b.ctors.any fun c' =>
                 c'.fn == c.fn && (!c'.user || c'.constexpr) && c'.inh.isNone) = true := by
           intro ha
           simp only [List.any_eq_true] at ha ⊢
           obtain ⟨c, hc, hok⟩ := ha
-          exact ⟨c, hc, ctorOk c hok⟩
+          have hin : ci ∈ env.classes := by
+            unfold Env.cls? at hci
+            split at hci
+            · exact List.mem_of_find?_eq_some hci
+            · exact absurd hci (by simp)
+          exact ⟨c, hc, ctorOk c (hmv ci hin c hc) hok⟩
         split at hrest
         · rename_i hu
           simp only [hu, ite_true, Bool.or_eq_true, Bool.and_eq_true] at hrest ⊢
